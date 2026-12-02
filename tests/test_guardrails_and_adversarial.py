@@ -307,11 +307,63 @@ def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metad
     assert "CITATION_METADATA_MISMATCH" in missing_meta.flags
     assert "POL-WIRE-002" in missing_meta.hallucinated_doc_ids
 
-    # 3. Voluntary abstention does NOT append **Verified Sources:**
+    # 3. Voluntary abstention: uncited refusal abstains, but cited in-corpus negative fact stays grounded!
     vol_ans = "Horizon Sandbox Bank does not offer auto insurance policies."
     assert detect_voluntary_abstention(vol_ans) is True
     vol_check = verify_citations(vol_ans, retrieved, abstained=False)
     assert "**Verified Sources:**" not in vol_check.text
+
+    cited_negative = (
+        "Horizon Sandbox Bank does not offer interest waivers on wires; the fee is $20.00 "
+        "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+    )
+    assert detect_voluntary_abstention(cited_negative, has_verified_citations=True) is False
+    neg_check = verify_citations(cited_negative, retrieved, abstained=False)
+    assert "CITATIONS_VERIFIED" in neg_check.flags
+    assert neg_check.verified_doc_ids == ["POL-WIRE-002"]
+
+    # 3b. Strict $0/0% scoping: 'interest-free grace period' + 'fee waiver' must NOT authorize hallucinated '0% APR'
+    card_retrieved = [
+        {
+            "document_id": "PROD-CARD-PRM-001",
+            "version": "2.1",
+            "effective_date": "2026-07-15",
+            "section": "Fees & APR",
+            "page": None,
+            "citation": "[PROD-CARD-PRM-001 | v2.1 | Fees & APR | Effective 2026-07-15]",
+            "snippet": "Annual fee is $195.00 (up from $150.00); 25-day interest-free grace period; 18.99% APR; $50,000 limit.",
+        }
+    ]
+    zero_apr = verify_citations(
+        "Annual fee is $0.00 and APR is 0% [PROD-CARD-PRM-001 | v2.1 | Fees & APR | Effective 2026-07-15].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in zero_apr.flags
+    assert {"$0", "%0"}.issubset(set(zero_apr.unverified_claims))
+
+    # 3c. Bare fabricated [FAKE-999] stripped; valid $50k shorthand & computed $45.00 increase accepted; `;` bracket validates ALL parts
+    bare_fake = verify_citations("Fee is $195.00 [FAKE-999].", card_retrieved, abstained=False)
+    assert "FAKE-999" in bare_fake.hallucinated_doc_ids
+    assert "FAKE-999" not in bare_fake.text
+    assert "**Verified Sources:**" not in bare_fake.text
+
+    shorthand_delta = verify_citations(
+        "The annual fee increased by $45.00 (from $150.00 to $195.00) with a $50k limit "
+        "[PROD-CARD-PRM-001 | v2.1 | Fees & APR | Effective 2026-07-15].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert shorthand_delta.unverified_claims == ()
+    assert "CITATIONS_VERIFIED" in shorthand_delta.flags
+
+    semi_bad = verify_citations(
+        "Fee is $195.00 [PROD-CARD-PRM-001 | v2.1 | Fees & APR | Effective 2026-07-15; FAKE-DOC-1 | v1.0 | Fake | Effective 2026-01-01].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert "FAKE-DOC-1" in semi_bad.hallucinated_doc_ids
+    assert "HALLUCINATED_CITATION_STRIPPED" in semi_bad.flags
 
     # 4. XML wrapper includes page and citation attributes
     xml = wrap_untrusted_rag_chunks(

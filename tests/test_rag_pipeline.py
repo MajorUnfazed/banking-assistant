@@ -406,6 +406,104 @@ def test_temporal_edge_cases_and_malformed_as_of_date(monkeypatch: pytest.Monkey
     assert "$22.00" in rolled.chunks[0].text
     assert rolled.superseded_notice is None or "not yet active" not in rolled.superseded_notice
 
+    # 7. Post-roll-forward historical query (Jan 15, 2027 when today=2027-02-01) STILL returns POL-WIRE-003 ($22)
+    post_roll_hist = retriever.retrieve("What was the wire transfer fee on January 15, 2027?")
+    assert not post_roll_hist.abstain
+    assert post_roll_hist.chunks[0].document_id == "POL-WIRE-003"
+
+    # 8. Partial-amendment roll-forward preserves un-amended POL-WIRE-002 recall fee section on 2027-02-01
+    recall_2027 = retriever.retrieve("What is the current wire recall fee?")
+    assert not recall_2027.abstain
+    assert recall_2027.chunks[0].document_id == "POL-WIRE-002"
+
+    # 9. "before 2026" and include_inactive=True with inferred historical date ("in 2024")
+    monkeypatch.setenv("RAG_REFERENCE_DATE", "2026-12-02")
+    before_2026 = retriever.retrieve("What was the wire transfer fee before 2026?")
+    assert not before_2026.abstain
+    assert before_2026.as_of_date == "2025-12-31"
+    assert before_2026.chunks[0].document_id == "POL-WIRE-001"
+
+    inferred_inc = retriever.retrieve("What was the wire transfer fee in 2024?", include_inactive=True)
+    assert not inferred_inc.abstain
+    assert {c.document_id for c in inferred_inc.chunks} == {"POL-WIRE-001"}
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_doc"),
+    [
+        ("What is the fee for a replacement debit card?", "PROD-CARD-DEB-001"),
+        ("Can I get a travel credit card at Horizon?", "FAQ-RETAIL-001"),
+        ("What are Horizon's FDIC insurance limits?", "POL-INS-001"),
+        ("What is the home purchase loan down payment?", "PROD-LOAN-HOME-001"),
+        ("Can I dispute a fraudulent Netflix charge on my debit card?", "POL-DISP-001"),
+        ("Can I dispute an unauthorized Amazon purchase on my credit card?", "POL-DISP-001"),
+        ("What happens if I pay my credit card late?", "PROD-CARD-PRM-001"),
+        ("Can I get a gold overdraft facility?", "PROD-LOAN-EDU-001"),
+    ],
+)
+def test_unseen_natural_in_corpus_queries_do_not_falsely_abstain(query: str, expected_doc: str) -> None:
+    """Verify natural unseen customer queries retrieve grounded active docs instead of false abstentions."""
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve(query)
+    assert res.abstain is False, f"False abstention on '{query}': {res.abstain_reason} ({res.superseded_notice})"
+    assert expected_doc in {c.document_id for c in res.chunks[:3]}
+
+
+def test_active_numeric_conflict_normalization_unit_separation_and_three_doc_pairs() -> None:
+    """Verify `$20.00 == $20`, `$` never conflicts with `%`, and 3-doc conflicts (A==B!=C) are detected."""
+    from rag.retriever import RetrievedChunk, detect_active_numeric_conflicts
+
+    def _chunk(doc_id: str, text: str) -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=doc_id,
+            text=text,
+            score=0.80,
+            dense_score=0.72,
+            document_id=doc_id,
+            source="s.md",
+            version="1.0",
+            effective_date="2026-01-01",
+            validity_status="ACTIVE",
+            section="Fees",
+            page=None,
+            product_name="Wire Policy",
+            product_category="policy",
+            segment="All",
+            superseded_by="",
+            conflict_group="",
+            citation=f"[{doc_id}]",
+        )
+
+    assert detect_active_numeric_conflicts([_chunk("A", "Wire fee is $20.00"), _chunk("B", "Wire fee is $20")], "wire fee")[0] is False
+    assert detect_active_numeric_conflicts([_chunk("A", "Wire fee is $20.00"), _chunk("B", "Wire fee markup is 2.5%")], "wire fee")[0] is False
+    conflict, msg = detect_active_numeric_conflicts(
+        [_chunk("A", "Wire fee is $20.00"), _chunk("B", "Wire fee is $20"), _chunk("C", "Wire fee is $35.00")],
+        "wire fee",
+    )
+    assert conflict is True and msg is not None
+
+
+def test_needs_reingest_detects_embedding_model_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Changing EMBEDDING_MODEL triggers needs_reingest() even when corpus file hashes are unchanged."""
+    from rag.ingest import needs_reingest
+
+    mini_corpus = tmp_path / "corpus"
+    mini_corpus.mkdir()
+    mini_chroma = tmp_path / "chroma"
+    (mini_corpus / "doc.md").write_text(
+        "---\ndocument_id: POL-DRIFT-001\nversion: 1.0\neffective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\nproduct_name: Drift Test\nproduct_category: policy\n---\n"
+        "## Fee\n- Fee is $10.00.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is False
+
+    from shared.config import settings
+
+    monkeypatch.setattr(settings, "embedding_model", "different-embedding-model-v2")
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is True
+
 
 def test_retriever_cache_invalidates_on_in_place_update_and_delete(tmp_path: Path) -> None:
     """Verify manifest-fingerprint cache invalidation picks up in-place replacements and single-doc deletion."""

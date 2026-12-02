@@ -104,6 +104,19 @@ def _extract_error_text(result: Any) -> str:
     return _sanitize_error_text(" ".join(parts))
 
 
+_WRAPPER_PREFIX_RE = re.compile(r"^Error\s+calling\s+tool\s+['\"][^'\"]+['\"]\s*:\s*", re.IGNORECASE)
+_ANCHORED_DOMAIN_CODES: tuple[tuple[str, str], ...] = (
+    ("INVALID_PARAMS", "INVALID_PARAMS"),
+    ("INVALID_CURRENCY", "INVALID_CURRENCY"),
+    ("UNSUPPORTED_CURRENCY", "INVALID_CURRENCY"),
+    ("INVALID_AMOUNT", "INVALID_AMOUNT"),
+    ("ACCESS_DENIED_OR_NOT_FOUND", "ACCESS_DENIED_OR_NOT_FOUND"),
+    ("UNAUTHORIZED", "UNAUTHORIZED"),
+    ("FX_SERVICE_UNAVAILABLE", "FX_SERVICE_UNAVAILABLE"),
+    ("ACCOUNT_SERVICE_UNAVAILABLE", "ACCOUNT_SERVICE_UNAVAILABLE"),
+)
+
+
 def _classify_error_code(message: str) -> str:
     """Classify MCP error text safely: check schema validation errors BEFORE prefix-anchored domain codes."""
     stripped = (message or "").strip()
@@ -118,33 +131,13 @@ def _classify_error_code(message: str) -> str:
         or "EXTRA_FORBIDDEN" in upper
     ):
         return "INVALID_PARAMS"
-    if upper.startswith("ACCESS_DENIED_OR_NOT_FOUND") or upper == "ACCESS_DENIED_OR_NOT_FOUND":
-        return "ACCESS_DENIED_OR_NOT_FOUND"
-    if upper.startswith("UNAUTHORIZED"):
-        return "UNAUTHORIZED"
-    if upper.startswith("FX_SERVICE_UNAVAILABLE"):
-        return "FX_SERVICE_UNAVAILABLE"
-    if upper.startswith("ACCOUNT_SERVICE_UNAVAILABLE"):
-        return "ACCOUNT_SERVICE_UNAVAILABLE"
-    if upper.startswith("INVALID_CURRENCY") or upper.startswith("UNSUPPORTED_CURRENCY"):
-        return "INVALID_CURRENCY"
-    if upper.startswith("INVALID_AMOUNT"):
-        return "INVALID_AMOUNT"
-    # Fallback for FastMCP-wrapped tool messages ("Error calling tool '...': CODE: ...")
-    if "ACCESS_DENIED_OR_NOT_FOUND" in upper:
-        return "ACCESS_DENIED_OR_NOT_FOUND"
-    if "UNAUTHORIZED:" in upper:
-        return "UNAUTHORIZED"
-    if "FX_SERVICE_UNAVAILABLE:" in upper:
-        return "FX_SERVICE_UNAVAILABLE"
-    if "ACCOUNT_SERVICE_UNAVAILABLE:" in upper:
-        return "ACCOUNT_SERVICE_UNAVAILABLE"
-    if "INVALID_CURRENCY:" in upper or "UNSUPPORTED_CURRENCY:" in upper:
-        return "INVALID_CURRENCY"
-    if "INVALID_AMOUNT:" in upper:
-        return "INVALID_AMOUNT"
-    if "INVALID_PARAMS:" in upper:
-        return "INVALID_PARAMS"
+
+    # Strip any FastMCP wrapper prefix ("Error calling tool '...': ") before prefix-matching domain codes
+    unwrapped = _WRAPPER_PREFIX_RE.sub("", stripped).strip().upper()
+    for candidate in (upper, unwrapped):
+        for prefix, code in _ANCHORED_DOMAIN_CODES:
+            if candidate == prefix or candidate.startswith(f"{prefix}:") or candidate.startswith(f"{prefix} "):
+                return code
     return "MCP_TOOL_ERROR"
 
 
@@ -152,7 +145,8 @@ class _PersistentServerWorker:
     """Owns one FastMCP stdio Client and its AnyIO task group strictly inside a single dedicated asyncio.Task.
 
     Entering, calling, reconnecting, timeout-recycling, and shutting down the MCP subprocess all run
-    within this owner task, eliminating AnyIO cross-task cancel-scope RuntimeError completely.
+    within this owner task using Python 3.11+ `asyncio.timeout()`, eliminating AnyIO cross-task
+    cancel-scope RuntimeError completely across Python 3.11–3.14.
     """
 
     def __init__(
@@ -160,10 +154,13 @@ class _PersistentServerWorker:
         transport_factory: Callable[[], StdioTransport],
         timeout: float,
         server: Literal["fx", "account"],
+        *,
+        client_factory: Callable[[StdioTransport], Any] = Client,
     ) -> None:
         self._transport_factory = transport_factory
         self._timeout = timeout
         self._server = server
+        self._client_factory = client_factory
         self._queue: asyncio.Queue[tuple[str, tuple[Any, ...], asyncio.Future[Any]] | None] = asyncio.Queue()
         self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._task: asyncio.Task[None] | None = None
@@ -174,17 +171,15 @@ class _PersistentServerWorker:
 
     async def _run(self) -> None:
         stack: AsyncExitStack | None = None
-        client: Client | None = None
+        client: Any | None = None
 
-        async def _open() -> Client:
+        async def _open() -> Any:
             nonlocal stack, client
             s = AsyncExitStack()
             await s.__aenter__()
             try:
-                c = await asyncio.wait_for(
-                    s.enter_async_context(Client(self._transport_factory())),
-                    timeout=self._timeout,
-                )
+                async with asyncio.timeout(self._timeout):
+                    c = await s.enter_async_context(self._client_factory(self._transport_factory()))
                 stack, client = s, c
                 return c
             except Exception:
@@ -203,6 +198,13 @@ class _PersistentServerWorker:
                     await s.aclose()
                 except Exception as exc:
                     logger.warning("Error closing MCP server '%s': %s", self._server, exc)
+
+        async def _dispatch(active_client: Any, op: str, args: tuple[Any, ...]) -> Any:
+            async with asyncio.timeout(self._timeout):
+                if op == "list_tools":
+                    return await active_client.list_tools()
+                name, tool_args, meta = args
+                return await active_client.call_tool(name, tool_args, meta=meta, raise_on_error=False)
 
         try:
             await _open()
@@ -225,14 +227,7 @@ class _PersistentServerWorker:
                     if client is None:
                         await _open()
                     assert client is not None
-                    if op == "list_tools":
-                        res = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
-                    else:
-                        name, tool_args, meta = args
-                        res = await asyncio.wait_for(
-                            client.call_tool(name, tool_args, meta=meta, raise_on_error=False),
-                            timeout=self._timeout,
-                        )
+                    res = await _dispatch(client, op, args)
                     if not fut.done():
                         fut.set_result(res)
                 except TimeoutError as exc:
@@ -254,14 +249,7 @@ class _PersistentServerWorker:
                         await _close()
                         await _open()
                         assert client is not None
-                        if op == "list_tools":
-                            res = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
-                        else:
-                            name, tool_args, meta = args
-                            res = await asyncio.wait_for(
-                                client.call_tool(name, tool_args, meta=meta, raise_on_error=False),
-                                timeout=self._timeout,
-                            )
+                        res = await _dispatch(client, op, args)
                         if not fut.done():
                             fut.set_result(res)
                     except Exception as retry_exc:
@@ -293,6 +281,8 @@ class MCPClientManager:
         self,
         env_overrides: dict[str, str] | None = None,
         call_timeout_seconds: float | None = None,
+        *,
+        client_factory: Callable[[StdioTransport], Any] = Client,
     ) -> None:
         self._env_overrides = env_overrides or {}
         self._timeout = (
@@ -300,11 +290,8 @@ class MCPClientManager:
             if call_timeout_seconds is not None
             else settings.mcp_call_timeout_seconds
         )
+        self._client_factory = client_factory
         self._workers: dict[str, _PersistentServerWorker] = {}
-        # Retained for unit-test client injection compatibility
-        self._clients: dict[str, Client] = {}
-        self._stacks: dict[str, AsyncExitStack] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
         self._persistent: bool = False
 
     def _transport_for(self, server: Literal["fx", "account"]) -> StdioTransport:
@@ -315,13 +302,6 @@ class MCPClientManager:
         worker = self._workers.pop(server, None)
         if worker is not None:
             await worker.stop()
-        self._clients.pop(server, None)
-        stack = self._stacks.pop(server, None)
-        if stack is not None:
-            try:
-                await stack.aclose()
-            except Exception as exc:
-                logger.warning("Error closing MCP server '%s': %s", server, exc)
 
     async def start(self) -> None:
         """Open isolated persistent stdio sessions for FX and Account MCP servers with atomic rollback."""
@@ -330,11 +310,11 @@ class MCPClientManager:
         started_servers: list[Literal["fx", "account"]] = []
         try:
             for server in ("fx", "account"):
-                self._locks[server] = asyncio.Lock()
                 worker = _PersistentServerWorker(
                     lambda srv=server: self._transport_for(srv),
                     self._timeout,
                     server,
+                    client_factory=self._client_factory,
                 )
                 await worker.start()
                 self._workers[server] = worker
@@ -344,7 +324,6 @@ class MCPClientManager:
             self._persistent = False
             for srv in reversed(started_servers):
                 await self._disconnect_server(srv)
-            self._locks.clear()
             raise
 
     async def close(self) -> None:
@@ -357,16 +336,11 @@ class MCPClientManager:
         """Discover live tool definitions and JSON schemas via MCP `list_tools`."""
         if self._persistent and server in self._workers:
             tools = await self._workers[server].request("list_tools")
-        elif self._persistent and server in self._clients:
-            async with self._locks[server]:
-                tools = await asyncio.wait_for(self._clients[server].list_tools(), timeout=self._timeout)
         else:
             async with AsyncExitStack() as stack:
-                client = await asyncio.wait_for(
-                    stack.enter_async_context(Client(self._transport_for(server))),
-                    timeout=self._timeout,
-                )
-                tools = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
+                async with asyncio.timeout(self._timeout):
+                    client = await stack.enter_async_context(self._client_factory(self._transport_for(server)))
+                    tools = await client.list_tools()
 
         return [
             {
@@ -389,31 +363,10 @@ class MCPClientManager:
         if self._persistent and server in self._workers:
             return await self._workers[server].request("call_tool", name, arguments, meta)
 
-        if self._persistent and server in self._clients:
-            async with self._locks[server]:
-                try:
-                    return await asyncio.wait_for(
-                        self._clients[server].call_tool(
-                            name,
-                            arguments,
-                            meta=meta,
-                            raise_on_error=False,
-                        ),
-                        timeout=self._timeout,
-                    )
-                except TimeoutError:
-                    self._clients.pop(server, None)
-                    raise
-
         async with AsyncExitStack() as stack:
-            client = await asyncio.wait_for(
-                stack.enter_async_context(Client(self._transport_for(server))),
-                timeout=self._timeout,
-            )
-            return await asyncio.wait_for(
-                client.call_tool(name, arguments, meta=meta, raise_on_error=False),
-                timeout=self._timeout,
-            )
+            async with asyncio.timeout(self._timeout):
+                client = await stack.enter_async_context(self._client_factory(self._transport_for(server)))
+                return await client.call_tool(name, arguments, meta=meta, raise_on_error=False)
 
     async def call_fx_tool(
         self,

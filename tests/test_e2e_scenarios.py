@@ -541,3 +541,63 @@ async def test_customer_segment_and_card_tier_personalization_with_isolation() -
             assert r_cross.status_code == 200
             assert "ACCESS_DENIED_OR_NOT_FOUND" in r_cross.json()["answer"]
             assert "8940.50" not in r_cross.json()["answer"]
+
+
+@pytest.mark.asyncio
+async def test_composite_fallback_in_usd_to_eur_coreference_and_exchange_rate_non_rag() -> None:
+    """Verify 'in USD to EUR' targets EUR, coreference resolves 'that account', and 'exchange rate' skips RAG."""
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            headers = {"Authorization": f"Bearer {token}"}
+            sid = "sess-comp-edge"
+
+            # 1. "Convert my balance in USD to EUR at the current exchange rate" -> targets EUR and does NOT call RAG!
+            r1 = await client.post(
+                "/api/chat",
+                headers=headers,
+                json={"message": "Convert my balance in USD to EUR at the current exchange rate", "session_id": sid},
+            )
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert "EUR**" in d1["answer"]
+            assert "1 USD = 1.000000 USD" not in d1["answer"]
+            assert all(ev["server"] != "rag" for ev in d1["tool_events"])
+
+            # 2. Multi-turn coreference on composite balance conversion: establish ACC-A2, then "Convert that account balance to GBP"
+            r2 = await client.post(
+                "/api/chat",
+                headers=headers,
+                json={"message": "Check balance for ACC-A2", "session_id": sid},
+            )
+            assert r2.status_code == 200
+            r3 = await client.post(
+                "/api/chat",
+                headers=headers,
+                json={"message": "Convert that account balance to GBP", "session_id": sid},
+            )
+            assert r3.status_code == 200
+            d3 = r3.json()
+            assert "ACC-A2" in d3["answer"]
+            assert "GBP" in d3["answer"]
+
+
+@pytest.mark.asyncio
+async def test_per_ip_login_rate_limit_blocks_credential_stuffing_across_accounts() -> None:
+    """Verify per-IP 25/60s rate limit triggers HTTP 429 across distinct usernames."""
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for idx in range(25):
+                resp = await client.post(
+                    "/api/auth/login",
+                    json={"identifier": f"stuffing_user_{idx}@sandbox.bank", "password": "wrong"},
+                )
+                assert resp.status_code == 401
+            blocked = await client.post(
+                "/api/auth/login",
+                json={"identifier": "CIF10001", "password": "demo123"},
+            )
+            assert blocked.status_code == 429
+            assert "network" in blocked.json()["detail"].lower()

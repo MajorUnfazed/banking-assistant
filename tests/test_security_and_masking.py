@@ -202,6 +202,21 @@ def test_mcp_jwt_split_secret_audience_expiry_and_tampering() -> None:
     with pytest.raises(jwt.InvalidTokenError):
         verify_mcp_token(wrong_secret)
 
+    # Explicitly setting MCP_JWT_SECRET == JWT_SECRET must be rejected by Settings validator
+    from cryptography.fernet import Fernet
+    from pydantic import ValidationError
+
+    from shared.config import Settings
+
+    same_secret = "b" * 48
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            jwt_secret=same_secret,
+            mcp_jwt_secret=same_secret,
+            card_encryption_key=Fernet.generate_key().decode("ascii"),
+        )
+
 
 def test_audit_logger_writes_masked_jsonl_with_intact_correlation_id(tmp_path: Path) -> None:
     audit_file = tmp_path / "audit_test.jsonl"

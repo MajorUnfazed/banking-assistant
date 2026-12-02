@@ -288,6 +288,21 @@ async def test_recent_transactions_rejects_out_of_bounds_and_boolean_limit(bad_l
 
 
 @pytest.mark.asyncio
+async def test_recent_transactions_rejects_inverted_date_range() -> None:
+    """Verify start_date > end_date fails cleanly with INVALID_PARAMS."""
+    mgr = MCPClientManager()
+    res = await mgr.call_account_tool(
+        "get_recent_transactions",
+        {"start_date": "2026-12-10", "end_date": "2026-11-01"},
+        "CIF10001",
+        "iso-date-order",
+    )
+    assert res.ok is False
+    assert res.error_code == "INVALID_PARAMS"
+    assert "start_date" in (res.error_message or "").lower()
+
+
+@pytest.mark.asyncio
 async def test_account_mcp_masks_internal_sqlite_errors() -> None:
     """Point Account MCP at a missing DB file and verify zero raw SQLite diagnostics leak."""
     mgr = MCPClientManager(env_overrides={"DATABASE_PATH": "nonexistent_dir/missing_ledger.db"})

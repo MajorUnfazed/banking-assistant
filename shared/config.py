@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from cryptography.fernet import Fernet
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -144,6 +144,13 @@ class Settings(BaseSettings):
         except Exception as exc:
             raise ValueError("CARD_ENCRYPTION_KEY is not a valid URL-safe base64 Fernet key.") from exc
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_distinct_jwt_secrets(self) -> "Settings":
+        """Reject explicitly configured MCP_JWT_SECRET equal to JWT_SECRET to enforce domain separation."""
+        if self.mcp_jwt_secret and self.mcp_jwt_secret == self.jwt_secret:
+            raise ValueError("MCP_JWT_SECRET must be distinct from JWT_SECRET when explicitly configured.")
+        return self
 
     def get_mcp_jwt_secret(self) -> str:
         """Return dedicated MCP signing secret, or domain-separated HMAC key derived from jwt_secret."""

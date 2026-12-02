@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -201,9 +202,27 @@ async def test_llm_loop_strips_hallucinated_citations_and_appends_verified_sourc
 
         assert res.citation_verified is False
         assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
-        assert "CITATIONS_PROGRAMMATICALLY_APPENDED" in res.guardrail_flags
         assert "FAKE-DOC-999" not in res.answer
-        assert "POL-WIRE-002" in res.answer
+        assert "**Verified Sources:**" not in res.answer
+        assert any(c["document_id"] == "POL-WIRE-002" for c in res.citations)
+
+        # Clean grounded answer that merely omitted brackets DOES receive programmatic citation repair
+        step2_clean = _make_completion(content="Domestic wires cost $20.00 for Retail customers.")
+        fake_client_clean = MagicMock()
+        fake_client_clean.chat.completions.create = AsyncMock(side_effect=[step1, step2_clean])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_clean),
+        ):
+            res_clean = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire fee?",
+                history=[],
+                correlation_id="corr-llm-cit-clean",
+            )
+        assert res_clean.citation_verified is True
+        assert "CITATIONS_PROGRAMMATICALLY_APPENDED" in res_clean.guardrail_flags
+        assert "POL-WIRE-002" in res_clean.answer
     finally:
         await mcp_mgr.close()
 
@@ -493,5 +512,93 @@ async def test_llm_loop_fx_outage_with_fallback_rag_abstention_reports_fx_outage
         assert "unavailable" in res.answer.lower()
         assert "public policy" not in res.answer.lower()
         assert res.citations == []
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_skip_rag_grounded_revision_omits_empty_tools_and_succeeds() -> None:
+    """When skip-RAG catches hallucinated numbers, 1-turn grounded revision omits tools/tool_choice and succeeds."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            content="The domestic wire fee is $999.00 [POL-FAKE-999 | v1.0 | Fake | Effective 2026-01-01]."
+        )
+        step2 = _make_completion(
+            content=(
+                "The outgoing domestic wire transfer fee for Retail customers is $20.00 per wire "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        seen_kwargs: list[dict[str, Any]] = []
+
+        async def _fake_create(**kwargs: Any) -> Any:
+            seen_kwargs.append(kwargs)
+            return step1 if len(seen_kwargs) == 1 else step2
+
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=_fake_create)
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire transfer fee?",
+                history=[],
+                correlation_id="corr-llm-grounded-rev",
+            )
+
+        assert len(seen_kwargs) == 2
+        assert "tools" not in seen_kwargs[1]
+        assert "tool_choice" not in seen_kwargs[1]
+        assert "RAG_VERIFICATION_FORCED" in res.guardrail_flags
+        assert "GROUNDED_REVISION_APPLIED" in res.guardrail_flags
+        assert res.citation_verified is True
+        assert "$20.00" in res.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_discovery_recovers_dropped_server_tools() -> None:
+    """After a TTL-expired partial discovery drops FX tools, _resolve_tool_server refreshes and recovers them."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=True,
+        )
+        # First full discovery populates cache
+        await orch._get_openai_tool_defs()
+        assert orch._tool_server_map.get("convert_currency") == "fx"
+
+        # Simulate TTL expiry + FX server transient failure during refresh
+        orch._tool_defs_cached_at = 0.0
+        real_list = mcp_mgr.list_server_tools
+
+        async def _flaky_list(server: str) -> list[dict[str, Any]]:
+            if server == "fx":
+                raise RuntimeError("FX temporarily restarting")
+            return await real_list(server)  # type: ignore[arg-type]
+
+        with patch.object(mcp_mgr, "list_server_tools", side_effect=_flaky_list):
+            await orch._get_openai_tool_defs()
+        assert "convert_currency" not in orch._tool_server_map
+        assert orch._partial_discovery is True
+
+        # Now FX is back: _resolve_tool_server MUST refresh and recover 'fx'
+        resolved = await orch._resolve_tool_server("convert_currency")
+        assert resolved == "fx"
+        assert orch._partial_discovery is False
     finally:
         await mcp_mgr.close()

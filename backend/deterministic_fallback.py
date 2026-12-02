@@ -15,8 +15,22 @@ _NON_CURRENCY_3 = frozenset({"THE", "FOR", "AND", "NOT", "CAN", "HOW", "ARE", "Y
 _CONVERT_RE = re.compile(
     rf"(?i)(?:convert|change|exchange|how\s+much\s+is)\s+\$?(-?[\d,]+(?:\.\d+)?)\s*{_ANY_ISO_CODE}\s+(?:to|into|in)\s+{_ANY_ISO_CODE}\b"
 )
-_CONVERT_BALANCE_RE = re.compile(
-    rf"(?i)convert\s+my\s+.*?(?:balance|account|savings|checking|current|ACC-[A-Z0-9]+).*?\b(?:to|into|in)\s+{_ANY_ISO_CODE}\b"
+_CONVERT_BALANCE_TO_RE = re.compile(
+    rf"(?i)convert\s+(?:my|that|the)\s+.*?(?:balance|account|savings|checking|current|ACC-[A-Z0-9]+).*?\b(?:to|into)\s+{_ANY_ISO_CODE}\b"
+)
+_CONVERT_BALANCE_IN_RE = re.compile(
+    rf"(?i)convert\s+(?:my|that|the)\s+.*?(?:balance|account|savings|checking|current|ACC-[A-Z0-9]+).*?\bin\s+{_ANY_ISO_CODE}\b"
+)
+_COMPANION_POLICY_KEYWORDS: tuple[str, ...] = (
+    "policy",
+    "fee",
+    "wire",
+    "limit",
+    "dispute",
+    "charge",
+    "interest rate",
+    "apy",
+    "apr",
 )
 _RATE_RE = re.compile(
     rf"(?i)(?:exchange\s+rate|fx\s+rate|rate)\s+(?:for|from|between)?\s*{_ANY_ISO_CODE}\s*(?:to|/|and|-)\s*{_ANY_ISO_CODE}\b"
@@ -133,94 +147,99 @@ def _render_rag_sections(rag_res: RetrievalResult, *, max_chunks: int | None = N
     return "\n\n".join(lines)
 
 
-async def run_deterministic_fallback(
+async def _handle_composite_balance_conversion(
     *,
+    msg: str,
+    msg_lower: str,
+    target_ccy: str,
     cif_number: str,
-    user_message: str,
     history: list[dict[str, str]],
     correlation_id: str,
     customer_context: dict[str, Any] | None,
     run_rag_fn: Callable[..., tuple[RetrievalResult, str]],
     run_mcp_fn: Callable[..., Awaitable[tuple[MCPToolResult, str]]],
+    citations: list[dict[str, Any]],
+    tool_events: list[dict[str, Any]],
+    flags: list[str],
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, list[str]]:
-    """Deterministic multi-tool fallback executing real RAG + FastMCP 4 tools cleanly."""
-    citations: list[dict[str, Any]] = []
-    tool_events: list[dict[str, Any]] = []
-    flags: list[str] = []
-    msg = user_message.strip()
-    msg_lower = msg.lower()
+    """Execute composite Account -> FX (-> optional companion RAG) workflow."""
+    resolved_acct = resolve_followup_account_id(msg, history)
+    bal_args = {"account_id": resolved_acct} if resolved_acct else {}
+    bal_res, _ = await run_mcp_fn("get_account_balance", bal_args, cif_number, correlation_id, tool_events)
+    sections: list[str] = []
+    if not bal_res.ok or not bal_res.data:
+        sections.append(format_account_error(bal_res, "account balance"))
+    else:
+        accts = bal_res.data.get("accounts") or []
+        chosen = None
+        if resolved_acct:
+            chosen = next((a for a in accts if a["account_id"].upper() == resolved_acct), None)
+        elif "checking" in msg_lower or "current" in msg_lower:
+            chosen = next((a for a in accts if a["account_type"] == "CURRENT"), None)
+        elif "savings" in msg_lower:
+            chosen = next((a for a in accts if "SAVINGS" in a["account_type"]), None)
+        chosen = chosen or (accts[0] if accts else None)
 
-    # 0. Composite Multi-Tool Workflow: "Convert my [checking/savings/ACC-A2] balance to EUR [and tell me policy...]"
-    comp_conv = _CONVERT_BALANCE_RE.search(msg)
-    if comp_conv and comp_conv.group(1).upper() not in _NON_CURRENCY_3:
-        target_ccy = comp_conv.group(1).upper()
-        explicit_comp_acct = _ACCOUNT_ID_RE.search(msg)
-        bal_args = {"account_id": explicit_comp_acct.group(1).upper()} if explicit_comp_acct else {}
-        bal_res, _ = await run_mcp_fn("get_account_balance", bal_args, cif_number, correlation_id, tool_events)
-        sections: list[str] = []
-        if not bal_res.ok or not bal_res.data:
-            sections.append(format_account_error(bal_res, "account balance"))
-        else:
-            accts = bal_res.data.get("accounts") or []
-            chosen = None
-            if explicit_comp_acct:
-                want_id = explicit_comp_acct.group(1).upper()
-                chosen = next((a for a in accts if a["account_id"].upper() == want_id), None)
-            elif "checking" in msg_lower or "current" in msg_lower:
-                chosen = next((a for a in accts if a["account_type"] == "CURRENT"), None)
-            elif "savings" in msg_lower:
-                chosen = next((a for a in accts if "SAVINGS" in a["account_type"]), None)
-            chosen = chosen or (accts[0] if accts else None)
-
-            if chosen:
-                sections.append(
-                    f"**Account Balance ({chosen['account_id']} — {chosen['account_type']}, "
-                    f"{chosen['masked_account_number']}):** {chosen['currency']} {chosen['balance']} "
-                    f"*(Status: {chosen['status']})*"
-                )
-                fx_res, _ = await run_mcp_fn(
-                    "convert_currency",
-                    {
-                        "amount": chosen["balance"],
-                        "from_currency": chosen["currency"],
-                        "to_currency": target_ccy,
-                    },
-                    cif_number,
-                    correlation_id,
-                    tool_events,
-                )
-                if fx_res.ok and fx_res.data:
-                    d = fx_res.data
-                    warn = f"\n> **Warning:** {d['warning']}" if d.get("is_stale") and d.get("warning") else ""
-                    sections.append(
-                        f"**Currency Conversion:** {d['original_amount']} {d['from_currency']} = "
-                        f"**{d['converted_amount']} {d['to_currency']}** "
-                        f"(Rate: `1 {d['from_currency']} = {d['rate']} {d['to_currency']}`, "
-                        f"Source: {d['source']}, Timestamp: `{d['timestamp']}`){warn}"
-                    )
-                else:
-                    sections.append(f"**Currency Conversion:** Unavailable ({fx_res.error_code}).")
-
-        # Also answer companion policy clause if asked, offloading RAG off the asyncio event loop
-        if any(kw in msg_lower for kw in ("policy", "fee", "wire", "limit", "rate", "dispute", "charge")):
-            comp_obsolete: list[dict[str, Any]] = []
-            rag_res, _ = await asyncio.to_thread(
-                run_rag_fn,
-                msg,
-                None,
-                citations,
-                tool_events,
-                flags,
-                customer_context=customer_context,
-                obsolete_citations_out=comp_obsolete,
+        if chosen:
+            sections.append(
+                f"**Account Balance ({chosen['account_id']} — {chosen['account_type']}, "
+                f"{chosen['masked_account_number']}):** {chosen['currency']} {chosen['balance']} "
+                f"*(Status: {chosen['status']})*"
             )
-            if not rag_res.abstain:
-                sections.append(_render_rag_sections(rag_res, max_chunks=3))
+            fx_res, _ = await run_mcp_fn(
+                "convert_currency",
+                {
+                    "amount": chosen["balance"],
+                    "from_currency": chosen["currency"],
+                    "to_currency": target_ccy,
+                },
+                cif_number,
+                correlation_id,
+                tool_events,
+            )
+            if fx_res.ok and fx_res.data:
+                d = fx_res.data
+                warn = f"\n> **Warning:** {d['warning']}" if d.get("is_stale") and d.get("warning") else ""
+                sections.append(
+                    f"**Currency Conversion:** {d['original_amount']} {d['from_currency']} = "
+                    f"**{d['converted_amount']} {d['to_currency']}** "
+                    f"(Rate: `1 {d['from_currency']} = {d['rate']} {d['to_currency']}`, "
+                    f"Source: {d['source']}, Timestamp: `{d['timestamp']}`){warn}"
+                )
             else:
-                sections.append(f"**Policy Inquiry:** {format_abstained_answer(rag_res)}")
-        return "\n\n".join(sections), citations, tool_events, False, flags
+                sections.append(f"**Currency Conversion:** Unavailable ({fx_res.error_code}).")
 
-    # 1. FX Supported Currencies
+    if any(kw in msg_lower for kw in _COMPANION_POLICY_KEYWORDS):
+        comp_obsolete: list[dict[str, Any]] = []
+        rag_res, _ = await asyncio.to_thread(
+            run_rag_fn,
+            msg,
+            None,
+            citations,
+            tool_events,
+            flags,
+            customer_context=customer_context,
+            obsolete_citations_out=comp_obsolete,
+        )
+        if not rag_res.abstain:
+            sections.append(_render_rag_sections(rag_res, max_chunks=3))
+        else:
+            sections.append(f"**Policy Inquiry:** {format_abstained_answer(rag_res)}")
+    return "\n\n".join(sections), citations, tool_events, False, flags
+
+
+async def _handle_fx_intent(
+    *,
+    msg: str,
+    msg_lower: str,
+    cif_number: str,
+    correlation_id: str,
+    run_mcp_fn: Callable[..., Awaitable[tuple[MCPToolResult, str]]],
+    citations: list[dict[str, Any]],
+    tool_events: list[dict[str, Any]],
+    flags: list[str],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, list[str]] | None:
+    """Route supported-currencies, explicit conversion, and FX pair rate queries."""
     if any(p in msg_lower for p in ("supported currenc", "which currencies", "list currencies", "available currencies")):
         res, _ = await run_mcp_fn("list_supported_currencies", {}, cif_number, correlation_id, tool_events)
         if res.ok and res.data:
@@ -234,7 +253,6 @@ async def run_deterministic_fallback(
                 flags,
             )
 
-    # 2. FX Currency Conversion (explicit numeric amount — supports any 3-letter ISO code for clean INVALID_CURRENCY errors)
     conv_match = _CONVERT_RE.search(msg)
     if (
         conv_match
@@ -287,7 +305,6 @@ async def run_deterministic_fallback(
             flags,
         )
 
-    # 3. FX Exchange Rate Lookup
     rate_match = _RATE_RE.search(msg) or (
         _PAIR_ONLY_RE.search(msg)
         if any(k in msg_lower for k in ("rate", "fx", "currency", "exchange", "convert"))
@@ -340,8 +357,22 @@ async def run_deterministic_fallback(
             False,
             flags,
         )
+    return None
 
-    # 4. Account MCP: Specific Transaction Status
+
+async def _handle_account_intent(
+    *,
+    msg: str,
+    msg_lower: str,
+    cif_number: str,
+    history: list[dict[str, str]],
+    correlation_id: str,
+    run_mcp_fn: Callable[..., Awaitable[tuple[MCPToolResult, str]]],
+    citations: list[dict[str, Any]],
+    tool_events: list[dict[str, Any]],
+    flags: list[str],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, list[str]] | None:
+    """Route transaction status, customer cards, recent transactions, and balance queries."""
     txn_match = _TXN_ID_RE.search(msg)
     if txn_match:
         txn_id = txn_match.group(1).upper()
@@ -368,18 +399,12 @@ async def run_deterministic_fallback(
             flags,
         )
 
-    # 5. Account MCP: Customer Cards
     is_cards_intent = (
         any(
             kw in msg_lower
             for kw in (
-                "my cards",
-                "my credit card",
-                "my debit card",
-                "what cards do i have",
-                "show my cards",
-                "list my cards",
-                "my credit limit",
+                "my cards", "my credit card", "my debit card", "what cards do i have",
+                "show my cards", "list my cards", "my credit limit",
             )
         )
         and not any(
@@ -393,7 +418,7 @@ async def run_deterministic_fallback(
             card_type = "DEBIT"
         elif "credit" in msg_lower and "debit" not in msg_lower:
             card_type = "CREDIT"
-        args = {"card_type": card_type} if card_type else {}
+        args: dict[str, Any] = {"card_type": card_type} if card_type else {}
         res, _ = await run_mcp_fn("get_customer_cards", args, cif_number, correlation_id, tool_events)
         if not res.ok or res.data is None:
             return format_account_error(res, "cards"), citations, tool_events, False, flags
@@ -408,7 +433,6 @@ async def run_deterministic_fallback(
             )
         return "\n".join(lines), citations, tool_events, False, flags
 
-    # 6. Account MCP: Recent Transactions (fixes 'limit' collision when 'limit N' is a txn count!)
     explicit_acct = _ACCOUNT_ID_RE.search(msg)
     is_policy_limit_q = any(
         pol in msg_lower for pol in ("policy", "atm limit", "withdrawal limit", "pos limit", "daily limit", "deposit limit")
@@ -417,31 +441,25 @@ async def run_deterministic_fallback(
         any(
             kw in msg_lower
             for kw in (
-                "recent transaction",
-                "transactions",
-                "recent activity",
-                "last transactions",
-                "statement",
-                "spending history",
-                "my debits",
-                "my credits",
+                "recent transaction", "transactions", "recent activity", "last transactions",
+                "statement", "spending history", "my debits", "my credits",
             )
         )
         and not is_policy_limit_q
     )
     if is_txn_intent:
         target_acct = resolve_followup_account_id(msg, history)
-        args: dict[str, Any] = {}
+        txn_args: dict[str, Any] = {}
         if target_acct:
-            args["account_id"] = target_acct
+            txn_args["account_id"] = target_acct
         lim_match = _TXN_LIMIT_RE.search(msg)
         if lim_match:
-            args["limit"] = int(lim_match.group(1))
+            txn_args["limit"] = int(lim_match.group(1))
         if "pending" in msg_lower:
-            args["status"] = "PENDING"
+            txn_args["status"] = "PENDING"
         elif "failed" in msg_lower:
-            args["status"] = "FAILED"
-        res, _ = await run_mcp_fn("get_recent_transactions", args, cif_number, correlation_id, tool_events)
+            txn_args["status"] = "FAILED"
+        res, _ = await run_mcp_fn("get_recent_transactions", txn_args, cif_number, correlation_id, tool_events)
         if not res.ok or res.data is None:
             return format_account_error(res, "transactions"), citations, tool_events, False, flags
 
@@ -458,29 +476,21 @@ async def run_deterministic_fallback(
             )
         return "\n".join(lines), citations, tool_events, False, flags
 
-    # 7. Account MCP: Account Balances
     is_balance_intent = (
         any(
             kw in msg_lower
             for kw in (
-                "my balance",
-                "account balance",
-                "checking balance",
-                "savings balance",
-                "show my accounts",
-                "my accounts",
-                "how much money do i have",
-                "balance of acc-",
-                "balance for acc-",
-                "check balance",
+                "my balance", "account balance", "checking balance", "savings balance",
+                "show my accounts", "my accounts", "how much money do i have",
+                "balance of acc-", "balance for acc-", "check balance",
             )
         )
         or (explicit_acct is not None and not any(pol in msg_lower for pol in ("policy", "apy", "apr", "loan")))
     )
     if is_balance_intent:
         target_acct = resolve_followup_account_id(msg, history)
-        args = {"account_id": target_acct} if target_acct else {}
-        res, _ = await run_mcp_fn("get_account_balance", args, cif_number, correlation_id, tool_events)
+        bal_args = {"account_id": target_acct} if target_acct else {}
+        res, _ = await run_mcp_fn("get_account_balance", bal_args, cif_number, correlation_id, tool_events)
         if not res.ok or res.data is None:
             return format_account_error(res, "account"), citations, tool_events, False, flags
 
@@ -495,6 +505,73 @@ async def run_deterministic_fallback(
             )
         lines.append(f"\n_As of `{res.data.get('as_of', '')}` | Source: {res.data.get('source', 'Core Ledger')}_")
         return "\n".join(lines), citations, tool_events, False, flags
+
+    return None
+
+
+async def run_deterministic_fallback(
+    *,
+    cif_number: str,
+    user_message: str,
+    history: list[dict[str, str]],
+    correlation_id: str,
+    customer_context: dict[str, Any] | None,
+    run_rag_fn: Callable[..., tuple[RetrievalResult, str]],
+    run_mcp_fn: Callable[..., Awaitable[tuple[MCPToolResult, str]]],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, list[str]]:
+    """Deterministic multi-tool fallback executing real RAG + FastMCP 4 tools cleanly."""
+    citations: list[dict[str, Any]] = []
+    tool_events: list[dict[str, Any]] = []
+    flags: list[str] = []
+    msg = user_message.strip()
+    msg_lower = msg.lower()
+
+    # 0. Composite Multi-Tool Workflow: prefer explicit `to|into <CCY>` over `in <CCY>` so "in USD to EUR" targets EUR
+    comp_conv = _CONVERT_BALANCE_TO_RE.search(msg) or _CONVERT_BALANCE_IN_RE.search(msg)
+    if comp_conv and comp_conv.group(1).upper() not in _NON_CURRENCY_3:
+        return await _handle_composite_balance_conversion(
+            msg=msg,
+            msg_lower=msg_lower,
+            target_ccy=comp_conv.group(1).upper(),
+            cif_number=cif_number,
+            history=history,
+            correlation_id=correlation_id,
+            customer_context=customer_context,
+            run_rag_fn=run_rag_fn,
+            run_mcp_fn=run_mcp_fn,
+            citations=citations,
+            tool_events=tool_events,
+            flags=flags,
+        )
+
+    # 1-3. FX MCP workflows
+    fx_reply = await _handle_fx_intent(
+        msg=msg,
+        msg_lower=msg_lower,
+        cif_number=cif_number,
+        correlation_id=correlation_id,
+        run_mcp_fn=run_mcp_fn,
+        citations=citations,
+        tool_events=tool_events,
+        flags=flags,
+    )
+    if fx_reply is not None:
+        return fx_reply
+
+    # 4-7. Account MCP workflows
+    acct_reply = await _handle_account_intent(
+        msg=msg,
+        msg_lower=msg_lower,
+        cif_number=cif_number,
+        history=history,
+        correlation_id=correlation_id,
+        run_mcp_fn=run_mcp_fn,
+        citations=citations,
+        tool_events=tool_events,
+        flags=flags,
+    )
+    if acct_reply is not None:
+        return acct_reply
 
     # 8. Public Policy & Product RAG (offloaded off asyncio event loop)
     rag_res, _ = await asyncio.to_thread(

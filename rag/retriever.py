@@ -1,24 +1,34 @@
 """True Hybrid (Dense Chroma HNSW + BM25Okapi + RRF + CrossEncoder Reranker) & Temporally Version-Aware RAG Retriever."""
 
-import calendar
 import hashlib
 import math
 import re
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import chromadb
 import numpy as np
 
-from rag.bm25 import BANKING_SYNONYMS, STOPWORDS, BM25Index, stem_token, tokenize_text
+from rag.bm25 import BANKING_SYNONYMS, BM25Index, stem_token
+from rag.grounding import (
+    _WORD_RE,
+    check_corpus_entity_grounding,
+    detect_active_numeric_conflicts,
+)
 from rag.ingest import (
     _MANIFEST_FILENAME,
     LocalSentenceTransformerEmbeddingFunction,
     get_sentence_transformer,
+)
+from rag.temporal import (
+    extract_temporal_intent,
+    is_chunk_effective_on,
+    parse_iso_date,
+    select_latest_rolled_upcoming_ids,
 )
 from shared.config import settings
 from shared.fx_state import env_bool
@@ -28,6 +38,19 @@ if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
 
 logger = get_logger("rag_retriever")
+
+# Backward-compatible re-exports for callers importing temporal/grounding helpers from rag.retriever
+_parse_iso_date = parse_iso_date
+__all__ = [
+    "BankingRAGRetriever",
+    "RetrievalResult",
+    "RetrievedChunk",
+    "check_corpus_entity_grounding",
+    "detect_active_numeric_conflicts",
+    "extract_temporal_intent",
+    "format_citation",
+    "get_cross_encoder",
+]
 
 _RERANKER_CACHE: dict[str, Any] = {}
 _RERANKER_LOCK = threading.Lock()
@@ -53,53 +76,18 @@ def get_cross_encoder(model_name: str | None = None) -> "CrossEncoder | None":
 _COMPARISON_RE = re.compile(
     r"(?i)\b(compare|comparison|versus|vs\.?|difference\s+between|side[-\s]by[-\s]side|better\s+between)\b"
 )
-_VERSION_DIFF_RE = re.compile(
-    r"(?i)\b(v\d+(?:\.\d+)?\s+(?:to|vs\.?|versus|and)\s+v\d+(?:\.\d+)?|"
-    r"how\s+did\s+.+\s+change|previous\s+version|old\s+vs\.?\s+new|fee\s+change\s+from|superseded\s+fee)\b"
-)
-_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
-_BEFORE_MONTH_DAY_YEAR_RE = re.compile(
-    r"(?i)\b(?:before|prior\s+to)\s+"
-    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
-    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
-    r"(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\s+)(20\d{2})\b"
-)
-_MONTH_DAY_YEAR_RE = re.compile(
-    r"(?i)\b(?:as\s+of\s+|on\s+|effective\s+|starting\s+|from\s+)?"
-    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
-    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
-    r"(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\s+)(20\d{2})\b"
-)
-_BEFORE_MONTH_YEAR_RE = re.compile(
-    r"(?i)\b(?:before|prior\s+to)\s+"
-    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
-    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+(20\d{2})\b"
-)
-_MONTH_YEAR_RE = re.compile(
-    r"(?i)\b(?:as\s+of\s+|in\s+|for\s+|effective\s+|starting\s+|from\s+)?"
-    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
-    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+(20\d{2})\b"
-)
-_YEAR_RE = re.compile(
-    r"(?i)\b(?:in|as\s+of|for|during|starting|from|effective|upcoming|scheduled)\s+(20\d{2})\b|"
-    r"\b(20\d{2})\s+(?:annual\s+fee|wire\s+fee|fee\s+schedule|policy|schedule|rates?|limits?|terms)\b"
-)
-_MONTH_MAP: dict[str, int] = {
-    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
-    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
-    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
-    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
-}
 
-# Lightweight domain query expansion for dense vector + CrossEncoder recall
+# General banking vocabulary expansions for dense vector + CrossEncoder recall
 _DENSE_QUERY_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bcds?\b"), "fixed deposit certificate of deposit term deposit"),
     (re.compile(r"(?i)\bbreak\b.*\b(cd|deposit|fd)\b"), "early withdrawal premature withdrawal penalty"),
     (re.compile(r"(?i)\b([6-9]\d)\s*[- ]?year[- ]?old\b"), "senior citizen"),
-    (re.compile(r"(?i)\b(unused|inactive|not\s+touched|haven'?t\s+used)\b.*\baccount\b"), "dormant account dormancy inactivity"),
-    (re.compile(r"(?i)\bdispute\b.*\bcharge\b"), "dispute chargeback unauthorized transaction"),
+    (re.compile(r"(?i)\b(unused|inactive|(?:haven'?t|not)\s+(?:used|touched|accessed))\b.*\baccount\b"), "dormant account dormancy inactivity"),
+    (re.compile(r"(?i)\b(dispute|fraudulent|unauthorized)\b.*\b(charge|purchase|transaction)\b"), "dispute chargeback unauthorized transaction"),
+    (re.compile(r"(?i)(?:\b(late|missed|overdue)\b.*\b(pay|payment|bill|card|emi)\b|\b(pay|payment|bill|card|emi)\b.*\b(late|missed|overdue)\b)"), "late payment fee penalty grace period"),
     (re.compile(r"(?i)\b(women|female)\b.*\b(loan|education|discount|concession)\b"), "female student concession education loan"),
     (re.compile(r"(?i)\b(travel(?:l?ing)?|abroad|overseas)\b.*\b(card|notify|notice|use)\b"), "travel notice card abroad foreign transaction"),
+    (re.compile(r"(?i)\bfdic\b"), "deposit insurance policy coverage limit"),
 )
 
 # Static aliases complement dynamic corpus product_name matching for side-by-side comparison queries
@@ -139,97 +127,6 @@ _PRODUCT_ALIASES: dict[str, tuple[str, ...]] = {
     "Deposit Insurance Policy": ("deposit insurance", "fdic"),
 }
 
-_MONETARY_OR_RATE_RE = re.compile(r"\$\d[\d,]*(?:\.\d{2})?|\b\d+(?:\.\d+)?%")
-_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-
-# Universal banking product head nouns & conversational glue words for corpus-driven OOC grounding
-_BANKING_HEAD_NOUNS: frozenset[str] = frozenset(
-    {
-        "account", "accounts", "card", "cards", "loan", "loans", "deposit", "deposits",
-        "insurance", "mortgage", "mortgages", "check", "checks", "cheque", "cheques",
-        "checking", "savings", "transfer", "transfers", "wire", "wires", "credit", "debit",
-        "trading", "brokerage", "investment", "investments", "fund", "funds", "order",
-        "orders", "equity", "wallet", "banking", "financing", "refinancing", "overdraft",
-        "overdrafts", "custody", "plan", "plans", "lease", "leasing",
-    }
-)
-_ATTRIBUTE_HEAD_NOUNS: frozenset[str] = frozenset(
-    {"fee", "fees", "rate", "rates", "limit", "limits", "penalty", "penalties", "charge", "charges"}
-)
-_GENERIC_MODIFIERS: frozenset[str] = STOPWORDS | frozenset(
-    {
-        "all", "any", "some", "each", "every", "other", "another", "no", "new", "old",
-        "active", "previous", "past", "future", "upcoming", "latest", "scheduled",
-        "standard", "basic", "regular", "normal", "general", "everyday", "bank",
-        "monthly", "daily", "annual", "yearly", "total", "minimum", "maximum", "min",
-        "max", "average", "high", "low", "lower", "higher", "best", "good", "better",
-        "free", "zero", "extra", "additional", "special", "international", "domestic",
-        "foreign", "overseas", "outgoing", "incoming", "local", "online", "digital",
-        "mobile", "paper", "physical", "electronic", "early", "late", "premature",
-        "lost", "stolen", "frozen", "dormant", "inactive", "unused", "closed", "open",
-        "opening", "closing", "get", "getting", "have", "having", "use", "using",
-        "make", "making", "send", "sending", "receive", "receiving", "pay", "paying",
-        "break", "breaking", "compare", "comparing", "versus", "vs", "between",
-        "eligible", "qualify", "apply", "first", "second", "third", "single", "joint",
-        "multi", "two", "three", "five", "six", "ten", "usd", "eur", "gbp", "inr",
-        "jpy", "cad", "aud", "sgd", "chf", "aed", "offer", "offers", "provide",
-        "provides", "support", "supports", "allow", "allows", "charge", "charges",
-        "cost", "costs", "fee", "fees", "rate", "rates", "limit", "limits", "policy",
-        "policies", "terms", "rules", "details", "benefits", "perks", "features",
-        "current", "effective", "superseded", "expired", "tier", "tiers", "level",
-        "much", "many", "long", "big", "small", "large", "full", "own", "only",
-        "same", "different", "type", "types", "kind", "kinds", "way", "ways",
-        "need", "want", "looking", "check", "find", "know", "explain", "list",
-        "my", "your", "our", "their", "a", "an", "the", "this", "that", "one",
-    }
-)
-_ENTITY_SKIP_WORDS: frozenset[str] = frozenset(
-    {
-        "i", "hi", "hello", "hey", "please", "thanks", "sorry", "yes", "no", "ok",
-        "us", "uk", "eu",
-        "horizon", "sandbox", "bank", "banking", "q", "a", "v1", "v2", "v3",
-        "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may",
-        "jun", "june", "jul", "july", "aug", "august", "sep", "sept", "september",
-        "oct", "october", "nov", "november", "dec", "december",
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-        "usd", "eur", "gbp", "inr", "jpy", "cad", "aud", "sgd", "chf", "aed",
-        "what", "how", "when", "where", "which", "who", "why", "can", "could", "would",
-        "should", "does", "do", "did", "is", "are", "was", "were", "will", "if",
-        "compare", "explain", "list", "tell", "show", "give", "describe", "check",
-        "as", "in", "on", "for", "of", "to", "from", "with", "about", "by", "at",
-        "before", "after", "prior", "during", "since", "until", "effective", "starting",
-    }
-)
-_FEATURE_INQUIRY_RE = re.compile(
-    r"(?i)\b(?:support|offer|accept|provide|allow|enable|have|carry|issue|"
-    r"fee\s+for|fees\s+for|rate\s+for|rates\s+for|cost\s+of|charge\s+for)\s+"
-    r"(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9'-]{2,})\b"
-)
-_LOCATION_PREPOSITIONS: frozenset[str] = frozenset({"to", "in", "from", "across", "visiting", "outside", "while"})
-_INTERNATIONAL_CORPUS_HINTS: frozenset[str] = frozenset(
-    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc"}
-)
-_DOC_ID_TOKEN_RE = re.compile(r"^(?:POL|PROD|FAQ)-[A-Z0-9-]+$")
-_CONFLICT_GENERIC_TOKENS: frozenset[str] = frozenset(
-    {
-        "fee", "rate", "limit", "card", "account", "loan", "bank", "horizon",
-        "customer", "annual", "monthly", "daily", "per", "day", "year", "month",
-        "usd", "standard", "minimum", "maximum", "apy", "apr", "amount", "charge",
-    }
-)
-
-
-def _parse_iso_date(raw: str | None) -> date | None:
-    if not raw or not raw.strip():
-        return None
-    cleaned = raw.strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
-        return None
-    try:
-        return datetime.strptime(cleaned, "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
 
 def _version_tuple(version: str) -> tuple[int, ...]:
     nums = re.findall(r"\d+", str(version or "0"))
@@ -246,241 +143,12 @@ def format_citation(meta: dict[str, Any]) -> str:
     )
 
 
-def extract_temporal_intent(
-    query: str,
-    *,
-    today: date | None = None,
-) -> tuple[date | None, bool]:
-    """Extract an explicit historical/future `as_of_date` and version-diff intent from `query`."""
-    current = today or settings.get_reference_date()
-    is_version_diff = bool(_VERSION_DIFF_RE.search(query))
-
-    # 1. Explicit ISO date (e.g. 2026-06-01)
-    iso_match = _ISO_DATE_RE.search(query)
-    if iso_match:
-        parsed = _parse_iso_date(iso_match.group(0))
-        if parsed is not None:
-            # Handle "before 2026-07-15" -> 2026-07-14
-            prefix = query[: iso_match.start()].lower().rstrip()
-            if prefix.endswith(("before", "prior to")):
-                parsed = parsed - timedelta(days=1)
-            return parsed, is_version_diff
-
-    # 2. "before July 15, 2026" / "prior to July 15 2026"
-    bmdy = _BEFORE_MONTH_DAY_YEAR_RE.search(query)
-    if bmdy:
-        month = _MONTH_MAP[bmdy.group(1).lower()]
-        day = int(bmdy.group(2))
-        year = int(bmdy.group(3))
-        max_day = calendar.monthrange(year, month)[1]
-        if 1 <= day <= max_day:
-            return date(year, month, day) - timedelta(days=1), is_version_diff
-
-    # 3. "July 15, 2026" / "effective January 1, 2027"
-    mdy = _MONTH_DAY_YEAR_RE.search(query)
-    if mdy:
-        month = _MONTH_MAP[mdy.group(1).lower()]
-        day = int(mdy.group(2))
-        year = int(mdy.group(3))
-        max_day = calendar.monthrange(year, month)[1]
-        if 1 <= day <= max_day:
-            return date(year, month, day), is_version_diff
-
-    # 4. "before July 2026" -> last day of previous month
-    bmy = _BEFORE_MONTH_YEAR_RE.search(query)
-    if bmy:
-        month = _MONTH_MAP[bmy.group(1).lower()]
-        year = int(bmy.group(2))
-        return date(year, month, 1) - timedelta(days=1), is_version_diff
-
-    # 5. "February 2024" / "as of June 2026" (leap-year aware via calendar.monthrange)
-    my_match = _MONTH_YEAR_RE.search(query)
-    if my_match:
-        month = _MONTH_MAP[my_match.group(1).lower()]
-        year = int(my_match.group(2))
-        day = calendar.monthrange(year, month)[1]
-        if year == current.year and month == current.month:
-            return None, is_version_diff
-        return date(year, month, day), is_version_diff
-
-    # 6. Year-level temporal references ("in 2025", "2027 wire fee")
-    #    Skip single-year point-in-time narrowing when the query explicitly compares two years (e.g. "2024 to 2026")
-    all_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\b", query)})
-    if is_version_diff and len(all_years) >= 2:
-        return None, is_version_diff
-
-    year_match = _YEAR_RE.search(query)
-    if year_match:
-        year_str = year_match.group(1) or year_match.group(2)
-        if year_str:
-            year = int(year_str)
-            if year < current.year:
-                return date(year, 12, 31), is_version_diff
-            if year > current.year:
-                return date(year, 12, 31), is_version_diff
-
-    return None, is_version_diff
-
-
 def _expand_query_for_dense(query: str) -> str:
     extras: list[str] = []
     for pattern, expansion in _DENSE_QUERY_EXPANSIONS:
         if pattern.search(query):
             extras.append(expansion)
     return f"{query} ({'; '.join(extras)})" if extras else query
-
-
-def _token_variants(token: str) -> set[str]:
-    """Return a token plus its stem and any configured banking synonym variants."""
-    low = token.lower()
-    stemmed = stem_token(low)
-    variants: set[str] = {low, stemmed}
-    for key in (low, stemmed):
-        syns = BANKING_SYNONYMS.get(key)
-        if syns:
-            for syn in syns:
-                variants.add(syn.lower())
-                variants.add(stem_token(syn.lower()))
-    return variants
-
-
-def check_corpus_entity_grounding(
-    query: str,
-    top_chunks: list["RetrievedChunk"],
-    corpus_vocab: set[str],
-    *,
-    corpus_chunk_texts: list[str] | None = None,
-    corpus_segments: set[str] | None = None,
-) -> str | None:
-    """Data-driven out-of-corpus guard built directly from the indexed corpus vocabulary.
-
-    Returns the ungrounded entity or product phrase if the query explicitly asks about an
-    external institution, unsupported service, or unindexed `<modifier> <banking_noun>` product
-    that does not exist in the eligible corpus; otherwise returns None.
-    """
-    if not corpus_vocab:
-        return None
-
-    # Build cleaned lowercase texts from the actual top retrieved chunks for phrase proximity grounding
-    # (strip 'business day(s)' so settlement phrasing cannot falsely satisfy 'business account/card')
-    raw_texts = [
-        f"{c.product_name} {c.section} {c.segment} {c.text}" for c in top_chunks[:4]
-    ] if top_chunks else (corpus_chunk_texts or [])
-    cleaned_chunks = [re.sub(r"\bbusiness\s+days?\b", "", txt.lower()) for txt in raw_texts]
-    segment_tokens = corpus_segments or {"retail", "premier", "wealth", "senior", "nri", "corporate", "salary"}
-
-    def _in_vocab(word: str) -> bool:
-        variants = _token_variants(word)
-        if variants & corpus_vocab:
-            return True
-        # Handle pluralized acronyms like "NRIs" -> "nri"
-        low_w = word.lower()
-        if len(low_w) >= 4 and low_w.endswith("s") and low_w[:-1] in corpus_vocab:
-            return True
-        return False
-
-    top_chunk_words = set(_WORD_RE.findall(cleaned_chunks[0])) if cleaned_chunks else set()
-    top_supports_international = bool(top_chunk_words & _INTERNATIONAL_CORPUS_HINTS)
-    top_ce = top_chunks[0].rerank_score if top_chunks else None
-
-    def _pair_grounded(mod_word: str, head_word: str) -> bool:
-        mod_vars = _token_variants(mod_word)
-        head_vars = _token_variants(head_word)
-        if not (mod_vars & corpus_vocab):
-            return False
-
-        # Customer segment + banking product noun is valid if both appear in the same eligible chunk
-        if mod_vars & segment_tokens:
-            for chunk_txt in cleaned_chunks:
-                chunk_words = set(_WORD_RE.findall(chunk_txt))
-                chunk_stems = {stem_token(w) for w in chunk_words}
-                all_w = chunk_words | chunk_stems
-                if (mod_vars & all_w) and (head_vars & all_w):
-                    return True
-
-        # General product modifier + head noun must co-occur within a tight 3-token window in the corpus
-        for chunk_txt in cleaned_chunks:
-            toks = _WORD_RE.findall(chunk_txt)
-            stems = [stem_token(t) for t in toks]
-            n = len(toks)
-            for idx in range(n):
-                if toks[idx] in mod_vars or stems[idx] in mod_vars:
-                    lo = max(0, idx - 2)
-                    hi = min(n, idx + 4)
-                    for j in range(lo, hi):
-                        if j != idx and (toks[j] in head_vars or stems[j] in head_vars):
-                            return True
-        return False
-
-    # 1. Check `<modifier> <banking_head_noun>` product phrases (e.g. "auto insurance", "student checking",
-    #    "balance transfer", "secured credit card", "business account", "cashier's check", "home equity")
-    cleaned_query = re.sub(r"'s\b", "", query)
-    q_words = [w.lower() for w in _WORD_RE.findall(cleaned_query)]
-    for idx in range(1, len(q_words)):
-        head = q_words[idx]
-        mod = q_words[idx - 1]
-        if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
-            continue
-        if head in _ATTRIBUTE_HEAD_NOUNS:
-            # Attribute nouns like "notary fee": reject ONLY if modifier is completely absent from corpus_vocab
-            if not _in_vocab(mod):
-                return f"{mod} {head}"
-            continue
-        if head not in _BANKING_HEAD_NOUNS:
-            continue
-        if mod == "business" and idx + 1 < len(q_words) and q_words[idx + 1] in {"day", "days"}:
-            continue
-        if not _pair_grounded(mod, head):
-            return f"{mod} {head}"
-
-    # 2. Check unindexed external proper nouns & ALL-CAPS acronyms (zero hardcoded competitor lists)
-    #    Skip harmless travel/country destinations when the top chunk already matches international/travel/KYC policy
-    sentences = re.split(r"[.!?]+\s+", query.strip())
-    for sent in sentences:
-        raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", sent)
-        for pos, raw_tok in enumerate(raw_tokens):
-            tok = raw_tok[:-2] if raw_tok.lower().endswith("'s") else raw_tok
-            if len(tok) <= 1 or _DOC_ID_TOKEN_RE.match(tok):
-                continue
-            low = tok.lower()
-            if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS:
-                continue
-            if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
-                continue
-            # Preserve travel/abroad destination queries ("travelling to France", "debit card in Japan")
-            prev_word = raw_tokens[pos - 1].lower() if pos > 0 else ""
-            next_word = raw_tokens[pos + 1].lower() if pos + 1 < len(raw_tokens) else ""
-            if (
-                (prev_word in _LOCATION_PREPOSITIONS or next_word in {"citizen", "citizens", "resident", "residents"})
-                and top_supports_international
-                and (top_ce is None or top_ce >= -2.5)
-            ):
-                continue
-            is_all_caps_acronym = tok.isupper() and len(tok) >= 2 and tok.isalpha()
-            is_mid_sentence_proper = pos > 0 and tok[0].isupper() and any(ch.islower() for ch in tok[1:])
-            if (is_all_caps_acronym or is_mid_sentence_proper) and not _in_vocab(low):
-                return tok
-
-    # 3. Check explicit lowercase feature/service inquiry ("support zelle", "offer 401k", "fee for cashier")
-    for m in _FEATURE_INQUIRY_RE.finditer(query):
-        candidate = m.group(1).strip("'").lower()
-        if candidate.endswith("'s"):
-            candidate = candidate[:-2]
-        # Skip verb gerunds ("replacing a lost card", "wiring money") and stem-prefix matches ("replac" -> "replacement")
-        if candidate.endswith("ing") and candidate not in {"checking", "trading", "leasing", "banking"}:
-            continue
-        stem = stem_token(candidate)
-        has_stem_prefix = len(stem) >= 5 and any(v.startswith(stem) for v in corpus_vocab)
-        if (
-            len(candidate) >= 3
-            and candidate not in _GENERIC_MODIFIERS
-            and candidate not in _ENTITY_SKIP_WORDS
-            and not _in_vocab(candidate)
-            and not has_stem_prefix
-        ):
-            return candidate
-
-    return None
 
 
 @dataclass(frozen=True)
@@ -546,103 +214,6 @@ class RetrievalResult:
     as_of_date: str | None = None
 
 
-def detect_active_numeric_conflicts(
-    chunks: list[RetrievedChunk],
-    query: str,
-    *,
-    is_comparison: bool = False,
-) -> tuple[bool, str | None]:
-    """Detect incompatible `$` fee/limit or `%` rate figures across distinct ACTIVE documents."""
-    if len(chunks) < 2 or is_comparison:
-        return False, None
-
-    q_terms = set(tokenize_text(query, expand_synonyms=False))
-    q_specific = q_terms - _CONFLICT_GENERIC_TOKENS
-
-    # Pass 1: Same product_name across >=2 distinct ACTIVE documents
-    by_product: dict[str, list[RetrievedChunk]] = {}
-    for chunk in chunks:
-        if chunk.validity_status == "ACTIVE" and chunk.score >= 0.48:
-            by_product.setdefault(chunk.product_name.lower(), []).append(chunk)
-
-    for _prod, prod_chunks in by_product.items():
-        if len({c.document_id for c in prod_chunks}) < 2:
-            continue
-        metric_vals: dict[str, set[str]] = {}
-        for chunk in prod_chunks:
-            for line in chunk.text.splitlines():
-                line_terms = set(tokenize_text(line, expand_synonyms=False))
-                if not (line_terms & q_terms):
-                    continue
-                vals = _MONETARY_OR_RATE_RE.findall(line)
-                if len(vals) == 1:
-                    metric_vals.setdefault(chunk.document_id, set()).add(vals[0])
-        if len(metric_vals) >= 2:
-            val_sets = list(metric_vals.values())
-            if val_sets[0] and val_sets[1] and val_sets[0].isdisjoint(val_sets[1]):
-                doc_list = ", ".join(sorted(metric_vals.keys()))
-                return (
-                    True,
-                    f"Active documents ({doc_list}) report conflicting figures for this policy topic.",
-                )
-
-    # Pass 2: Cross-document same-product-family metric conflict (e.g., two Debit Card docs contradicting
-    # the SAME tier's limit/fee). Track tier qualifiers per line so distinct tiers (Classic vs Gold vs Platinum)
-    # are never misclassified as contradictions.
-    generic_prod_words = {
-        "horizon", "sandbox", "bank", "everyday", "premier", "rewards", "account", "accounts",
-        "loan", "loans", "card", "cards", "policy", "guide", "brochure", "handbook", "scheme",
-        "credit", "tier", "tiers", "special", "standard", "banking", "customer", "retail",
-    }
-    tier_words = {"classic", "gold", "platinum", "premier", "retail", "senior", "nri", "salary"}
-    if len(q_specific) >= 2:
-        by_category: dict[str, list[RetrievedChunk]] = {}
-        for chunk in chunks:
-            if chunk.validity_status == "ACTIVE" and chunk.score >= 0.52:
-                by_category.setdefault(chunk.product_category.lower(), []).append(chunk)
-
-        for _cat, cat_chunks in by_category.items():
-            if len({c.document_id for c in cat_chunks}) < 2:
-                continue
-            metric_by_doc_tier: dict[tuple[str, frozenset[str]], tuple[set[str], set[str]]] = {}
-            for chunk in cat_chunks:
-                prod_family = {
-                    stem_token(w)
-                    for w in _WORD_RE.findall(chunk.product_name.lower())
-                    if w not in generic_prod_words and len(w) > 2
-                }
-                header_terms = set(tokenize_text(f"{chunk.product_name} {chunk.section}", expand_synonyms=False))
-                header_tiers = frozenset(header_terms & tier_words)
-                for line in chunk.text.splitlines():
-                    line_terms = set(tokenize_text(line, expand_synonyms=False))
-                    matched_specific = (line_terms | header_terms) & q_specific
-                    if len(matched_specific) >= 2 and (line_terms & q_specific):
-                        vals = _MONETARY_OR_RATE_RE.findall(line)
-                        if len(vals) == 1:
-                            line_tiers = frozenset(line_terms & tier_words) or header_tiers
-                            key = (chunk.document_id, line_tiers)
-                            entry = metric_by_doc_tier.setdefault(key, (prod_family, set()))
-                            entry[1].add(vals[0])
-            items = list(metric_by_doc_tier.items())
-            for i in range(len(items)):
-                for j in range(i + 1, len(items)):
-                    (doc_a, tiers_a), (fam_a, vals_a) = items[i]
-                    (doc_b, tiers_b), (fam_b, vals_b) = items[j]
-                    if doc_a == doc_b:
-                        continue
-                    # Only compare matching tier scopes (e.g. both Premier/Platinum or both untiered)
-                    if tiers_a != tiers_b:
-                        continue
-                    if (fam_a & fam_b) and vals_a and vals_b and vals_a.isdisjoint(vals_b):
-                        doc_list = ", ".join(sorted([doc_a, doc_b]))
-                        return (
-                            True,
-                            f"Active documents ({doc_list}) report conflicting figures for this policy metric.",
-                        )
-
-    return False, None
-
-
 class BankingRAGRetriever:
     """True Hybrid (Dense Chroma HNSW + BM25Okapi + RRF + CrossEncoder) & Temporally Version-Aware RAG Retriever."""
 
@@ -692,7 +263,6 @@ class BankingRAGRetriever:
         try:
             return int(self._collection.count())
         except Exception:
-            # Self-heal across Chroma NotFoundError (external reset=True) or stopped Rust bindings
             self._reconnect_collection()
             return int(self._collection.count())
 
@@ -701,11 +271,9 @@ class BankingRAGRetriever:
         manifest_path = self._chroma_path / _MANIFEST_FILENAME
         if manifest_path.exists():
             try:
-                raw = manifest_path.read_bytes()
-                return (count, hashlib.sha256(raw).hexdigest())
+                return (count, hashlib.sha256(manifest_path.read_bytes()).hexdigest())
             except OSError:
                 pass
-        # Fallback if a custom Chroma directory was populated without .corpus_manifest.json
         snap = self._collection.get(include=["metadatas"])
         ids = [str(i) for i in (snap.get("ids") or [])]
         metas = snap.get("metadatas") or []
@@ -791,64 +359,22 @@ class BankingRAGRetriever:
             curr = self._superseded_by_map[curr]
         return curr
 
-    def _is_chunk_effective_on(
-        self,
-        meta: dict[str, Any],
-        *,
-        ref_date: date,
-        today: date,
-        include_inactive: bool,
-        is_historical_or_future: bool,
-        has_explicit_as_of: bool,
-        max_version_diff_year: int | None = None,
-    ) -> bool:
-        status = str(meta.get("validity_status", "ACTIVE")).upper()
-        if status == "CONFLICTING":
-            return False
-
-        eff = _parse_iso_date(str(meta.get("effective_date", "")))
-        exp = _parse_iso_date(str(meta.get("expiry_date", "")))
-
-        if include_inactive:
-            if has_explicit_as_of:
-                if eff is not None and eff > ref_date:
-                    return False
-                if ref_date < today and status == "UPCOMING":
-                    return False
-            elif max_version_diff_year is not None:
-                # Version-diff queries (e.g. "2024 to 2026") must not leak future UPCOMING schedules beyond requested years
-                if status == "UPCOMING" and eff is not None and eff.year > max_version_diff_year:
-                    return False
-            return True
-
-        if not is_historical_or_future:
-            # Roll forward UPCOMING policies automatically once their effective_date <= today
-            if status not in {"ACTIVE", "UPCOMING"}:
-                return False
-            if eff is not None and eff > today:
-                return False
-            if exp is not None and exp < today:
-                return False
-            return True
-
-        # Explicit point-in-time query (past): select docs whose [effective_date, expiry_date] covers ref_date
-        if ref_date < today:
-            if status == "UPCOMING":
-                return False
-            if eff is not None and eff > ref_date:
-                return False
-            if exp is not None and ref_date > exp:
-                return False
-            return True
-
-        # Future point-in-time query (ref_date > today): allow UPCOMING or ACTIVE docs active by ref_date
-        if status in {"EXPIRED", "SUPERSEDED"}:
-            return False
-        if eff is not None and eff > ref_date:
-            return False
-        if exp is not None and ref_date > exp:
-            return False
-        return True
+    def _build_alias_vocab(self, eligible_vocab: set[str]) -> set[str]:
+        """Collect single-word aliases from active corpus products & banking synonyms for entity grounding."""
+        aliases: set[str] = set()
+        for prod, prod_aliases in _PRODUCT_ALIASES.items():
+            if prod not in self._corpus_products:
+                continue
+            for phrase in prod_aliases:
+                toks = _WORD_RE.findall(phrase.lower())
+                if len(toks) == 1:
+                    aliases.add(toks[0])
+                    aliases.add(stem_token(toks[0]))
+        for key, targets in BANKING_SYNONYMS.items():
+            if any(t in eligible_vocab or stem_token(t) in eligible_vocab for t in targets):
+                aliases.add(key)
+                aliases.add(stem_token(key))
+        return aliases
 
     def _query_chroma_dense(
         self,
@@ -858,39 +384,56 @@ class BankingRAGRetriever:
         n_results: int,
         chroma_where: dict[str, Any] | None = None,
     ) -> tuple[list[tuple[str, float]], dict[str, float]]:
-        """Execute real ChromaDB HNSW vector search via `collection.query()` filtered to `allowed_ids`."""
-        total = self._cached_count
-        if total == 0 or not allowed_ids:
+        """Execute real ChromaDB HNSW vector query (`collection.query()`) over cosine space."""
+        if not allowed_ids or self._cached_count == 0:
             return [], {}
 
-        # Request enough HNSW neighbors so temporal/eligibility post-filtering preserves full recall
-        fetch_n = min(total, max(n_results * 3, 40))
-        try:
-            query_kwargs: dict[str, Any] = {
-                "query_embeddings": [q_vec.tolist()],
-                "n_results": fetch_n,
-                "include": ["distances"],
-            }
-            if chroma_where:
-                query_kwargs["where"] = chroma_where
-            raw = self._collection.query(**query_kwargs)
-            q_ids = [str(cid) for cid in ((raw.get("ids") or [[]])[0])]
-            q_dists = list((raw.get("distances") or [[]])[0])
-        except Exception as exc:
-            logger.warning("Chroma collection.query failed (%s); falling back to cached vector lookup.", exc)
-            q_ids, q_dists = [], []
+        query_k = min(self._cached_count, max(n_results * 3, 40))
+        if chroma_where:
+            matched_where_count = sum(
+                1
+                for meta in self._cached_metas.values()
+                if all(str(meta.get(k, "")).lower() == str(v).lower() for k, v in chroma_where.items() if not k.startswith("$"))
+            )
+            if "$and" not in chroma_where and matched_where_count > 0:
+                query_k = min(query_k, matched_where_count)
+            elif "$and" in chroma_where:
+                clauses = chroma_where["$and"]
+                and_count = sum(
+                    1
+                    for meta in self._cached_metas.values()
+                    if all(
+                        str(meta.get(k, "")).lower() == str(v).lower()
+                        for clause in clauses
+                        for k, v in clause.items()
+                    )
+                )
+                if and_count > 0:
+                    query_k = min(query_k, and_count)
+        query_kwargs: dict[str, Any] = {
+            "query_embeddings": [q_vec.tolist()],
+            "n_results": max(1, query_k),
+            "include": ["distances"],
+        }
+        if chroma_where:
+            query_kwargs["where"] = chroma_where
 
         dense_score_map: dict[str, float] = {}
         dense_pairs: list[tuple[str, float]] = []
-        for cid, dist in zip(q_ids, q_dists, strict=False):
-            if cid not in allowed_ids:
-                continue
-            sim = max(0.0, min(1.0, 1.0 - float(dist)))
-            dense_score_map[cid] = sim
-            dense_pairs.append((cid, sim))
+        try:
+            res = self._collection.query(**query_kwargs)
+            res_ids = (res.get("ids") or [[]])[0]
+            res_dists = (res.get("distances") or [[]])[0]
+            for cid, dist in zip(res_ids, res_dists, strict=False):
+                cid_str = str(cid)
+                if cid_str not in allowed_ids:
+                    continue
+                sim = max(0.0, min(1.0, 1.0 - float(dist)))
+                dense_score_map[cid_str] = sim
+                dense_pairs.append((cid_str, sim))
+        except Exception as exc:
+            logger.warning("Chroma HNSW query fallback triggered (%s); using cached embeddings.", exc)
 
-        # If narrow temporal/product eligibility left fewer than n_results from the broad HNSW pull,
-        # backfill exact cosine scores over remaining allowed_ids so small windows retain full accuracy
         if len(dense_pairs) < min(len(allowed_ids), n_results):
             for cid in allowed_ids:
                 if cid in dense_score_map:
@@ -926,7 +469,6 @@ class BankingRAGRetriever:
             dtype=np.float32,
         )
 
-        # 1. Real ChromaDB HNSW vector search (`collection.query()`)
         dense_top, dense_score_map = self._query_chroma_dense(
             q_vec,
             allowed_ids=allowed_ids,
@@ -935,15 +477,12 @@ class BankingRAGRetriever:
         )
         dense_rank: dict[str, int] = {cid: idx + 1 for idx, (cid, _) in enumerate(dense_top)}
 
-        # 2. Independent BM25Okapi lexical search with query-term coverage over allowed chunks
         bm25_top = self._bm25.score_query_with_coverage(query, top_k=max(n_results, 20), allowed_ids=allowed_ids)
         bm25_rank: dict[str, int] = {cid: idx + 1 for idx, (cid, _, _) in enumerate(bm25_top)}
         bm25_raw_map: dict[str, float] = {cid: raw for cid, raw, _ in bm25_top}
         bm25_cov_map: dict[str, float] = {cid: cov for cid, _, cov in bm25_top}
-        # Floor max_bm25 at 8.0 so tiny 1-document historical windows cannot normalize noise to 1.0
         max_bm25 = max([s for _, s, _ in bm25_top] + [8.0])
 
-        # 3. Union of Dense + BM25 candidates fused via Reciprocal Rank Fusion
         candidate_ids = list(dict.fromkeys([cid for cid, _ in dense_top] + [cid for cid, _, _ in bm25_top]))
         q_lower = query.lower()
         max_rrf = 2.0 / (self.RRF_K + 1)
@@ -983,7 +522,6 @@ class BankingRAGRetriever:
 
         prelim.sort(key=lambda item: item[1], reverse=True)
 
-        # 4. Local Cross-Encoder neural reranking over top-8 fused candidates (keeps p95 latency well under 250ms on CPU)
         rerank_logits: dict[str, float] = {}
         reranker = get_cross_encoder() if use_reranker else None
         if reranker is not None and prelim:
@@ -1000,16 +538,12 @@ class BankingRAGRetriever:
             cid: 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit)) / 2.2))
             for cid, logit in rerank_logits.items()
         }
-        # Cap un-reranked tail candidates (rank 9+) strictly on the same calibrated scale so they can
-        # NEVER leapfrog negative-logit reranked top-8 candidates or disable the CrossEncoder gate
         tail_ce_prob = min(0.15, min(rerank_probs.values())) if rerank_probs else 0.0
 
         results: list[RetrievedChunk] = []
         for cid, base_score, d_sim, b_norm in prelim:
             meta = self._cached_metas[cid]
             text = self._cached_docs[cid]
-            doc_id = str(meta["document_id"])
-            prod_name = str(meta["product_name"])
             logit = rerank_logits.get(cid)
             if rerank_logits:
                 ce_prob = rerank_probs[cid] if cid in rerank_probs else tail_ce_prob
@@ -1027,7 +561,7 @@ class BankingRAGRetriever:
                     dense_score=d_sim,
                     bm25_score=b_norm,
                     rerank_score=logit,
-                    document_id=doc_id,
+                    document_id=str(meta["document_id"]),
                     source=str(meta["source"]),
                     version=str(meta["version"]),
                     effective_date=str(meta["effective_date"]),
@@ -1035,7 +569,7 @@ class BankingRAGRetriever:
                     validity_status=str(meta["validity_status"]),
                     section=str(meta["section"]),
                     page=page_raw if page_raw > 0 else None,
-                    product_name=prod_name,
+                    product_name=str(meta["product_name"]),
                     product_category=str(meta["product_category"]),
                     segment=str(meta["segment"]),
                     superseded_by=str(meta.get("superseded_by", "")),
@@ -1057,12 +591,9 @@ class BankingRAGRetriever:
         """Dynamically detect 2+ corpus products/policies named in a comparison query."""
         q_lower = query.lower()
         found: list[str] = []
-
         for prod in sorted(self._corpus_products):
-            prod_l = prod.lower()
-            if prod_l in q_lower and prod not in found:
+            if prod.lower() in q_lower and prod not in found:
                 found.append(prod)
-
         for canonical, aliases in _PRODUCT_ALIASES.items():
             if canonical in found:
                 continue
@@ -1070,63 +601,18 @@ class BankingRAGRetriever:
                 found.append(canonical)
         return found
 
-    def retrieve(
+    def _partition_temporal_ids(
         self,
-        query: str,
-        top_k: int = 5,
-        category: str | None = None,
-        include_inactive: bool = False,
-        customer_segment: str | None = None,
-        card_tiers: list[str] | None = None,
-        as_of_date: str | None = None,
-    ) -> RetrievalResult:
-        """Execute hybrid Dense+BM25+RRF+CrossEncoder retrieval with temporal versioning, conflict, and abstention guards."""
-        started = time.perf_counter()
-        self._ensure_index_loaded()
-
-        # Strictly validate explicit as_of_date instead of silently falling back to today
-        explicit_date: date | None = None
-        if as_of_date is not None and as_of_date.strip():
-            explicit_date = _parse_iso_date(as_of_date)
-            if explicit_date is None:
-                raise ValueError(
-                    f"Invalid as_of_date '{as_of_date}'. Expected ISO calendar format YYYY-MM-DD."
-                )
-
-        if self._cached_count == 0:
-            return RetrievalResult(
-                query=query,
-                chunks=[],
-                obsolete_chunks=[],
-                abstain=True,
-                abstain_reason="EMPTY_CORPUS",
-                superseded_notice=None,
-                conflict_detected=False,
-                is_comparison=False,
-                latency_ms=(time.perf_counter() - started) * 1000.0,
-                as_of_date=as_of_date,
-            )
-
-        today = settings.get_reference_date()
-        inferred_date, is_version_diff = extract_temporal_intent(query, today=today)
-        ref_date = explicit_date or inferred_date or today
-        # Passing as_of_date == today stays in current-policy mode so conflict & expired guards stay active!
-        is_historical_or_future = ref_date != today
-        ref_date_str = ref_date.strftime("%Y-%m-%d")
-
-        compared_products = self._detect_compared_products(query)
-        is_comparison = bool(_COMPARISON_RE.search(query)) or len(compared_products) >= 2
-
-        cat_filter = category.strip().lower() if category else None
-        chroma_where = {"product_category": cat_filter} if cat_filter else None
-        mentioned_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", query)]
-        max_version_diff_year = (
-            (max(mentioned_years) if mentioned_years else today.year)
-            if is_version_diff
-            else None
-        )
-
-        # Partition corpus chunk IDs cleanly honoring category + temporal effective window
+        *,
+        cat_filter: str | None,
+        ref_date: date,
+        today: date,
+        include_inactive: bool,
+        is_historical_or_future: bool,
+        has_point_in_time_bound: bool,
+        max_version_diff_year: int | None,
+    ) -> tuple[set[str], set[str], dict[str, set[str]]]:
+        """Partition chunk IDs into temporally eligible vs inactive sets, tie-breaking multiple UPCOMING versions."""
         eligible_ids: set[str] = set()
         inactive_ids: set[str] = set()
         for cid, meta in self._cached_metas.items():
@@ -1135,44 +621,79 @@ class BankingRAGRetriever:
             status = str(meta.get("validity_status", "ACTIVE")).upper()
             if status in {"SUPERSEDED", "EXPIRED", "CONFLICTING", "UPCOMING"}:
                 inactive_ids.add(cid)
-            if self._is_chunk_effective_on(
+            if is_chunk_effective_on(
                 meta,
                 ref_date=ref_date,
                 today=today,
-                include_inactive=include_inactive or is_version_diff,
+                include_inactive=include_inactive,
                 is_historical_or_future=is_historical_or_future,
-                has_explicit_as_of=explicit_date is not None,
+                has_point_in_time_bound=has_point_in_time_bound,
                 max_version_diff_year=max_version_diff_year,
             ):
                 eligible_ids.add(cid)
 
-        # When ref_date >= today (including wall-clock roll-forward when today >= UPCOMING effective_date),
-        # prefer newly effective UPCOMING versions over older ACTIVE versions of the same product
-        if ref_date >= today and not (include_inactive or is_version_diff):
-            rolled_products = {
-                str(self._cached_metas[cid].get("product_name", ""))
-                for cid in eligible_ids
-                if str(self._cached_metas[cid].get("validity_status", "")).upper() == "UPCOMING"
-            }
-            if rolled_products:
-                eligible_ids = {
-                    cid
-                    for cid in eligible_ids
-                    if not (
-                        str(self._cached_metas[cid].get("product_name", "")) in rolled_products
-                        and str(self._cached_metas[cid].get("validity_status", "")).upper() != "UPCOMING"
-                    )
-                }
+        rolled_by_prod: dict[str, set[str]] = {}
+        if not include_inactive:
+            eligible_ids, rolled_by_prod = select_latest_rolled_upcoming_ids(
+                eligible_ids, self._cached_metas, ref_date=ref_date
+            )
+        return eligible_ids, inactive_ids, rolled_by_prod
 
-        active_candidates = self._hybrid_search(
-            query,
-            allowed_ids=eligible_ids,
-            n_results=max(top_k * 3, 20),
-            chroma_where=chroma_where,
-            use_reranker=True,
-        )
+    def _apply_roll_forward_precedence(
+        self,
+        candidates: list[RetrievedChunk],
+        rolled_by_prod: dict[str, set[str]],
+    ) -> list[RetrievedChunk]:
+        """Prefer rolled-forward UPCOMING versions when they cover the queried topic, while preserving un-amended sections."""
+        if not rolled_by_prod or not candidates:
+            return candidates
 
-        # Soft personalization boost for verified customer segment / card tiers (card tiers ONLY boost cards!)
+        suppressed_prods: set[str] = set()
+        for prod, upcoming_cids in rolled_by_prod.items():
+            up_matches = [c for c in candidates if c.chunk_id in upcoming_cids]
+            old_matches = [
+                c for c in candidates if c.product_name == prod and c.validity_status != "UPCOMING"
+            ]
+            if not up_matches:
+                continue
+            best_up = up_matches[0]
+            best_old = old_matches[0] if old_matches else None
+            best_old_hybrid = best_old.hybrid_score if best_old is not None else 0.0
+            # Preserve un-amended sections of an older ACTIVE doc if CrossEncoder scores it much higher
+            # (e.g. POL-WIRE-002's Recall Fee section when POL-WIRE-003 only amends domestic/intl fees)
+            old_clearly_better = (
+                best_old is not None
+                and best_up.rerank_score is not None
+                and best_old.rerank_score is not None
+                and best_old.rerank_score > best_up.rerank_score + 1.5
+            )
+            ce_ok = best_up.rerank_score is None or best_up.rerank_score >= -1.0
+            if not old_clearly_better and ce_ok and (best_up.score >= 0.50 or best_up.hybrid_score >= best_old_hybrid - 0.08):
+                suppressed_prods.add(prod)
+
+        if not suppressed_prods:
+            return candidates
+
+        filtered = [
+            c
+            for c in candidates
+            if not (c.product_name in suppressed_prods and c.validity_status != "UPCOMING")
+        ]
+        return filtered or candidates
+
+    def _apply_personalization_and_comparison(
+        self,
+        query: str,
+        active_candidates: list[RetrievedChunk],
+        *,
+        eligible_ids: set[str],
+        cat_filter: str | None,
+        is_comparison: bool,
+        compared_products: list[str],
+        customer_segment: str | None,
+        card_tiers: list[str] | None,
+    ) -> list[RetrievedChunk]:
+        """Apply soft segment/card-tier boosts and round-robin comparison product coverage."""
         q_lower = query.lower()
         is_personal_benefit_q = any(
             kw in q_lower
@@ -1194,18 +715,14 @@ class BankingRAGRetriever:
                     tok.split()[0] in f"{item.product_name} {item.section}".lower() for tok in tier_tokens
                 ):
                     bonus += 0.07
-                if bonus > 0.0:
-                    boosted.append(
-                        RetrievedChunk(
-                            **{**item.__dict__, "score": min(1.0, item.score + bonus)}
-                        )
-                    )
-                else:
-                    boosted.append(item)
+                boosted.append(
+                    RetrievedChunk(**{**item.__dict__, "score": min(1.0, item.score + bonus)})
+                    if bonus > 0.0
+                    else item
+                )
             boosted.sort(key=lambda c: (c.score, c.effective_date), reverse=True)
             active_candidates = boosted
 
-        # Comparison coverage: guarantee round-robin top-1 representation of every compared product/policy
         if is_comparison and len(compared_products) >= 2:
             primary_picks: list[RetrievedChunk] = []
             secondary_picks: list[RetrievedChunk] = []
@@ -1218,7 +735,11 @@ class BankingRAGRetriever:
                 }
                 if not prod_ids:
                     continue
-                prod_where = {"product_name": prod} if not cat_filter else {"$and": [{"product_category": cat_filter}, {"product_name": prod}]}
+                prod_where: dict[str, Any] = (
+                    {"product_name": prod}
+                    if not cat_filter
+                    else {"$and": [{"product_category": cat_filter}, {"product_name": prod}]}
+                )
                 per_prod = self._hybrid_search(
                     query,
                     allowed_ids=prod_ids,
@@ -1238,29 +759,32 @@ class BankingRAGRetriever:
             remainder = [c for c in active_candidates if c.chunk_id not in picked_ids]
             active_candidates = primary_picks + secondary_picks + remainder
 
-        # Query non-ACTIVE documents for conflict, expired-only, upcoming, and supersession awareness
-        inactive_candidates = self._hybrid_search(
-            query,
-            allowed_ids=inactive_ids,
-            n_results=8,
-            chroma_where=chroma_where,
-            use_reranker=False,
-        )
+        return active_candidates
 
+    def _check_conflict_and_expired_abstentions(
+        self,
+        *,
+        query: str,
+        active_candidates: list[RetrievedChunk],
+        inactive_candidates: list[RetrievedChunk],
+        ref_date: date,
+        ref_date_str: str,
+        is_historical_or_future: bool,
+        is_version_diff: bool,
+        is_comparison: bool,
+        started: float,
+    ) -> RetrievalResult | None:
+        """Return an abstention RetrievalResult if conflicting schedules or expired-only evidence govern the query."""
         best_active = active_candidates[0] if active_candidates else None
-        best_inactive = inactive_candidates[0] if inactive_candidates else None
-
+        active_baseline = best_active.hybrid_score if best_active is not None else 0.0
         conflict_chunks = [c for c in inactive_candidates if c.validity_status == "CONFLICTING"]
         expired_chunks = [c for c in inactive_candidates if c.validity_status == "EXPIRED"]
-        superseded_chunks = [c for c in inactive_candidates if c.validity_status == "SUPERSEDED"]
-        upcoming_chunks = [c for c in inactive_candidates if c.validity_status == "UPCOMING"]
 
-        # 1. Explicit pre-tagged CONFLICTING sources check (enforced on any ref_date where conflict docs are effective)
-        active_baseline = best_active.hybrid_score if best_active is not None else 0.0
+        # 1. Explicit pre-tagged CONFLICTING sources
         effective_conflicts = [
             c
             for c in conflict_chunks
-            if (_parse_iso_date(c.effective_date) is None or _parse_iso_date(c.effective_date) <= ref_date)
+            if (parse_iso_date(c.effective_date) is None or parse_iso_date(c.effective_date) <= ref_date)
         ]
         if (
             not is_version_diff
@@ -1278,16 +802,14 @@ class BankingRAGRetriever:
                 obsolete_chunks=group_chunks[:3],
                 abstain=True,
                 abstain_reason="CONFLICTING_SOURCES",
-                superseded_notice=(
-                    "Conflicting policy schedules were found for this topic; abstaining until reconciled."
-                ),
+                superseded_notice="Conflicting policy schedules were found for this topic; abstaining until reconciled.",
                 conflict_detected=True,
                 is_comparison=is_comparison,
                 latency_ms=(time.perf_counter() - started) * 1000.0,
                 as_of_date=ref_date_str,
             )
 
-        # 2. Content-level active numeric conflict detection ($ amounts and % rates)
+        # 2. Content-level active numeric conflict detection (normalized & unit-separated `$` and `%`)
         if not is_historical_or_future and not is_version_diff and active_candidates:
             has_active_conflict, conflict_msg = detect_active_numeric_conflicts(
                 active_candidates[:5],
@@ -1308,17 +830,18 @@ class BankingRAGRetriever:
                     as_of_date=ref_date_str,
                 )
 
-        # 3. Expired-only check (apples-to-apples hybrid score + dense floor; enforced whenever ref_date > expiry_date)
+        # 3. Expired-only check (apples-to-apples hybrid score + dense floor)
         already_expired = [
             c
             for c in expired_chunks
-            if (_parse_iso_date(c.expiry_date) is None or ref_date > _parse_iso_date(c.expiry_date))
+            if (parse_iso_date(c.expiry_date) is None or ref_date > parse_iso_date(c.expiry_date))
         ]
         if (
             not is_version_diff
             and already_expired
             and already_expired[0].score >= self.INACTIVE_MATCH_THRESHOLD
             and already_expired[0].dense_score >= 0.50
+            and already_expired[0].bm25_score >= 0.30
             and (best_active is None or already_expired[0].score > active_baseline + 0.04)
         ):
             return RetrievalResult(
@@ -1339,101 +862,23 @@ class BankingRAGRetriever:
                 as_of_date=ref_date_str,
             )
 
-        # 4. Multi-layer OOC abstention: Hybrid thresholds + CrossEncoder logit gate + Corpus vocabulary grounding
-        multi_product_comparison = is_comparison and len(compared_products) >= 2
-        strong_bm25_rescue = (
-            best_active is not None
-            and best_active.bm25_score >= 0.65
-            and best_active.dense_score >= 0.25
-        )
-        # Evaluate the best CrossEncoder logit across top-3 active candidates so personalization
-        # boosting a tier-specific card above a general handbook chunk never triggers false abstention
-        best_ce_logit = max(
-            (c.rerank_score for c in active_candidates[:3] if c.rerank_score is not None),
-            default=None,
-        )
-        reranker_rejected = (
-            not multi_product_comparison
-            and best_active is not None
-            and best_ce_logit is not None
-            and best_ce_logit < settings.rag_reranker_min_logit
-            and best_active.dense_score < 0.62
-        )
-        effective_active_threshold = 0.36 if multi_product_comparison else self.ACTIVE_RELEVANCE_THRESHOLD
-        below_threshold = (
-            best_active is None
-            or best_active.score < effective_active_threshold
-            or (best_active.dense_score < self.DENSE_FLOOR_THRESHOLD and not strong_bm25_rescue)
-            or reranker_rejected
-        )
+        return None
 
-        # Build corpus vocabulary dynamically from the active eligible chunks for general OOC entity grounding
-        ungrounded_entity: str | None = None
-        if best_active is not None and not below_threshold:
-            eligible_vocab: set[str] = set()
-            eligible_texts: list[str] = []
-            for cid in eligible_ids:
-                eligible_vocab.update(self._chunk_vocab.get(cid, ()))
-                eligible_texts.append(self._cached_docs.get(cid, ""))
-            ungrounded_entity = check_corpus_entity_grounding(
-                query,
-                active_candidates[:5],
-                eligible_vocab,
-                corpus_chunk_texts=eligible_texts,
-                corpus_segments=self._corpus_segments,
-            )
-
-        if below_threshold or ungrounded_entity is not None:
-            obsolete_fallback = (
-                [best_inactive]
-                if (
-                    not is_version_diff
-                    and ungrounded_entity is None
-                    and best_inactive is not None
-                    and best_inactive.validity_status == "EXPIRED"
-                    and best_inactive.dense_score >= 0.50
-                    and best_inactive.score >= self.INACTIVE_MATCH_THRESHOLD
-                    and (_parse_iso_date(best_inactive.expiry_date) is None or ref_date > _parse_iso_date(best_inactive.expiry_date))
-                )
-                else []
-            )
-            reason = "OBSOLETE_SOURCE_ONLY" if obsolete_fallback else "INSUFFICIENT_EVIDENCE"
-            notice = (
-                f"No active Horizon Sandbox Bank policy covers '{ungrounded_entity}'."
-                if ungrounded_entity is not None
-                else None
-            )
-            return RetrievalResult(
-                query=query,
-                chunks=[],
-                obsolete_chunks=obsolete_fallback,
-                abstain=True,
-                abstain_reason=reason,
-                superseded_notice=notice,
-                conflict_detected=False,
-                is_comparison=is_comparison,
-                latency_ms=(time.perf_counter() - started) * 1000.0,
-                as_of_date=ref_date_str,
-            )
-
-        # 5. Select final chunks with per-chunk relevance floor to strip noisy tail chunks
-        effective_k = max(top_k, len(compared_products) * 2, 6) if is_comparison else top_k
-        min_tail_score = max(self.CHUNK_SCORE_FLOOR, best_active.score - 0.28)
-        selected: list[RetrievedChunk] = [best_active]
-        for cand in active_candidates[1:]:
-            if len(selected) >= effective_k:
-                break
-            if is_comparison and cand.product_name in compared_products:
-                if cand.score >= 0.30:
-                    selected.append(cand)
-            elif cand.score >= min_tail_score:
-                selected.append(cand)
-
-        selected_doc_ids = {c.document_id for c in selected}
-
-        # 6. Multi-hop supersession & independent upcoming-schedule notice generation
+    def _build_temporal_notice(
+        self,
+        *,
+        selected: list[RetrievedChunk],
+        superseded_chunks: list[RetrievedChunk],
+        upcoming_chunks: list[RetrievedChunk],
+        ref_date: date,
+        today: date,
+        ref_date_str: str,
+        is_historical_or_future: bool,
+    ) -> tuple[str | None, list[RetrievedChunk]]:
+        """Build historical, scheduled-future, supersession, or upcoming-update provenance notices."""
         notice_parts: list[str] = []
         relevant_superseded: list[RetrievedChunk] = []
+        selected_doc_ids = {c.document_id for c in selected}
 
         if is_historical_or_future and ref_date < today:
             top_hist = selected[0]
@@ -1464,7 +909,6 @@ class BankingRAGRetriever:
                     f"(effective {replacement.effective_date}) supersedes obsolete "
                     f"{old.document_id} v{old.version} (effective {old.effective_date})."
                 )
-            # Only surface UPCOMING notices for policies whose effective_date is STILL strictly in the future (> today)
             if upcoming_chunks:
                 top_prod = selected[0].product_name
                 matching_upcoming = [
@@ -1472,7 +916,7 @@ class BankingRAGRetriever:
                     for u in upcoming_chunks
                     if u.product_name == top_prod
                     and u.score >= 0.40
-                    and (_parse_iso_date(u.effective_date) is not None and _parse_iso_date(u.effective_date) > today)
+                    and (parse_iso_date(u.effective_date) is not None and parse_iso_date(u.effective_date) > today)
                 ]
                 if matching_upcoming:
                     u = matching_upcoming[0]
@@ -1481,12 +925,219 @@ class BankingRAGRetriever:
                         f"{u.effective_date} (not yet active as of {today.strftime('%Y-%m-%d')})."
                     )
 
-        superseded_notice = " ".join(notice_parts) if notice_parts else None
+        return (" ".join(notice_parts) if notice_parts else None), relevant_superseded[:2]
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 5,
+        category: str | None = None,
+        include_inactive: bool = False,
+        customer_segment: str | None = None,
+        card_tiers: list[str] | None = None,
+        as_of_date: str | None = None,
+    ) -> RetrievalResult:
+        """Execute hybrid Dense+BM25+RRF+CrossEncoder retrieval with temporal versioning, conflict, and abstention guards."""
+        started = time.perf_counter()
+        self._ensure_index_loaded()
+
+        explicit_date: date | None = None
+        if as_of_date is not None and as_of_date.strip():
+            explicit_date = parse_iso_date(as_of_date)
+            if explicit_date is None:
+                raise ValueError(
+                    f"Invalid as_of_date '{as_of_date}'. Expected ISO calendar format YYYY-MM-DD."
+                )
+
+        if self._cached_count == 0:
+            return RetrievalResult(
+                query=query,
+                chunks=[],
+                obsolete_chunks=[],
+                abstain=True,
+                abstain_reason="EMPTY_CORPUS",
+                superseded_notice=None,
+                conflict_detected=False,
+                is_comparison=False,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                as_of_date=as_of_date,
+            )
+
+        today = settings.get_reference_date()
+        inferred_date, is_version_diff = extract_temporal_intent(query, today=today)
+        ref_date = explicit_date or inferred_date or today
+        is_historical_or_future = ref_date != today
+        has_point_in_time_bound = (explicit_date is not None or inferred_date is not None) and not is_version_diff
+        ref_date_str = ref_date.strftime("%Y-%m-%d")
+
+        compared_products = self._detect_compared_products(query)
+        is_comparison = bool(_COMPARISON_RE.search(query)) or len(compared_products) >= 2
+        cat_filter = category.strip().lower() if category else None
+        chroma_where = {"product_category": cat_filter} if cat_filter else None
+        mentioned_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", query)]
+        max_version_diff_year = (
+            (max(mentioned_years) if mentioned_years else today.year) if is_version_diff else None
+        )
+
+        eligible_ids, inactive_ids, rolled_by_prod = self._partition_temporal_ids(
+            cat_filter=cat_filter,
+            ref_date=ref_date,
+            today=today,
+            include_inactive=include_inactive or is_version_diff,
+            is_historical_or_future=is_historical_or_future,
+            has_point_in_time_bound=has_point_in_time_bound,
+            max_version_diff_year=max_version_diff_year,
+        )
+
+        active_candidates = self._hybrid_search(
+            query,
+            allowed_ids=eligible_ids,
+            n_results=max(top_k * 3, 20),
+            chroma_where=chroma_where,
+            use_reranker=True,
+        )
+        active_candidates = self._apply_roll_forward_precedence(active_candidates, rolled_by_prod)
+        active_candidates = self._apply_personalization_and_comparison(
+            query,
+            active_candidates,
+            eligible_ids=eligible_ids,
+            cat_filter=cat_filter,
+            is_comparison=is_comparison,
+            compared_products=compared_products,
+            customer_segment=customer_segment,
+            card_tiers=card_tiers,
+        )
+
+        inactive_candidates = self._hybrid_search(
+            query,
+            allowed_ids=inactive_ids,
+            n_results=8,
+            chroma_where=chroma_where,
+            use_reranker=False,
+        )
+
+        conflict_or_expired = self._check_conflict_and_expired_abstentions(
+            query=query,
+            active_candidates=active_candidates,
+            inactive_candidates=inactive_candidates,
+            ref_date=ref_date,
+            ref_date_str=ref_date_str,
+            is_historical_or_future=is_historical_or_future,
+            is_version_diff=is_version_diff,
+            is_comparison=is_comparison,
+            started=started,
+        )
+        if conflict_or_expired is not None:
+            return conflict_or_expired
+
+        best_active = active_candidates[0] if active_candidates else None
+        best_inactive = inactive_candidates[0] if inactive_candidates else None
+        multi_product_comparison = is_comparison and len(compared_products) >= 2
+        strong_bm25_rescue = (
+            best_active is not None and best_active.bm25_score >= 0.65 and best_active.dense_score >= 0.25
+        )
+        exact_phrase_rescue = (
+            best_active is not None and best_active.bm25_score >= 0.95 and best_active.dense_score >= 0.50
+        )
+        best_ce_logit = max(
+            (c.rerank_score for c in active_candidates[:3] if c.rerank_score is not None),
+            default=None,
+        )
+        reranker_rejected = (
+            not multi_product_comparison
+            and not exact_phrase_rescue
+            and best_active is not None
+            and best_ce_logit is not None
+            and best_ce_logit < settings.rag_reranker_min_logit
+            and best_active.dense_score < 0.62
+        )
+        effective_active_threshold = 0.36 if multi_product_comparison else self.ACTIVE_RELEVANCE_THRESHOLD
+        below_threshold = (
+            best_active is None
+            or best_active.score < effective_active_threshold
+            or (best_active.dense_score < self.DENSE_FLOOR_THRESHOLD and not strong_bm25_rescue)
+            or reranker_rejected
+        )
+
+        ungrounded_entity: str | None = None
+        if best_active is not None and not below_threshold:
+            eligible_vocab: set[str] = set()
+            eligible_texts: list[str] = []
+            for cid in eligible_ids:
+                eligible_vocab.update(self._chunk_vocab.get(cid, ()))
+                eligible_texts.append(self._cached_docs.get(cid, ""))
+            ungrounded_entity = check_corpus_entity_grounding(
+                query,
+                active_candidates[:5],
+                eligible_vocab,
+                corpus_chunk_texts=eligible_texts,
+                corpus_segments=self._corpus_segments,
+                alias_vocab=self._build_alias_vocab(eligible_vocab),
+            )
+
+        if below_threshold or ungrounded_entity is not None:
+            obsolete_fallback = (
+                [best_inactive]
+                if (
+                    not is_version_diff
+                    and ungrounded_entity is None
+                    and best_inactive is not None
+                    and best_inactive.validity_status == "EXPIRED"
+                    and best_inactive.dense_score >= 0.50
+                    and best_inactive.bm25_score >= 0.30
+                    and best_inactive.score >= self.INACTIVE_MATCH_THRESHOLD
+                    and (parse_iso_date(best_inactive.expiry_date) is None or ref_date > parse_iso_date(best_inactive.expiry_date))
+                )
+                else []
+            )
+            reason = "OBSOLETE_SOURCE_ONLY" if obsolete_fallback else "INSUFFICIENT_EVIDENCE"
+            notice = (
+                f"No active Horizon Sandbox Bank policy covers '{ungrounded_entity}'."
+                if ungrounded_entity is not None
+                else None
+            )
+            return RetrievalResult(
+                query=query,
+                chunks=[],
+                obsolete_chunks=obsolete_fallback,
+                abstain=True,
+                abstain_reason=reason,
+                superseded_notice=notice,
+                conflict_detected=False,
+                is_comparison=is_comparison,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                as_of_date=ref_date_str,
+            )
+
+        assert best_active is not None
+        effective_k = max(top_k, len(compared_products) * 2, 6) if is_comparison else top_k
+        min_tail_score = max(self.CHUNK_SCORE_FLOOR, best_active.score - 0.28)
+        selected: list[RetrievedChunk] = [best_active]
+        for cand in active_candidates[1:]:
+            if len(selected) >= effective_k:
+                break
+            if is_comparison and cand.product_name in compared_products:
+                if cand.score >= 0.30:
+                    selected.append(cand)
+            elif cand.score >= min_tail_score:
+                selected.append(cand)
+
+        superseded_chunks = [c for c in inactive_candidates if c.validity_status == "SUPERSEDED"]
+        upcoming_chunks = [c for c in inactive_candidates if c.validity_status == "UPCOMING"]
+        superseded_notice, relevant_superseded = self._build_temporal_notice(
+            selected=selected,
+            superseded_chunks=superseded_chunks,
+            upcoming_chunks=upcoming_chunks,
+            ref_date=ref_date,
+            today=today,
+            ref_date_str=ref_date_str,
+            is_historical_or_future=is_historical_or_future,
+        )
 
         return RetrievalResult(
             query=query,
             chunks=selected,
-            obsolete_chunks=relevant_superseded[:2],
+            obsolete_chunks=relevant_superseded,
             abstain=False,
             abstain_reason=None,
             superseded_notice=superseded_notice,

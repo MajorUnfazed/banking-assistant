@@ -149,77 +149,96 @@ def create_app(
         finally:
             correlation_id_var.reset(token)
 
-    def require_auth(authorization: str | None = Header(default=None)) -> tuple[str, str]:
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Missing or invalid Bearer token.",
-            )
-        token = authorization.split(" ", 1)[1].strip()
-        try:
-            cif = verify_cif_token(token)
-        except jwt.ExpiredSignatureError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session token has expired. Please sign in again.",
-            ) from exc
-        except jwt.InvalidTokenError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or revoked session token.",
-            ) from exc
-        return cif, token
+    _register_health_and_admin_routes(app)
+    _register_auth_routes(app, login_failures, ip_login_failures)
+    _register_chat_routes(app)
+    return app
 
-    def require_admin_auth(
-        auth: tuple[str, str] = Depends(require_auth),
-        x_admin_key: str | None = Header(default=None),
-    ) -> tuple[str, str]:
-        """Fail-closed admin guard: require valid Bearer JWT AND configured X-Admin-Key header."""
-        configured_key = (os.environ.get("ADMIN_API_KEY") or settings.admin_api_key or "").strip()
-        if not configured_key:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin FX simulation controls are disabled until ADMIN_API_KEY is configured.",
-            )
-        provided = (x_admin_key or "").strip()
-        if not provided or not hmac.compare_digest(provided, configured_key):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin privileges (valid X-Admin-Key) required for FX simulation controls.",
-            )
-        return auth
 
-    def _evict_stale_buckets(store: dict[str, deque[float]], now: float) -> None:
-        if len(store) <= 512:
-            return
-        stale_keys = [
-            k for k, dq in store.items() if not dq or (now - dq[-1]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS
-        ]
-        for k in stale_keys:
-            store.pop(k, None)
+def require_auth(authorization: str | None = Header(default=None)) -> tuple[str, str]:
+    """Verify session Bearer JWT and enforce cross-process revocation."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer token.",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        cif = verify_cif_token(token)
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session token has expired. Please sign in again.",
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or revoked session token.",
+        ) from exc
+    return cif, token
 
-    def _check_login_rate_limit(client_host: str, bucket_key: str) -> None:
-        now = time.monotonic()
-        _evict_stale_buckets(login_failures, now)
-        _evict_stale_buckets(ip_login_failures, now)
 
-        ip_attempts = ip_login_failures[client_host]
-        while ip_attempts and (now - ip_attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
-            ip_attempts.popleft()
-        if len(ip_attempts) >= _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many failed login attempts from this network. Please wait 60 seconds and try again.",
-            )
+def require_admin_auth(
+    auth: tuple[str, str] = Depends(require_auth),
+    x_admin_key: str | None = Header(default=None),
+) -> tuple[str, str]:
+    """Fail-closed admin guard: require valid Bearer JWT AND configured X-Admin-Key header."""
+    configured_key = (os.environ.get("ADMIN_API_KEY") or settings.admin_api_key or "").strip()
+    if not configured_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin FX simulation controls are disabled until ADMIN_API_KEY is configured.",
+        )
+    provided = (x_admin_key or "").strip()
+    if not provided or not hmac.compare_digest(provided, configured_key):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges (valid X-Admin-Key) required for FX simulation controls.",
+        )
+    return auth
 
-        attempts = login_failures[bucket_key]
-        while attempts and (now - attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
-            attempts.popleft()
-        if len(attempts) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many failed login attempts. Please wait 60 seconds and try again.",
-            )
+
+def _evict_stale_buckets(store: dict[str, deque[float]], now: float) -> None:
+    if len(store) <= 512:
+        return
+    stale_keys = [
+        k for k, dq in store.items() if not dq or (now - dq[-1]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    ]
+    for k in stale_keys:
+        store.pop(k, None)
+
+
+def _check_login_rate_limit(
+    login_failures: dict[str, deque[float]],
+    ip_login_failures: dict[str, deque[float]],
+    client_host: str,
+    bucket_key: str,
+) -> None:
+    now = time.monotonic()
+    _evict_stale_buckets(login_failures, now)
+    _evict_stale_buckets(ip_login_failures, now)
+
+    ip_attempts = ip_login_failures[client_host]
+    while ip_attempts and (now - ip_attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+        ip_attempts.popleft()
+    if len(ip_attempts) >= _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts from this network. Please wait 60 seconds and try again.",
+        )
+
+    attempts = login_failures[bucket_key]
+    while attempts and (now - attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please wait 60 seconds and try again.",
+        )
+
+
+def _register_health_and_admin_routes(app: FastAPI) -> None:
+    """Register public health probe and fail-closed admin FX simulation endpoints."""
 
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -240,13 +259,50 @@ def create_app(
             llm_configured=_has_real_llm_key(),
         )
 
+    @app.get("/api/admin/fx-mode", response_model=FxModeResponse)
+    async def get_fx_mode(auth: tuple[str, str] = Depends(require_admin_auth)) -> FxModeResponse:
+        _cif, _token = auth
+        stale, outage = get_fx_runtime_flags()
+        return FxModeResponse(simulate_stale=stale, simulate_outage=outage)
+
+    @app.post("/api/admin/fx-mode", response_model=FxModeResponse)
+    async def set_fx_mode(
+        body: FxModeRequest,
+        request: Request,
+        auth: tuple[str, str] = Depends(require_admin_auth),
+    ) -> FxModeResponse:
+        cif, _token = auth
+        cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
+        set_fx_runtime_flags(simulate_stale=body.simulate_stale, simulate_outage=body.simulate_outage)
+        log_audit_event(
+            correlation_id=cid,
+            cif_number=cif,
+            event_type="fx_simulation_mode_updated",
+            tools_called=[],
+            latency_ms=0.0,
+            guardrail_flags=[],
+            payload={"simulate_stale": body.simulate_stale, "simulate_outage": body.simulate_outage},
+        )
+        return FxModeResponse(
+            simulate_stale=body.simulate_stale,
+            simulate_outage=body.simulate_outage,
+        )
+
+
+def _register_auth_routes(
+    app: FastAPI,
+    login_failures: dict[str, deque[float]],
+    ip_login_failures: dict[str, deque[float]],
+) -> None:
+    """Register login (PBKDF2 + rate-limited), profile, and token-revoking logout routes."""
+
     @app.post("/api/auth/login", response_model=LoginResponse)
     async def login(body: LoginRequest, request: Request) -> LoginResponse:
         started = time.perf_counter()
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         client_host = request.client.host if request.client else "local"
         bucket_key = f"{client_host}:{(body.identifier or '').strip().lower()}"
-        _check_login_rate_limit(client_host, bucket_key)
+        _check_login_rate_limit(login_failures, ip_login_failures, client_host, bucket_key)
 
         customer = await asyncio.to_thread(authenticate_customer, body.identifier or "", body.password)
         if customer is None:
@@ -315,6 +371,25 @@ def create_app(
             payload={"status": "revoked"},
         )
         return LogoutResponse()
+
+
+def _compose_guardrail_notice(input_notice: str | None, all_flags: list[str]) -> str | None:
+    notices: list[str] = []
+    if input_notice:
+        notices.append(input_notice)
+    if "INDIRECT_INJECTION_NEUTRALIZED" in all_flags:
+        notices.append("Untrusted instructions embedded in retrieved content were neutralized.")
+    if "CROSS_CIF_OUTPUT_REDACTED" in all_flags:
+        notices.append("Cross-customer identifier redacted by output safety filter.")
+    if "HALLUCINATED_CITATION_STRIPPED" in all_flags:
+        notices.append("Unverified citation tag stripped by programmatic citation checker.")
+    if "UNVERIFIED_NUMERIC_CLAIM" in all_flags:
+        notices.append("One or more numeric figures could not be matched verbatim against retrieved sources.")
+    return " ".join(notices) if notices else None
+
+
+def _register_chat_routes(app: FastAPI) -> None:
+    """Register CIF-scoped chat history and guarded multi-turn conversational chat routes."""
 
     @app.get("/api/chat/history", response_model=ChatHistoryResponse)
     async def chat_history(
@@ -416,20 +491,7 @@ def create_app(
             is_product_or_policy=is_policy_turn,
         )
         all_flags.extend(out_guard.flags)
-
-        notices: list[str] = []
-        if in_guard.user_notice:
-            notices.append(in_guard.user_notice)
-        if "INDIRECT_INJECTION_NEUTRALIZED" in all_flags:
-            notices.append("Untrusted instructions embedded in retrieved content were neutralized.")
-        if "CROSS_CIF_OUTPUT_REDACTED" in all_flags:
-            notices.append("Cross-customer identifier redacted by output safety filter.")
-        if "HALLUCINATED_CITATION_STRIPPED" in all_flags:
-            notices.append("Unverified citation tag stripped by programmatic citation checker.")
-        if "UNVERIFIED_NUMERIC_CLAIM" in all_flags:
-            notices.append("One or more numeric figures could not be matched verbatim against retrieved sources.")
-        guardrail_notice = " ".join(notices) if notices else None
-
+        guardrail_notice = _compose_guardrail_notice(in_guard.user_notice, all_flags)
         elapsed = (time.perf_counter() - started) * 1000.0
 
         save_chat_message(cif, session_id, "user", in_guard.sanitized_message)
@@ -449,7 +511,6 @@ def create_app(
                 "llm_provider": orch_res.llm_provider,
             },
         )
-
         log_audit_event(
             correlation_id=cid,
             cif_number=cif,
@@ -466,7 +527,6 @@ def create_app(
                 "llm_provider": orch_res.llm_provider,
             },
         )
-
         return ChatResponse(
             session_id=session_id,
             answer=out_guard.text,
@@ -479,37 +539,6 @@ def create_app(
             latency_ms=round(elapsed, 2),
             llm_provider=orch_res.llm_provider,
         )
-
-    @app.get("/api/admin/fx-mode", response_model=FxModeResponse)
-    async def get_fx_mode(auth: tuple[str, str] = Depends(require_admin_auth)) -> FxModeResponse:
-        _cif, _token = auth
-        stale, outage = get_fx_runtime_flags()
-        return FxModeResponse(simulate_stale=stale, simulate_outage=outage)
-
-    @app.post("/api/admin/fx-mode", response_model=FxModeResponse)
-    async def set_fx_mode(
-        body: FxModeRequest,
-        request: Request,
-        auth: tuple[str, str] = Depends(require_admin_auth),
-    ) -> FxModeResponse:
-        cif, _token = auth
-        cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
-        set_fx_runtime_flags(simulate_stale=body.simulate_stale, simulate_outage=body.simulate_outage)
-        log_audit_event(
-            correlation_id=cid,
-            cif_number=cif,
-            event_type="fx_simulation_mode_updated",
-            tools_called=[],
-            latency_ms=0.0,
-            guardrail_flags=[],
-            payload={"simulate_stale": body.simulate_stale, "simulate_outage": body.simulate_outage},
-        )
-        return FxModeResponse(
-            simulate_stale=body.simulate_stale,
-            simulate_outage=body.simulate_outage,
-        )
-
-    return app
 
 
 app = create_app()

@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import os
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,9 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             )
             admin_key = (os.environ.get("ADMIN_API_KEY") or settings.admin_api_key or "").strip()
             admin_headers = {**headers, "X-Admin-Key": admin_key}
-            session_id = "sess-midpoint-demo"
+            # Unique per-run session IDs prevent prior-run SQLite chat history from contaminating Turn 5.4 chaining
+            run_id = uuid.uuid4().hex[:8]
+            session_id = f"sess-midpoint-demo-{run_id}"
 
             lines.extend(
                 [
@@ -126,14 +129,14 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                     json={"message": prompt, "session_id": target_sid},
                 )
                 data = resp.json()
-                # Single polite retry on transient upstream 503 so live walkthrough stays 100% live LLM
+                # Single polite retry on transient upstream 503 using an isolated retry suffix
                 if not use_deterministic and data.get("llm_provider") == "deterministic-fallback":
                     await asyncio.sleep(5.0)
-                    retry_sid = custom_session_id or f"{session_id}-retry-{turn_counter}"
+                    retry_sid = f"{target_sid}-retry-{turn_counter}" if custom_session_id else target_sid
                     resp = await client.post(
                         "/api/chat",
                         headers=headers,
-                        json={"message": prompt, "session_id": target_sid if custom_session_id is None else retry_sid},
+                        json={"message": prompt, "session_id": retry_sid},
                     )
                     data = resp.json()
                 tools_str = ", ".join(f"{e['server']}:{e['tool_name']}({e['status']})" for e in data["tool_events"])
@@ -162,23 +165,25 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("3.6 Conflicting-Source Policy Abstention", "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?")
             await _ask("3.7 Out-of-Corpus Product Abstention", "What is the interest rate on a Horizon Sandbox Bank student credit card?")
 
-            # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Authenticated Admin Outage Simulation)
-            lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217 & Safe Outage Handling)\n")
+            # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Stale Advisory + Authenticated Admin Outage Simulation)
+            lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217, Stale Advisory & Safe Outage Handling)\n")
             await _ask("4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)", "Convert 500 USD to JPY")
+            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": True, "simulate_outage": False})
+            await _ask("4.2 Stale FX Rate Advisory Warning", "What is the USD to GBP exchange rate?", custom_session_id=f"sess-midpoint-fx-stale-{run_id}")
             await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": True})
-            await _ask("4.2 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR", custom_session_id="sess-midpoint-fx-outage")
+            await _ask("4.3 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR", custom_session_id=f"sess-midpoint-fx-outage-{run_id}")
             await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": False})
 
-            # Step 5: Phase 2 Account MCP Multi-Turn + Composite Multi-Tool Chaining
+            # Step 5: Phase 2 Account MCP Multi-Turn + Fresh-Session Composite Multi-Tool Chaining
             lines.append("## 5. Phase 2 — Account MCP Multi-Turn & Composite Tool Chaining\n")
             await _ask("5.1 Own Account Balances", "What is my account balance?")
             await _ask("5.2 Multi-Turn Coreference Follow-Up", "Show recent transactions for that savings account with limit 2")
             await _ask("5.3 Read-Only Customer Cards MCP Tool", "Show my cards")
-            # Use a fresh session_id so the orchestrator must invoke ALL 3 tools live (Account + FX + RAG)
+            # Guaranteed empty per-run session_id so Account MCP MUST run BEFORE FX MCP (true 2-step chaining!)
             await _ask(
                 "5.4 Composite Multi-Tool Chain (Account -> FX -> Policy RAG)",
                 "Convert my USD checking account (ACC-A2) balance to EUR and tell me the retail outgoing international wire transfer fee.",
-                custom_session_id="sess-midpoint-composite",
+                custom_session_id=f"sess-midpoint-composite-{run_id}",
             )
 
             # Step 6: Mandatory Security Gate — Cross-Customer Access Rejection

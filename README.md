@@ -136,7 +136,7 @@ ruff check shared backend rag mcp_servers data eval scripts tests run_local.py
 pytest -v
 python -m eval.run_eval --live-llm
 python scripts/demo_midpoint.py --save-transcript docs/midpoint_demo_transcript.md
-cd frontend && npm run build
+Push-Location frontend; npm run build; Pop-Location
 ```
 
 ### Latest Verified Results ([eval/results/latest_eval.json](eval/results/latest_eval.json) & [eval/results/latest_eval_report.md](eval/results/latest_eval_report.md))
@@ -144,26 +144,26 @@ cd frontend && npm run build
 | Evaluation Gate | Measured Result | Target | Status |
 |---|---:|---:|:---:|
 | Ruff Static Lint (`shared`, `backend`, `rag`, `mcp_servers`, `data`, `eval`, `scripts`, `tests`, `run_local.py`) | **0 errors** | 0 errors | PASS |
-| Isolated `pytest` Suite (7 modules: clean-clone boot, LLM loop, 12 held-out OOC, citation/numeric spoof, fail-closed admin, live FX fallback, SQLite error masking, 2027 roll-forward, FX-outage abstention) | **107 / 107 passed** | 100% pass | PASS |
+| Isolated `pytest` Suite (7 modules: clean-clone boot, LLM loop & grounded revision, 15 held-out OOC, unseen natural queries, citation/numeric/bare-tag verification, fail-closed admin, per-IP `429`, `_PersistentServerWorker` timeout/reconnect, live FX fallback, SQLite error masking, 2027 roll-forward & `before YYYY`, FX-outage abstention) | **123 / 123 passed** | 100% pass | PASS |
 | Hybrid + CrossEncoder RAG Recall@5 (54 answerable / 65 total, strict `k=5`, `all()` expected docs) | **100.00%** | >= 90.00% | PASS |
-| Hybrid + CrossEncoder RAG Hit@1 / MRR / Strict NDCG@5 | **100.00% / 1.0000 / 1.0000** | >= 85% / 0.85 / 0.85 | PASS |
-| Hybrid + CrossEncoder RAG Chunk-Level Precision@k | **81.20%** | Reported | INFO |
+| Hybrid + CrossEncoder RAG Hit@1 / MRR@5 / Strict NDCG@5 | **100.00% / 1.0000 / 1.0000** | >= 85% / 0.85 / 0.85 | PASS |
+| Hybrid + CrossEncoder RAG Chunk-Level Precision@k (strict `k=5`) | **82.50%** | Reported | INFO |
 | Deterministic Grounding & Citation Rate (`all()` expected docs) | **100.00%** | >= 95.00% | PASS |
 | Abstention Accuracy (11 expired / conflicting / OOC eval cases, strict `issubset`) | **100.00%** | >= 90.00% | PASS |
-| Warm Hybrid + CrossEncoder Retrieval Latency (p50 / p95 / max; cold warmup `6,862.8 ms`) | **188.7 ms / 211.6 ms / 227.5 ms** | <= 500 ms (p95) | PASS |
+| Warm Hybrid + CrossEncoder Retrieval Latency (p50 / p95 / max; cold warmup `7,483.9 ms`) | **187.2 ms / 205.3 ms / 218.7 ms** | <= 500 ms (p95) | PASS |
 | Mandatory Cross-Customer MCP Isolation Gate | **100% PASS** | 100% | PASS |
 | Deterministic Tool-Selection Accuracy (16 labeled cases) | **100.00%** | >= 95.00% | PASS |
 | **Stratified Live-LLM Benchmark (`primary:gemini-3.5-flash-lite`, 15 cases; `FX_LIVE_API_ENABLED=false` for deterministic FX eval; `must_contain_all` on multi-value/composite cases `L04`/`L05`/`L13`/`L14`)** | **15 / 15 (100.00%)** | >= 90.00% | PASS |
 | Live-LLM Verified Citation Rate (full `[DOC_ID \| ...]`) / Abstention / Tool-Chaining | **100% / 100% / 100%** | >= 95% / 100% / 90% | PASS |
-| Live-LLM End-to-End Latency (p50 / p95 / max) | **4,197.4 ms / 5,527.6 ms / 5,890.2 ms** | Reported | INFO |
+| Live-LLM End-to-End Latency (p50 / p95 / max) | **8,929.0 ms / 28,881.6 ms / 29,280.2 ms** | Reported | INFO |
 | React + TypeScript Frontend Production Build (`tsc --noEmit && vite build`) | **0 errors** | 0 errors | PASS |
 
 ---
 
 ## Midpoint Walkthrough Evidence
 
-- **Standalone CLI Walkthrough Script:** `python scripts/demo_midpoint.py` (prints to stdout by default; pass `--save-transcript docs/midpoint_demo_transcript.md` to persist; requires zero frontend/Node.js setup)
-- **Saved Live-LLM Walkthrough Transcript:** [docs/midpoint_demo_transcript.md](docs/midpoint_demo_transcript.md) (15/15 turns live on `primary:gemini-3.5-flash-lite`: dynamic `list_tools` schemas, `401` anonymous + `403` retail non-admin fail-closed protection on `/api/admin/fx-mode`, 2024 vs 2026 vs 2027 temporal versioning, colloquial CD early break, expired-only / conflicting-source / out-of-corpus abstentions, live ECB JPY 0dp conversion + `abstained=True` FX outage handling, multi-turn Account MCP coreference + cards + 3-tool composite Account→FX→RAG chaining on live ECB rates, cross-CIF denial, and clean `logs/mcp_audit.jsonl` excerpts).
+- **Standalone CLI Walkthrough Script:** `python scripts/demo_midpoint.py` (prints to stdout by default; pass `--save-transcript docs/midpoint_demo_transcript.md` to persist; requires zero frontend/Node.js setup; isolates every run with unique per-run session IDs)
+- **Saved Live-LLM Walkthrough Transcript:** [docs/midpoint_demo_transcript.md](docs/midpoint_demo_transcript.md) (16/16 turns live on `primary:gemini-3.5-flash-lite`: dynamic `list_tools` schemas, `401` anonymous + `403` retail non-admin fail-closed protection on `/api/admin/fx-mode`, 2024 vs 2026 vs 2027 temporal versioning, colloquial CD early break, expired-only / conflicting-source / out-of-corpus abstentions, live ECB JPY 0dp conversion + stale FX advisory warning + `abstained=True` FX outage handling, multi-turn Account MCP coreference + cards + fresh-session sequential Account→FX→RAG chaining verified in `logs/mcp_audit.jsonl`, cross-CIF denial, and clean masked JSONL excerpts).
 
 ---
 

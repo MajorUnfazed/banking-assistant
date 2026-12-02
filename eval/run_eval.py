@@ -400,16 +400,17 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                     hit_at_1_count += 1
 
                 rr = 0.0
-                for rank_idx, doc_id in enumerate(ranked_active_docs, start=1):
+                for rank_idx, doc_id in enumerate(ranked_active_docs[:5], start=1):
                     if doc_id in expected_docs:
                         rr = 1.0 / rank_idx
                         break
                 mrr_sum += rr
                 ndcg_sum += _ndcg_at_k(ranked_active_docs, expected_docs, k=5)
 
-                if ret.chunks:
-                    rel_chunks = sum(1 for c in ret.chunks if c.document_id in expected_docs)
-                    precision_sum += rel_chunks / len(ret.chunks)
+                top5_chunks = ret.chunks[:5]
+                if top5_chunks:
+                    rel_chunks = sum(1 for c in top5_chunks if c.document_id in expected_docs)
+                    precision_sum += rel_chunks / len(top5_chunks)
 
                 # Strict `all()` multi-doc inline & structured citation verification
                 has_all_inline = all(f"[{doc_id} |" in orch_resp.answer for doc_id in expected_docs)
@@ -535,7 +536,9 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                         correlation_id=f"corr-live-{case['id']}",
                     )
                     # Single polite backoff retry if upstream AI Studio returned a transient 503/timeout
+                    retried = False
                     if not resp.llm_provider.startswith(("primary:", "fallback:")):
+                        retried = True
                         await asyncio.sleep(5.0)
                         t0 = time.perf_counter()
                         resp = await live_orch.handle_turn(
@@ -602,6 +605,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                             "kind": case["kind"],
                             "query": case["query"],
                             "passed": case_pass,
+                            "retried": retried,
                             "provider": resp.llm_provider,
                             "latency_ms": round(ms, 2),
                             "abstained": resp.abstained,

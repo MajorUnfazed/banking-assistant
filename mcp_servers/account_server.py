@@ -201,6 +201,7 @@ def get_account_balance(
         str | None,
         Field(
             default=None,
+            max_length=32,
             description="Optional account ID owned by the authenticated customer (e.g., ACC-A1). Omit to list all accounts.",
         ),
     ] = None,
@@ -299,7 +300,7 @@ def get_recent_transactions(
     ctx: Context,
     account_id: Annotated[
         str | None,
-        Field(default=None, description="Optional account ID owned by the authenticated customer."),
+        Field(default=None, max_length=32, description="Optional account ID owned by the authenticated customer."),
     ] = None,
     limit: Annotated[
         int,
@@ -327,7 +328,7 @@ def get_recent_transactions(
     ] = None,
     merchant_query: Annotated[
         str | None,
-        Field(default=None, description="Optional case-insensitive substring match against merchant name."),
+        Field(default=None, max_length=100, description="Optional case-insensitive substring match against merchant name."),
     ] = None,
 ) -> RecentTransactionsOutput:
     """Return filtered, paginated recent transactions strictly scoped to the verified customer CIF."""
@@ -481,7 +482,7 @@ def check_transaction_status(
     ctx: Context,
     transaction_id: Annotated[
         str,
-        Field(description="Transaction ID owned by the authenticated customer (e.g., TXN-9001)."),
+        Field(max_length=32, description="Transaction ID owned by the authenticated customer (e.g., TXN-9001)."),
     ],
 ) -> TransactionItem:
     """Return status and details for a specific transaction owned by the verified customer CIF."""

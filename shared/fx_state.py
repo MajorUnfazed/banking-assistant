@@ -2,6 +2,7 @@
 
 import json
 import os
+import uuid
 from pathlib import Path
 
 from shared.config import settings
@@ -13,9 +14,6 @@ def env_bool(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-_env_bool = env_bool
 
 
 def _get_state_path(state_path: Path | None = None) -> Path:
@@ -32,8 +30,8 @@ def get_fx_runtime_flags(state_path: Path | None = None) -> tuple[bool, bool]:
     so toggling stale/outage back to False via the admin API works reliably even if
     an environment variable was previously set.
     """
-    stale = _env_bool("FX_SIMULATE_STALE", settings.fx_simulate_stale)
-    outage = _env_bool("FX_SIMULATE_OUTAGE", settings.fx_simulate_outage)
+    stale = env_bool("FX_SIMULATE_STALE", settings.fx_simulate_stale)
+    outage = env_bool("FX_SIMULATE_OUTAGE", settings.fx_simulate_outage)
     target = _get_state_path(state_path)
     if target.exists():
         try:
@@ -61,7 +59,7 @@ def set_fx_runtime_flags(
         "simulate_stale": bool(simulate_stale),
         "simulate_outage": bool(simulate_outage),
     }
-    tmp_path = target.with_suffix(".tmp")
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp_path.replace(target)
     return bool(simulate_stale), bool(simulate_outage)

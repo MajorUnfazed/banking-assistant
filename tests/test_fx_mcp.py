@@ -3,6 +3,7 @@
 import asyncio
 import json
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -233,24 +234,82 @@ async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_mcp_client_timeout_does_not_retry_and_amplify() -> None:
-    """Verify TimeoutError propagates cleanly as FX_SERVICE_UNAVAILABLE without 3x retry amplification."""
-    mgr = MCPClientManager(call_timeout_seconds=0.05)
-    mgr._persistent = True
-    mgr._locks["fx"] = asyncio.Lock()
+async def test_mcp_client_timeout_recycles_persistent_worker_without_retry_amplification() -> None:
+    """Exercise the REAL `_PersistentServerWorker` timeout-recycle path without retry amplification."""
+    created_clients: list[Any] = []
+    call_attempts = 0
+    closed_count = 0
 
-    async def _hang(*_args, **_kwargs):
-        await asyncio.sleep(5.0)
+    class _FakeHangingClient:
+        def __init__(self, _transport: Any) -> None:
+            created_clients.append(self)
 
-    fake_client = MagicMock()
-    fake_client.call_tool = AsyncMock(side_effect=_hang)
-    mgr._clients["fx"] = fake_client
+        async def __aenter__(self) -> "_FakeHangingClient":
+            return self
 
-    res = await mgr.call_fx_tool("get_exchange_rate", {"base_currency": "USD", "target_currency": "EUR"}, "t-out")
-    assert res.ok is False
-    assert res.error_code == "FX_SERVICE_UNAVAILABLE"
-    assert "timed out" in (res.error_message or "").lower()
-    assert fake_client.call_tool.await_count == 1
+        async def __aexit__(self, *_exc: Any) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+        async def call_tool(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal call_attempts
+            call_attempts += 1
+            await asyncio.sleep(5.0)
+
+    mgr = MCPClientManager(call_timeout_seconds=0.05, client_factory=_FakeHangingClient)
+    await mgr.start()
+    try:
+        res = await mgr.call_fx_tool("get_exchange_rate", {"base_currency": "USD", "target_currency": "EUR"}, "t-out")
+        assert res.ok is False
+        assert res.error_code == "FX_SERVICE_UNAVAILABLE"
+        assert "timed out" in (res.error_message or "").lower()
+        assert call_attempts == 1
+        # Wedged client was closed inside the worker task immediately after timeout
+        assert closed_count >= 1
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_persistent_worker_reconnects_after_transport_crash() -> None:
+    """Exercise the REAL `_PersistentServerWorker` crash-reconnect recovery path inside its owner task."""
+    attempts = 0
+    opened = 0
+
+    class _FakeFlakyClient:
+        def __init__(self, _transport: Any) -> None:
+            self._idx = opened
+
+        async def __aenter__(self) -> "_FakeFlakyClient":
+            nonlocal opened
+            opened += 1
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def call_tool(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionResetError("Simulated stdio subprocess crash")
+            return MagicMock(
+                is_error=False,
+                data={"base_currency": "USD", "target_currency": "EUR", "rate": "0.920000"},
+                structured_content=None,
+                content=[],
+            )
+
+    mgr = MCPClientManager(call_timeout_seconds=1.0, client_factory=_FakeFlakyClient)
+    await mgr.start()
+    try:
+        res = await mgr.call_fx_tool("get_exchange_rate", {"base_currency": "USD", "target_currency": "EUR"}, "t-crash")
+        assert res.ok is True
+        assert res.data["rate"] == "0.920000"
+        assert attempts == 2
+        assert opened >= 3  # initial fx+account (2) + 1 fx reconnect
+    finally:
+        await mgr.close()
 
 
 @pytest.mark.asyncio
