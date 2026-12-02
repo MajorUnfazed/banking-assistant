@@ -11,9 +11,21 @@ from pathlib import Path
 
 from shared.config import PROJECT_ROOT
 
+_TYPOGRAPHIC_TRANSLATION = str.maketrans(
+    {
+        "\u2014": " - ",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
 
 def _escape_pdf_text(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    normalized = text.translate(_TYPOGRAPHIC_TRANSLATION)
+    return normalized.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def build_minimal_pdf(pages: list[list[str]], metadata: dict[str, str]) -> bytes:
@@ -268,7 +280,7 @@ def generate_all_sample_pdfs(corpus_dir: Path | None = None) -> list[Path]:
                 [
                     "HORIZON SANDBOX BANK - OFFICIAL PUBLIC BROCHURE",
                     "Section: Gold International Debit Card Tier Benefits and Limits",
-                    "Horizon Gold International Debit Card (Mid-Tier — Salary, Senior Citizen & $5,000+ Retail):",
+                    "Horizon Gold International Debit Card (Mid-Tier - Salary, Senior Citizen & $5,000+ Retail):",
                     "- Eligibility: Corporate Salary, Senior Citizen, or Retail customers with $5,000+ balance.",
                     "- Annual Maintenance Fee: $20.00/year ($0.00 waived for Corporate Salary & Senior Citizens).",
                     "- Daily ATM Cash Withdrawal Limit: $2,000.00 per day (double Classic limit).",
@@ -283,7 +295,7 @@ def generate_all_sample_pdfs(corpus_dir: Path | None = None) -> list[Path]:
                 [
                     "HORIZON SANDBOX BANK - OFFICIAL PUBLIC BROCHURE",
                     "Section: Platinum International Debit Card Tier Benefits and Limits",
-                    "Horizon Platinum International Debit Card (Affluent — Wealth/Premier & NRI Premier):",
+                    "Horizon Platinum International Debit Card (Affluent - Wealth/Premier & NRI Premier):",
                     "- Eligibility: Wealth/Premier, Senior Premier, Diamond/Platinum Salary, or NRI ($25,000+).",
                     "- Annual Maintenance Fee: $50.00/year ($0.00 waived for Wealth/Premier and NRI Premier).",
                     "- Daily ATM Cash Withdrawal Limit: $3,500.00 per day.",

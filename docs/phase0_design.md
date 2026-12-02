@@ -18,10 +18,10 @@ data/                           # Synthetic SQLite ledger & multi-format public 
 ├── generate_sample_pdf.py      # Generates 7 multi-page banking PDF brochures with headers/footers
 └── corpus/                     # 27 files: 18 .md, 1 .html (with <table>), 1 .txt, 7 .pdf (70 token-bounded chunks)
 
-rag/                            # Phase 1 — Hybrid Temporal RAG Pipeline
-├── ingest.py                   # YAML/HTML-table/PDF/TXT parsers, <=240-token chunking, content-hash incremental sync
+rag/                            # Phase 1 — Hybrid Neural-Reranked Temporal RAG Pipeline
+├── ingest.py                   # YAML/HTML-table/PDF/TXT parsers, hard <=240-token cap, content-hash incremental sync
 ├── bm25.py                     # Pure-Python BM25Okapi inverted index with stemming, banking synonyms & coverage
-└── retriever.py                # Dense Chroma + BM25 + RRF fusion, as_of_date temporal windowing, conflict detection
+└── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, corpus OOC grounding, as_of_date
 
 mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio Servers
 ├── fx_server.py                # Live ECB/Frankfurter API + TTL cache + synthetic fallback, Decimal ISO-4217, 3 tools
@@ -53,16 +53,16 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 - **Honest Page Metadata & Versioned IDs:** PDF chunks store real 1-based page numbers (`page >= 1`); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions can coexist cleanly under a single `document_id`.
 - **Idempotent Incremental Sync & Lifecycle:** Each chunk stores SHA-256 `content_hash`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts only modified documents; `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes; `delete_document()` deletes by `document_id`; `reset=True` cleans orphaned HNSW UUID directories on disk.
 
-### 2.2 Hybrid Retrieval (`BM25Okapi` + Dense Cosine + RRF) (`rag/bm25.py`, `rag/retriever.py`)
-- **Why True Hybrid:** Dense-only top-k misses exact policy IDs (`POL-WIRE-002`) and shorthand (`CD`, `NRE`). Pure-Python `BM25Index` runs independently over the eligible corpus partition alongside exact cosine similarity (`hnsw:space="cosine"`), and candidates are fused via Reciprocal Rank Fusion (`RRF_k = 60`).
-- **Coverage-Weighted Scoring:** Raw BM25 is weighted by query-term coverage (`0.25 + 0.75 * coverage`) so a single stray overlapping word (e.g., `"airline"` in an Antarctica frequent-flyer query) cannot inflate BM25 and defeat abstention, while domain nouns (`bank`, `account`, `policy`, `loan`, `card`) remain in the vocabulary so ordinary banking queries never falsely abstain.
-- **Comparison & Personalization:** Multi-product comparisons dynamically match corpus `product_name` values + aliases, enforce round-robin top-1 coverage per compared product before top-2, and honor `category`/`include_inactive`/`as_of_date`. Card-tier personalization (`GOLD CREDIT`) strictly boosts `product_category == "cards"` (preventing bleed into Gold Loans).
-- **Abstention & Conflict Detection:** Enforces 4 abstention paths: `EMPTY_CORPUS`, `CONFLICTING_SOURCES` (both pre-tagged `CONFLICTING` schedules AND `detect_active_numeric_conflicts()` across active docs), `OBSOLETE_SOURCE_ONLY` (`EXPIRED` without active replacement, ranked fairly against `CONFLICTING`), and `INSUFFICIENT_EVIDENCE` (calibrated hybrid + dense thresholds + unmatched product-qualifier check for unoffered variants like `student credit` or `business account`).
+### 2.2 Hybrid Retrieval & Neural Reranking (`Chroma HNSW` + `BM25Okapi` + `RRF` + `CrossEncoder`) (`rag/bm25.py`, `rag/retriever.py`)
+- **Why True Hybrid + Cross-Encoder Reranking:** Dense-only top-k misses exact policy IDs (`POL-WIRE-002`) and shorthand (`CD`, `NRE`). Real ChromaDB HNSW vector search (`collection.query()`) runs alongside our pure-Python `BM25Index`, candidates are fused via Reciprocal Rank Fusion (`RRF_k = 60`), and the top-8 active candidates are reranked locally by `cross-encoder/ms-marco-MiniLM-L-6-v2` (`rag_reranker_min_logit = -3.5`).
+- **Coverage-Weighted Scoring & Corpus-Driven OOC Grounding:** Raw BM25 is weighted by query-term coverage (`0.25 + 0.75 * coverage`) using both raw and stemmed synonym lookups, while `check_corpus_entity_grounding()` dynamically checks external proper nouns, `<modifier> <banking_head_noun>` phrases against top retrieved chunks, and feature inquiries directly against the indexed corpus vocabulary (zero hardcoded competitor lists).
+- **Comparison, Personalization & Thread-Safe Cache:** Multi-product comparisons dynamically match corpus `product_name` values + aliases with round-robin top-1 coverage per compared product. Cache reloads are lock-protected (`threading.Lock`) and keyed by `(chunk_count, sha256(.corpus_manifest.json))` so in-place updates and `delete_document()` take effect immediately.
+- **Abstention & Conflict Detection:** Enforces 4 abstention paths: `EMPTY_CORPUS`, `CONFLICTING_SOURCES` (pre-tagged `CONFLICTING` schedules AND tier-scoped `detect_active_numeric_conflicts()` for `$` and `%` across active docs), `OBSOLETE_SOURCE_ONLY` (`EXPIRED` without active replacement), and `INSUFFICIENT_EVIDENCE` (calibrated hybrid + dense + CrossEncoder logit gate + corpus entity grounding).
 
-### 2.3 Temporal Versioning & Effective-Date Engine
-- Parses `effective_date` and optional `expiry_date` into `datetime.date`.
-- `extract_temporal_intent()` resolves explicit ISO dates, month+year (`as of March 2026`), historical years (`in 2024`), future years (`in 2027`), and version-diff queries (`v1.0 to v2.1`), complemented by explicit `as_of_date` and `include_inactive` arguments on `search_banking_knowledge`.
-- Default queries (`as_of_date = today`) strictly return `ACTIVE` docs with `effective_date <= today` and `(expiry_date is None or expiry_date >= today)`, excluding `SUPERSEDED`, `EXPIRED`, and `UPCOMING` (`2027-01-01`) docs while resolving multi-hop `superseded_by` chains.
+### 2.3 Temporal Versioning & Deterministic Effective-Date Engine
+- Uses configurable `RAG_REFERENCE_DATE` (defaults to `2026-12-02` for deterministic sandbox evaluation; set `"today"` for wall-clock production dates) and parses `effective_date` / `expiry_date` into `datetime.date`.
+- `extract_temporal_intent()` resolves explicit ISO dates, `"before <Month> <Day>, <Year>"`, `"before <Month> <Year>"`, leap-year-aware month+year (`calendar.monthrange`), historical years (`in 2024`), future years (`in 2027`), and version-diff queries (`v1.0 to v2.1`), while rejecting malformed `as_of_date` strings with `ValueError` (`INVALID_PARAMS`).
+- Passing `as_of_date == reference_date` stays in current-policy mode so active conflict and expired-only guards remain enforced; explicit historical `as_of_date` bounds are respected even when `include_inactive=True`; and `UPCOMING` policy notices (`POL-WIRE-003`) surface independently alongside `SUPERSEDED` notices.
 
 ---
 
@@ -166,13 +166,13 @@ sequenceDiagram
 | Method & Path | Auth | Request Body / Query | Response Model | Security & Error Controls |
 |---|---|---|---|---|
 | `GET /api/health` | Public | — | `HealthResponse` | Reports DB, RAG chunk count, FX flags, LLM config |
-| `POST /api/auth/login` | Public | `LoginRequest {identifier\|cif_number\|email, password}` | `LoginResponse` | 600k PBKDF2, timing equalization, `429` after 10 failures / 60s |
+| `POST /api/auth/login` | Public | `LoginRequest {identifier\|cif_number\|email (<=254), password (<=128)}` | `LoginResponse` | 600k PBKDF2 (`asyncio.to_thread`), timing equalization, `429` after 10/acct or 25/IP failures / 60s |
 | `GET /api/auth/me` | Bearer JWT | — | `MeResponse` | Masked profile, accounts, encrypted-at-rest masked cards |
-| `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists SHA-256 token hash to `revoked_tokens` |
+| `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists SHA-256 token hash to `revoked_tokens` (fail-closed read check) |
 | `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, latest-N chronological order |
-| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails, Hybrid RAG + MCP, `verify_citations()`, `verify_output()` |
-| `GET /api/admin/fx-mode` | Bearer JWT (+ optional `X-Admin-Key`) | — | `FxModeResponse` | Returns `401` anonymous, `403` bad admin key if configured |
-| `POST /api/admin/fx-mode` | Bearer JWT (+ optional `X-Admin-Key`) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, audits real CIF |
+| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails, Async Hybrid+CrossEncoder RAG + MCP, `verify_citations()` (ID+ver+date+numeric), `verify_output()` |
+| `GET /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | — | `FxModeResponse` | Returns `401` anonymous, `403` missing/wrong `X-Admin-Key` or unset `ADMIN_API_KEY` |
+| `POST /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, audits real CIF |
 
 ---
 

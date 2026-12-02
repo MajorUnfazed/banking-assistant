@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -10,6 +11,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 
 from backend.deterministic_fallback import format_abstained_answer, run_deterministic_fallback
 from backend.guardrails import (
+    detect_voluntary_abstention,
     sanitize_retrieved_text,
     verify_citations,
     wrap_untrusted_rag_chunks,
@@ -71,6 +73,13 @@ _RAG_TOOL_DEF: dict[str, Any] = {
 
 _TOOL_CACHE_TTL_SECONDS = 300.0
 _MAX_LLM_TOOL_STEPS = 6
+_POLICY_CLAIM_RE = re.compile(
+    r"(?i)\b(fee|fees|apr|apy|interest\s+rate|wire|limit|lounge|waiver|minimum\s+balance|"
+    r"mab|penalty|dormant|dispute|chargeback|fdic|deposit\s+insurance|mortgage|auto\s+loan|"
+    r"personal\s+loan|education\s+loan|gold\s+loan|fixed\s+deposit|senior\s+citizen|nri|nre|nro|fcnr|"
+    r"debit\s+card|credit\s+card|safe\s+deposit|vault|crypto|branch\s+hours|policy|schedule|insurance)\b|"
+    r"\$\d|\d+(?:\.\d+)?%"
+)
 
 
 @dataclass(frozen=True)
@@ -133,9 +142,11 @@ class BankingOrchestrator:
         self._tool_server_map: dict[str, Literal["fx", "account"]] = {}
         self._primary_client: AsyncOpenAI | None = None
         self._fallback_client: AsyncOpenAI | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
 
     async def aclose(self) -> None:
         """Close cached AsyncOpenAI HTTP connection pools cleanly on shutdown."""
+        self._client_loop = None
         for client_attr in ("_primary_client", "_fallback_client"):
             client = getattr(self, client_attr, None)
             setattr(self, client_attr, None)
@@ -154,12 +165,24 @@ class BankingOrchestrator:
                     base_url=settings.llm_fallback_base_url,
                     api_key=fallback_key,
                     timeout=settings.llm_timeout_seconds,
+                    max_retries=0,
                 )
             return AsyncOpenAI(
                 base_url=settings.llm_base_url,
                 api_key=settings.llm_api_key,
                 timeout=settings.llm_timeout_seconds,
+                max_retries=0,
             )
+
+        # Invalidate cached HTTPX clients if the active asyncio event loop changed (e.g. across test runs)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and self._client_loop is not running_loop:
+            self._primary_client = None
+            self._fallback_client = None
+            self._client_loop = running_loop
 
         if is_fallback:
             if self._fallback_client is None:
@@ -168,6 +191,7 @@ class BankingOrchestrator:
                     base_url=settings.llm_fallback_base_url,
                     api_key=fallback_key,
                     timeout=settings.llm_timeout_seconds,
+                    max_retries=0,
                 )
             return self._fallback_client
 
@@ -176,11 +200,12 @@ class BankingOrchestrator:
                 base_url=settings.llm_base_url,
                 api_key=settings.llm_api_key,
                 timeout=settings.llm_timeout_seconds,
+                max_retries=0,
             )
         return self._primary_client
 
     async def _get_openai_tool_defs(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Discover FX and Account MCP tool schemas dynamically via MCP `list_tools` with TTL cache."""
+        """Discover FX and Account MCP tool schemas dynamically via MCP `list_tools` with partial-failure resilience."""
         now = time.monotonic()
         if (
             not force_refresh
@@ -189,13 +214,27 @@ class BankingOrchestrator:
         ):
             return self._cached_tool_defs
 
-        fx_tools, acct_tools = await asyncio.gather(
+        fx_res, acct_res = await asyncio.gather(
             self._mcp_client.list_server_tools("fx"),
             self._mcp_client.list_server_tools("account"),
+            return_exceptions=True,
         )
+        all_ok = True
+        discovered: list[dict[str, Any]] = []
+        if isinstance(fx_res, Exception):
+            all_ok = False
+            logger.warning("FX MCP tool discovery degraded (%s); continuing with remaining tools.", fx_res)
+        else:
+            discovered.extend(fx_res)
+        if isinstance(acct_res, Exception):
+            all_ok = False
+            logger.warning("Account MCP tool discovery degraded (%s); continuing with remaining tools.", acct_res)
+        else:
+            discovered.extend(acct_res)
+
         defs = [_RAG_TOOL_DEF]
         server_map: dict[str, Literal["fx", "account"]] = {}
-        for tool in fx_tools + acct_tools:
+        for tool in discovered:
             tool_name = str(tool["name"])
             server_map[tool_name] = tool["server"]
             defs.append(
@@ -209,8 +248,9 @@ class BankingOrchestrator:
                 }
             )
         self._tool_server_map = server_map
-        self._cached_tool_defs = defs
-        self._tool_defs_cached_at = now
+        if all_ok:
+            self._cached_tool_defs = defs
+            self._tool_defs_cached_at = now
         return defs
 
     async def _call_llm_with_fallback(
@@ -264,11 +304,12 @@ class BankingOrchestrator:
         *,
         as_of_date: str | None = None,
         include_inactive: bool = False,
+        obsolete_citations_out: list[dict[str, Any]] | None = None,
+        evidence_texts_out: list[str] | None = None,
     ) -> tuple[RetrievalResult, str]:
         seg = customer_context.get("segment") if customer_context else None
         tiers = customer_context.get("card_tiers") if customer_context else None
 
-        # Call retrieve() preserving compatibility with minimal test subclasses overriding retrieve()
         retrieve_kwargs: dict[str, Any] = {
             "query": query,
             "top_k": 5,
@@ -284,6 +325,29 @@ class BankingOrchestrator:
         except TypeError:
             retrieve_kwargs.pop("as_of_date", None)
             result = self._retriever.retrieve(**retrieve_kwargs)
+        except ValueError as exc:
+            err_res = RetrievalResult(
+                query=query,
+                chunks=[],
+                obsolete_chunks=[],
+                abstain=True,
+                abstain_reason="INVALID_PARAMS",
+                superseded_notice=str(exc),
+                conflict_detected=False,
+                is_comparison=False,
+                latency_ms=0.0,
+                as_of_date=as_of_date,
+            )
+            tool_events_out.append(
+                {
+                    "tool_name": "search_banking_knowledge",
+                    "server": "rag",
+                    "status": "error",
+                    "latency_ms": 0.0,
+                    "summary": "INVALID_PARAMS",
+                }
+            )
+            return err_res, json.dumps({"error_code": "INVALID_PARAMS", "error": str(exc)}, ensure_ascii=False)
 
         seen_cids = {str(c.get("chunk_id") or c.get("citation")) for c in citations_out}
         sanitized_chunks: list[dict[str, Any]] = []
@@ -297,8 +361,13 @@ class BankingOrchestrator:
             if key not in seen_cids:
                 citations_out.append(cit)
                 seen_cids.add(key)
+            if evidence_texts_out is not None:
+                evidence_texts_out.append(safe_text)
             sanitized_chunks.append({**cit, "text": safe_text})
 
+        # Keep obsolete chunks segregated when caller tracks active vs obsolete citations separately
+        obs_target = obsolete_citations_out if obsolete_citations_out is not None else citations_out
+        seen_obs = {str(c.get("chunk_id") or c.get("citation")) for c in obs_target}
         if result.abstain and result.obsolete_chunks:
             for obs in result.obsolete_chunks:
                 safe_obs_text, obs_injected = sanitize_retrieved_text(obs.text)
@@ -307,9 +376,9 @@ class BankingOrchestrator:
                 obs_cit = obs.to_citation_dict()
                 obs_cit["snippet"] = safe_obs_text[:357] + "..." if len(safe_obs_text) > 360 else safe_obs_text
                 key = str(obs_cit.get("chunk_id") or obs_cit.get("citation"))
-                if key not in seen_cids:
-                    citations_out.append(obs_cit)
-                    seen_cids.add(key)
+                if key not in seen_obs:
+                    obs_target.append(obs_cit)
+                    seen_obs.add(key)
 
         status = "ok" if not result.abstain else "stale"
         summary = (
@@ -438,14 +507,29 @@ class BankingOrchestrator:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": user_message})
 
-        citations: list[dict[str, Any]] = []
+        active_citations: list[dict[str, Any]] = []
+        obsolete_citations: list[dict[str, Any]] = []
+        evidence_texts: list[str] = []
         tool_events: list[dict[str, Any]] = []
         flags: list[str] = []
         accumulated_tool_summaries: list[str] = []
         last_abstained_rag: RetrievalResult | None = None
         had_non_rag_success = False
         had_active_rag = False
+        had_fx_unavailable = False
         provider_used = f"primary:{settings.llm_model}"
+
+        def _dedupe_citations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            seen_strings: set[str] = set()
+            deduped: list[dict[str, Any]] = []
+            for item in items:
+                cit_key = str(item.get("citation") or item.get("chunk_id") or "")
+                if cit_key and cit_key in seen_strings:
+                    continue
+                if cit_key:
+                    seen_strings.add(cit_key)
+                deduped.append(item)
+            return deduped
 
         for _step in range(_MAX_LLM_TOOL_STEPS):
             completion, provider_used = await self._call_llm_with_fallback(messages, tools)
@@ -456,12 +540,39 @@ class BankingOrchestrator:
                 content = (choice.content or "").strip()
                 if not content:
                     break
-                abstained = bool(last_abstained_rag is not None and not had_active_rag and not had_non_rag_success)
-                if abstained and last_abstained_rag is not None:
+
+                # Guard against tool_choice="auto" skipping RAG on policy/fee/rate questions
+                if (
+                    not had_active_rag
+                    and not had_non_rag_success
+                    and last_abstained_rag is None
+                    and (_POLICY_CLAIM_RE.search(user_message) or _POLICY_CLAIM_RE.search(content))
+                ):
+                    guard_rag, _guard_payload = await asyncio.to_thread(
+                        self._run_rag_tool,
+                        user_message,
+                        None,
+                        active_citations,
+                        tool_events,
+                        flags,
+                        customer_context,
+                        obsolete_citations_out=obsolete_citations,
+                        evidence_texts_out=evidence_texts,
+                    )
+                    flags.append("RAG_VERIFICATION_FORCED")
+                    if guard_rag.abstain:
+                        last_abstained_rag = guard_rag
+                    else:
+                        had_active_rag = True
+
+                rag_abstained = bool(
+                    last_abstained_rag is not None and not had_active_rag and not had_non_rag_success
+                )
+                if rag_abstained and last_abstained_rag is not None:
                     flags.append("HARD_ABSTENTION_ENFORCED")
                     return OrchestratorResponse(
                         answer=format_abstained_answer(last_abstained_rag),
-                        citations=citations,
+                        citations=_dedupe_citations(obsolete_citations),
                         tool_events=tool_events,
                         abstained=True,
                         guardrail_flags=flags,
@@ -469,14 +580,36 @@ class BankingOrchestrator:
                         citation_verified=True,
                     )
 
-                cit_check = verify_citations(content, citations, abstained=abstained)
+                voluntary_abstain = detect_voluntary_abstention(content)
+                fx_outage_abstain = bool(had_fx_unavailable and not had_non_rag_success and not had_active_rag)
+                abstained = bool(voluntary_abstain or fx_outage_abstain)
+
+                cit_check = verify_citations(
+                    content,
+                    active_citations,
+                    abstained=abstained,
+                    tool_output_texts=evidence_texts,
+                )
                 flags.extend(cit_check.flags)
-                filtered_citations = citations
-                if cit_check.verified_doc_ids and not abstained:
-                    verified_set = set(cit_check.verified_doc_ids)
-                    cited_subset = [c for c in citations if str(c.get("document_id", "")).upper() in verified_set]
-                    if cited_subset:
-                        filtered_citations = cited_subset
+
+                filtered_citations: list[dict[str, Any]] = []
+                if not abstained and active_citations:
+                    if cit_check.verified_sections:
+                        sec_set = {(d.upper(), s.lower()) for d, s in cit_check.verified_sections}
+                        sec_subset = [
+                            c
+                            for c in active_citations
+                            if (str(c.get("document_id", "")).upper(), str(c.get("section", "")).lower()) in sec_set
+                        ]
+                        filtered_citations = _dedupe_citations(sec_subset)
+                    if not filtered_citations and cit_check.verified_doc_ids:
+                        verified_set = set(cit_check.verified_doc_ids)
+                        doc_subset = [
+                            c for c in active_citations if str(c.get("document_id", "")).upper() in verified_set
+                        ]
+                        filtered_citations = _dedupe_citations(doc_subset)
+                    if not filtered_citations:
+                        filtered_citations = _dedupe_citations(active_citations)
 
                 return OrchestratorResponse(
                     answer=cit_check.text,
@@ -485,7 +618,7 @@ class BankingOrchestrator:
                     abstained=abstained,
                     guardrail_flags=flags,
                     llm_provider=provider_used,
-                    citation_verified=(not cit_check.hallucinated_doc_ids),
+                    citation_verified=(not cit_check.hallucinated_doc_ids and not cit_check.unverified_claims),
                 )
 
             serialized_tool_calls: list[dict[str, Any]] = []
@@ -515,9 +648,26 @@ class BankingOrchestrator:
                 }
             )
 
-            async def _execute_one(tc: Any) -> tuple[str, str, RetrievalResult | None, MCPToolResult | None]:
+            async def _execute_one(
+                tc: Any,
+            ) -> tuple[
+                str,
+                str,
+                RetrievalResult | None,
+                MCPToolResult | None,
+                list[dict[str, Any]],
+                list[dict[str, Any]],
+                list[str],
+                list[dict[str, Any]],
+                list[str],
+            ]:
                 fn_name = tc.function.name
                 raw_args = tc.function.arguments or "{}"
+                local_active: list[dict[str, Any]] = []
+                local_obsolete: list[dict[str, Any]] = []
+                local_evidence: list[str] = []
+                local_events: list[dict[str, Any]] = []
+                local_flags: list[str] = []
                 try:
                     fn_args = json.loads(raw_args)
                     if not isinstance(fn_args, dict):
@@ -530,42 +680,108 @@ class BankingOrchestrator:
                             "error": f"Malformed JSON tool arguments ({exc.msg}). Please retry with valid JSON.",
                         },
                     )
-                    tool_events.append(
+                    err_server = (
+                        "rag"
+                        if fn_name == "search_banking_knowledge"
+                        else self._tool_server_map.get(fn_name, "fx")
+                    )
+                    local_events.append(
                         {
                             "tool_name": fn_name,
-                            "server": "rag" if fn_name == "search_banking_knowledge" else "fx",
+                            "server": err_server,
                             "status": "error",
                             "latency_ms": 0.0,
                             "summary": "INVALID_JSON_ARGUMENTS",
                         }
                     )
-                    return tc.id, err_payload, None, None
+                    return (
+                        tc.id,
+                        err_payload,
+                        None,
+                        None,
+                        local_active,
+                        local_obsolete,
+                        local_evidence,
+                        local_events,
+                        local_flags,
+                    )
 
                 if fn_name == "search_banking_knowledge":
-                    rag_res, payload = self._run_rag_tool(
+                    rag_res, payload = await asyncio.to_thread(
+                        self._run_rag_tool,
                         str(fn_args.get("query", user_message)),
                         fn_args.get("category"),
-                        citations,
-                        tool_events,
-                        flags,
-                        customer_context=customer_context,
+                        local_active,
+                        local_events,
+                        local_flags,
+                        customer_context,
                         as_of_date=fn_args.get("as_of_date"),
                         include_inactive=bool(fn_args.get("include_inactive", False)),
+                        obsolete_citations_out=local_obsolete,
+                        evidence_texts_out=local_evidence,
                     )
-                    return tc.id, payload, rag_res, None
+                    return (
+                        tc.id,
+                        payload,
+                        rag_res,
+                        None,
+                        local_active,
+                        local_obsolete,
+                        local_evidence,
+                        local_events,
+                        local_flags,
+                    )
 
                 mcp_res, payload = await self._run_mcp_tool(
                     fn_name,
                     fn_args,
                     cif_number,
                     correlation_id,
-                    tool_events,
+                    local_events,
                 )
-                return tc.id, payload, None, mcp_res
+                return (
+                    tc.id,
+                    payload,
+                    None,
+                    mcp_res,
+                    local_active,
+                    local_obsolete,
+                    local_evidence,
+                    local_events,
+                    local_flags,
+                )
 
-            # Execute all tool calls emitted in this turn concurrently
+            # Execute all tool calls emitted in this turn concurrently without mutating shared lists across threads
             batch_results = await asyncio.gather(*(_execute_one(tc) for tc in tool_calls))
-            for tc_id, tool_payload, rag_res, mcp_res in batch_results:
+            seen_active_keys = {str(c.get("chunk_id") or c.get("citation")) for c in active_citations}
+            seen_obs_keys = {str(c.get("chunk_id") or c.get("citation")) for c in obsolete_citations}
+            for (
+                tc_id,
+                tool_payload,
+                rag_res,
+                mcp_res,
+                local_active,
+                local_obsolete,
+                local_evidence,
+                local_events,
+                local_flags,
+            ) in batch_results:
+                tool_events.extend(local_events)
+                for f in local_flags:
+                    if f not in flags:
+                        flags.append(f)
+                for c in local_active:
+                    key = str(c.get("chunk_id") or c.get("citation"))
+                    if key not in seen_active_keys:
+                        active_citations.append(c)
+                        seen_active_keys.add(key)
+                for c in local_obsolete:
+                    key = str(c.get("chunk_id") or c.get("citation"))
+                    if key not in seen_obs_keys:
+                        obsolete_citations.append(c)
+                        seen_obs_keys.add(key)
+                evidence_texts.extend(local_evidence)
+
                 if rag_res is not None:
                     if rag_res.abstain:
                         last_abstained_rag = rag_res
@@ -574,9 +790,15 @@ class BankingOrchestrator:
                         accumulated_tool_summaries.append(
                             "Retrieved policy sources: " + ", ".join(c.citation for c in rag_res.chunks[:3])
                         )
-                if mcp_res is not None and mcp_res.ok:
-                    had_non_rag_success = True
-                    accumulated_tool_summaries.append(f"{mcp_res.tool_name}: {json.dumps(mcp_res.data)}")
+                if mcp_res is not None:
+                    if mcp_res.ok:
+                        had_non_rag_success = True
+                        serialized_mcp = json.dumps(mcp_res.data, ensure_ascii=False)
+                        evidence_texts.append(serialized_mcp)
+                        accumulated_tool_summaries.append(f"{mcp_res.tool_name}: {serialized_mcp}")
+                    elif mcp_res.error_code == "FX_SERVICE_UNAVAILABLE":
+                        had_fx_unavailable = True
+
                 messages.append(
                     {
                         "role": "tool",
@@ -585,14 +807,19 @@ class BankingOrchestrator:
                     }
                 )
 
-            # Hard abstention short-circuit: if RAG abstained (even alongside a broader fallback RAG query)
-            # and no non-RAG tool answered, do not let the LLM hallucinate or work around abstention.
+            # Hard abstention short-circuit: only trigger if NO active RAG chunk and NO non-RAG tool succeeded
             all_rag_calls = all(tc.function.name == "search_banking_knowledge" for tc in tool_calls)
-            if last_abstained_rag is not None and not had_non_rag_success and all_rag_calls:
+            if (
+                last_abstained_rag is not None
+                and not had_active_rag
+                and not had_non_rag_success
+                and all_rag_calls
+                and last_abstained_rag.abstain_reason != "INVALID_PARAMS"
+            ):
                 flags.append("HARD_ABSTENTION_ENFORCED")
                 return OrchestratorResponse(
                     answer=format_abstained_answer(last_abstained_rag),
-                    citations=citations,
+                    citations=_dedupe_citations(obsolete_citations),
                     tool_events=tool_events,
                     abstained=True,
                     guardrail_flags=flags,
@@ -601,22 +828,27 @@ class BankingOrchestrator:
                 )
 
         # Max-step graceful exit: preserve accumulated tool work rather than discarding it
-        if accumulated_tool_summaries or citations:
+        if accumulated_tool_summaries or active_citations:
             flags.append("MAX_STEPS_SYNTHESIZED")
             parts = ["Here is the verified information retrieved from our banking tools:"]
             if accumulated_tool_summaries:
                 parts.extend(f"- {s}" for s in accumulated_tool_summaries[:6])
             synthesized = "\n".join(parts)
-            cit_check = verify_citations(synthesized, citations, abstained=False)
+            cit_check = verify_citations(
+                synthesized,
+                active_citations,
+                abstained=False,
+                tool_output_texts=evidence_texts,
+            )
             flags.extend(cit_check.flags)
             return OrchestratorResponse(
                 answer=cit_check.text,
-                citations=citations,
+                citations=_dedupe_citations(active_citations),
                 tool_events=tool_events,
                 abstained=False,
                 guardrail_flags=flags,
                 llm_provider=f"{provider_used}+synthesized",
-                citation_verified=(not cit_check.hallucinated_doc_ids),
+                citation_verified=(not cit_check.hallucinated_doc_ids and not cit_check.unverified_claims),
             )
 
         return await self._run_deterministic(

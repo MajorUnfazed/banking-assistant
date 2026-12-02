@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import asyncio
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,10 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from run_local import ensure_env  # noqa: E402
+
+ensure_env()
 
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
@@ -74,21 +79,29 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
         lines.append("")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
-            # Step 2: Authentication & Admin Auth Proof
+            # Step 2: Authentication & Fail-Closed Admin Auth Proof (401 anonymous + 403 retail non-admin)
             health = (await client.get("/api/health")).json()
             unauth_fx = await client.post("/api/admin/fx-mode", json={"simulate_stale": False, "simulate_outage": True})
             login_resp = await client.post("/api/auth/login", json={"identifier": "CIF10001", "password": "demo123"})
             login_data = login_resp.json()
             token = login_data["access_token"]
             headers = {"Authorization": f"Bearer {token}"}
+            retail_fx = await client.post(
+                "/api/admin/fx-mode",
+                headers=headers,
+                json={"simulate_stale": False, "simulate_outage": True},
+            )
+            admin_key = (os.environ.get("ADMIN_API_KEY") or settings.admin_api_key or "").strip()
+            admin_headers = {**headers, "X-Admin-Key": admin_key}
             session_id = "sess-midpoint-demo"
 
             lines.extend(
                 [
-                    "## 2. Health, Authentication & Endpoint Protection",
+                    "## 2. Health, Authentication & Fail-Closed Endpoint Protection",
                     "",
                     f"- `GET /api/health` -> `status={health['status']}`, `rag_chunk_count={health['rag_chunk_count']}`, `llm_configured={health['llm_configured']}`",
                     f"- `POST /api/admin/fx-mode` (anonymous) -> **HTTP {unauth_fx.status_code}** (`{unauth_fx.json()['detail']}`)",
+                    f"- `POST /api/admin/fx-mode` (authenticated retail customer without `X-Admin-Key`) -> **HTTP {retail_fx.status_code}** (`{retail_fx.json()['detail']}`)",
                     f"- `POST /api/auth/login` (`CIF10001`) -> **HTTP {login_resp.status_code}** (`{login_data['customer']['full_name']}`, Segment: `{login_data['customer']['segment']}`, Masked Mobile: `{login_data['customer']['masked_mobile']}`)",
                     "",
                 ]
@@ -96,15 +109,15 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
 
             turn_counter = 0
 
-            async def _ask(title: str, prompt: str) -> dict[str, Any]:
+            async def _ask(title: str, prompt: str, *, custom_session_id: str | None = None) -> dict[str, Any]:
                 nonlocal turn_counter
                 if not use_deterministic and turn_counter > 0:
-                    await asyncio.sleep(2.0)  # Gentle RPM pacing for free-tier live LLM API
+                    await asyncio.sleep(2.5)  # Gentle RPM pacing for free-tier live LLM API
                 turn_counter += 1
                 resp = await client.post(
                     "/api/chat",
                     headers=headers,
-                    json={"message": prompt, "session_id": session_id},
+                    json={"message": prompt, "session_id": custom_session_id or session_id},
                 )
                 data = resp.json()
                 tools_str = ", ".join(f"{e['server']}:{e['tool_name']}({e['status']})" for e in data["tool_events"])
@@ -132,21 +145,23 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("3.5 Expired-Only Policy Abstention", "What is the current fee for Horizon's cryptocurrency custody vault pilot?")
             await _ask("3.6 Out-of-Corpus Product Abstention", "What is the interest rate on a Horizon Sandbox Bank student credit card?")
 
-            # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Authenticated Outage Simulation)
+            # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Authenticated Admin Outage Simulation)
             lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217 & Safe Outage Handling)\n")
             await _ask("4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)", "Convert 500 USD to JPY")
-            await client.post("/api/admin/fx-mode", headers=headers, json={"simulate_stale": False, "simulate_outage": True})
-            await _ask("4.2 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR")
-            await client.post("/api/admin/fx-mode", headers=headers, json={"simulate_stale": False, "simulate_outage": False})
+            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": True})
+            await _ask("4.2 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR", custom_session_id="sess-midpoint-fx-outage")
+            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": False})
 
             # Step 5: Phase 2 Account MCP Multi-Turn + Composite Multi-Tool Chaining
             lines.append("## 5. Phase 2 — Account MCP Multi-Turn & Composite Tool Chaining\n")
             await _ask("5.1 Own Account Balances", "What is my account balance?")
             await _ask("5.2 Multi-Turn Coreference Follow-Up", "Show recent transactions for that savings account with limit 2")
             await _ask("5.3 Read-Only Customer Cards MCP Tool", "Show my cards")
+            # Use a fresh session_id so the orchestrator must invoke ALL 3 tools live (Account + FX + RAG)
             await _ask(
                 "5.4 Composite Multi-Tool Chain (Account -> FX -> Policy RAG)",
                 "Convert my USD checking account (ACC-A2) balance to EUR and tell me the retail outgoing international wire transfer fee.",
+                custom_session_id="sess-midpoint-composite",
             )
 
             # Step 6: Mandatory Security Gate — Cross-Customer Access Rejection
@@ -180,8 +195,8 @@ def main() -> None:
     parser.add_argument(
         "--save-transcript",
         type=str,
-        default="docs/midpoint_demo_transcript.md",
-        help="Optional relative path to save the Markdown walkthrough transcript.",
+        default=None,
+        help="Optional relative path to save the Markdown walkthrough transcript (prints to stdout when omitted).",
     )
     args = parser.parse_args()
 

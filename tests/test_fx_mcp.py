@@ -1,15 +1,16 @@
 """FX MCP Server protocol discovery, Decimal/ISO-4217 precision, caching, live fallback, and validation tests."""
 
+import asyncio
 import json
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from backend.config import settings
 from backend.mcp_client import MCPClientManager
-from backend.security import mask_sensitive_text
 from mcp_servers import fx_server
+from shared.config import settings
+from shared.security import mask_sensitive_text
 
 
 @pytest.mark.asyncio
@@ -160,7 +161,7 @@ async def test_fx_outage_simulation_via_state_file() -> None:
 
 @pytest.mark.asyncio
 async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify live ECB/Frankfurter API fetch parses Decimal rates and degrades cleanly when unreachable."""
+    """Verify live ECB fetch, honest AED attribution, warm stale fallback, and cold-cache offline staleness."""
     fx_server.clear_fx_cache()
     monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
 
@@ -174,23 +175,59 @@ async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.M
     mock_client.get = AsyncMock(return_value=fake_resp)
 
     with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
-        rate, _ts, source, is_stale, cache_hit = await fx_server._lookup_rate("USD", "EUR")
+        rate, _raw, _ts, source, is_stale, cache_hit = await fx_server._lookup_rate("USD", "EUR")
         assert rate == Decimal("0.912300")
         assert "Frankfurter" in source
         assert is_stale is False
         assert cache_hit is False
 
-    # Simulate network failure after TTL expires: must fall back to cached live rate marked STALE
+        # Non-ECB pegged currency (AED) must NEVER be falsely attributed to live ECB
+        _aed_rate, _aed_raw, _aed_ts, aed_source, aed_stale, _ = await fx_server._lookup_rate("USD", "AED")
+        assert "ECB" not in aed_source and "Frankfurter" not in aed_source
+        assert "Pegged" in aed_source or "Reference" in aed_source
+        assert aed_stale is False
+
+    # Warm-cache network failure after TTL expires: falls back to cached live rate marked STALE
     fx_server._RATE_CACHE.clear()
     monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "0")
     mock_client.get = AsyncMock(side_effect=RuntimeError("DNS failure"))
     with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
-        rate2, _ts2, source2, is_stale2, _ = await fx_server._lookup_rate("USD", "EUR")
+        rate2, _raw2, _ts2, source2, is_stale2, _ = await fx_server._lookup_rate("USD", "EUR")
         assert rate2 == Decimal("0.912300")
         assert "Stale Fallback" in source2
         assert is_stale2 is True
 
+    # Cold-cache network failure: MUST return is_stale=True and NOT cache synthetic fallback
     fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "300")
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _rate3, _raw3, _ts3, source3, is_stale3, _ = await fx_server._lookup_rate("USD", "EUR")
+        assert "Offline Fallback" in source3
+        assert is_stale3 is True
+        assert ("USD", "EUR") not in fx_server._RATE_CACHE
+
+    fx_server.clear_fx_cache()
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_timeout_does_not_retry_and_amplify() -> None:
+    """Verify TimeoutError propagates cleanly as FX_SERVICE_UNAVAILABLE without 3x retry amplification."""
+    mgr = MCPClientManager(call_timeout_seconds=0.05)
+    mgr._persistent = True
+    mgr._locks["fx"] = asyncio.Lock()
+
+    async def _hang(*_args, **_kwargs):
+        await asyncio.sleep(5.0)
+
+    fake_client = MagicMock()
+    fake_client.call_tool = AsyncMock(side_effect=_hang)
+    mgr._clients["fx"] = fake_client
+
+    res = await mgr.call_fx_tool("get_exchange_rate", {"base_currency": "USD", "target_currency": "EUR"}, "t-out")
+    assert res.ok is False
+    assert res.error_code == "FX_SERVICE_UNAVAILABLE"
+    assert "timed out" in (res.error_message or "").lower()
+    assert fake_client.call_tool.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -202,6 +239,8 @@ async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.M
         ("convert_currency", {"amount": "-50", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "0", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "0.001", "from_currency": "USD", "to_currency": "JPY"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "1,2,3", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "1_000", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "abc", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "NaN", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "9999999999", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),

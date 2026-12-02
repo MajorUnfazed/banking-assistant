@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+
 from rag.ingest import (
+    _count_tokens,
     delete_document,
-    get_sentence_transformer,
     ingest_corpus,
     load_and_chunk_corpus,
     needs_reingest,
@@ -32,7 +34,6 @@ def test_corpus_chunk_metadata_completeness_and_token_limit_invariant() -> None:
         "chunk_index",
         "total_chunks",
     }
-    tokenizer = get_sentence_transformer().tokenizer
     categories = set()
     statuses = set()
     for chunk in chunks:
@@ -44,9 +45,12 @@ def test_corpus_chunk_metadata_completeness_and_token_limit_invariant() -> None:
             assert isinstance(chunk.metadata["page"], int) and chunk.metadata["page"] >= 1
         else:
             assert chunk.metadata["page"] == 0
-        # Every chunk (including contextual header) MUST fit strictly under all-MiniLM-L6-v2's 256-token cap
-        token_count = len(tokenizer.tokenize(chunk.text)) + 2
-        assert token_count <= 256, f"Chunk {chunk.chunk_id} exceeds 256 tokens ({token_count})"
+        # Zero mojibake `?` artifacts in non-FAQ chunks
+        if not chunk.metadata["document_id"].startswith("FAQ-"):
+            assert "?" not in chunk.text, f"Unexpected '?' mojibake in {chunk.chunk_id}"
+        # Every chunk (including contextual header) MUST fit strictly under our 240-token cap (< 256 limit)
+        token_count = _count_tokens(chunk.text)
+        assert token_count <= 240, f"Chunk {chunk.chunk_id} exceeds 240 tokens ({token_count})"
 
     assert {"policy", "accounts", "loans", "cards"}.issubset(categories)
     assert {"ACTIVE", "SUPERSEDED", "EXPIRED", "CONFLICTING", "UPCOMING"}.issubset(statuses)
@@ -130,6 +134,10 @@ def test_version_aware_wire_fees_current_historical_and_upcoming_2027() -> None:
     assert any("$20.00" in c.text for c in curr.chunks)
     assert curr.superseded_notice is not None
     assert "POL-WIRE-001" in curr.superseded_notice
+    # Independent UPCOMING notice must ALSO surface alongside SUPERSEDED notice
+    assert "POL-WIRE-003" in curr.superseded_notice
+    # Local CrossEncoder reranker populates rerank_score on retrieved chunks
+    assert curr.chunks[0].rerank_score is not None
 
     # 2. Point-in-time historical 2024 query returns superseded POL-WIRE-001 ($15.00)
     hist_2024 = retriever.retrieve("What was the outgoing domestic wire transfer fee in 2024?")
@@ -300,3 +308,96 @@ def test_pdf_faq_brochure_and_segment_pdfs_ingested_with_real_page_numbers() -> 
     )
     assert not gold_card.abstain
     assert gold_card.chunks[0].document_id == "PROD-CARD-GLD-001"
+
+
+@pytest.mark.parametrize(
+    "novel_ooc_query",
+    [
+        "What is the fee for a cashiers check?",
+        "What are the benefits of the Visa Infinite card?",
+        "What is the balance transfer fee on Horizon credit cards?",
+        "Do you offer a student checking account?",
+        "Can I apply for a home equity loan at Horizon Bank?",
+        "Can I transfer Amex Platinum points to Horizon?",
+        "Does Horizon offer a secured credit card for building credit?",
+        "Does Horizon Bank support Zelle or Venmo?",
+        "How much does a money order cost at Horizon Bank?",
+        "Can I open a business credit card for my LLC?",
+        "Does Horizon offer a HELOC?",
+        "What was the Premier credit card annual fee in February 2024?",
+    ],
+)
+def test_held_out_unseen_out_of_corpus_queries_abstain_without_overfitting(novel_ooc_query: str) -> None:
+    """Verify corpus-driven vocabulary grounding + CrossEncoder rejects unseen OOC banking queries."""
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve(novel_ooc_query)
+    assert res.abstain is True, f"Expected OOC abstention for {novel_ooc_query!r}, got {[c.document_id for c in res.chunks]}"
+    assert res.chunks == []
+
+
+def test_temporal_edge_cases_and_malformed_as_of_date() -> None:
+    """Verify as_of_date==today keeps conflict checks, before-date parsing, include_inactive bounds, and invalid date rejection."""
+    retriever = BankingRAGRetriever()
+
+    # 1. Explicit as_of_date matching current reference date MUST preserve active conflict abstention
+    conflict_today = retriever.retrieve(
+        "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?",
+        as_of_date="2026-12-02",
+    )
+    assert conflict_today.abstain is True
+    assert conflict_today.abstain_reason == "CONFLICTING_SOURCES"
+
+    # 2. Malformed as_of_date raises ValueError instead of silently falling back to today
+    with pytest.raises(ValueError, match="Invalid as_of_date"):
+        retriever.retrieve("What is the wire transfer fee?", as_of_date="not-a-date")
+
+    # 3. "before July 1, 2026" resolves to 2026-06-30 -> superseded POL-WIRE-001 ($15.00)
+    before_v2 = retriever.retrieve("What was the domestic wire fee before July 1, 2026?")
+    assert not before_v2.abstain
+    assert before_v2.as_of_date == "2026-06-30"
+    assert before_v2.chunks[0].document_id == "POL-WIRE-001"
+
+    # 4. include_inactive=True with explicit 2024 as_of_date must NEVER leak 2026/2027 versions
+    hist_inc = retriever.retrieve(
+        "What was the domestic wire fee in 2024?",
+        include_inactive=True,
+        as_of_date="2024-06-01",
+    )
+    assert not hist_inc.abstain
+    assert all(c.document_id == "POL-WIRE-001" for c in hist_inc.chunks)
+    assert "POL-WIRE-002" not in {c.document_id for c in hist_inc.chunks}
+    assert "POL-WIRE-003" not in {c.document_id for c in hist_inc.chunks}
+
+
+def test_retriever_cache_invalidates_on_in_place_update_and_delete(tmp_path: Path) -> None:
+    """Verify manifest-fingerprint cache invalidation picks up in-place replacements and single-doc deletion."""
+    mini_corpus = tmp_path / "corpus"
+    mini_corpus.mkdir()
+    mini_chroma = tmp_path / "chroma"
+    doc = mini_corpus / "fee.md"
+    doc.write_text(
+        "---\ndocument_id: POL-CACHE-001\nversion: 1.0\neffective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\nproduct_name: Cache Test Fee Policy\nproduct_category: policy\n---\n"
+        "## Wire Fee\n- Outgoing fee is $19.00.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    retriever = BankingRAGRetriever(chroma_path=mini_chroma)
+    r1 = retriever.retrieve("What is the Cache Test Fee Policy wire fee?")
+    assert not r1.abstain and "$19.00" in r1.chunks[0].text
+
+    # Same chunk count (1 -> 1), updated content: retriever MUST see $29.00 immediately
+    doc.write_text(
+        "---\ndocument_id: POL-CACHE-001\nversion: 1.0\neffective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\nproduct_name: Cache Test Fee Policy\nproduct_category: policy\n---\n"
+        "## Wire Fee\n- Outgoing fee is $29.00.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=False)
+    r2 = retriever.retrieve("What is the Cache Test Fee Policy wire fee?")
+    assert not r2.abstain and "$29.00" in r2.chunks[0].text
+
+    # Single-document deletion updates manifest and empties retrieval cleanly
+    assert delete_document("POL-CACHE-001", chroma_path=mini_chroma) == 1
+    r3 = retriever.retrieve("What is the Cache Test Fee Policy wire fee?")
+    assert r3.abstain is True and r3.abstain_reason == "EMPTY_CORPUS"

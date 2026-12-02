@@ -88,19 +88,23 @@ export function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health", { method: "GET" });
 }
 
-export function getFxMode(token: string): Promise<FxModeResponse> {
-  return requestJson<FxModeResponse>("/api/admin/fx-mode", { method: "GET" }, token);
+export function getFxMode(token: string, adminKey?: string): Promise<FxModeResponse> {
+  const headers: Record<string, string> = adminKey ? { "X-Admin-Key": adminKey } : {};
+  return requestJson<FxModeResponse>("/api/admin/fx-mode", { method: "GET", headers }, token);
 }
 
 export function setFxMode(
   token: string,
   simulateStale: boolean,
-  simulateOutage: boolean
+  simulateOutage: boolean,
+  adminKey?: string
 ): Promise<FxModeResponse> {
+  const headers: Record<string, string> = adminKey ? { "X-Admin-Key": adminKey } : {};
   return requestJson<FxModeResponse>(
     "/api/admin/fx-mode",
     {
       method: "POST",
+      headers,
       body: JSON.stringify({
         simulate_stale: simulateStale,
         simulate_outage: simulateOutage,

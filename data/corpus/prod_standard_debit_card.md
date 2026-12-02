@@ -18,7 +18,7 @@ conflict_group: ""
 - Base Standard Debit Card annual fee: $0.00 (optional tiered Classic, Gold, and Platinum debit card upgrades follow the renewal schedule in PROD-CARD-TIERS-001). Standard replacement card fee: $0.00 ($25.00 for expedited 2-day courier delivery).
 
 ## Daily Spending & Withdrawal Limits
-- Daily Point-of-Sale (POS) purchase limit: $3,000.00 for Retail customers; $7,500.00 for Premier customers.
+- Daily Point-of-Sale (POS) purchase limit: $3,000.00 for Retail customers; $10,000.00 for Premier customers (Platinum Debit tier).
 - Daily ATM cash withdrawal limit: $1,000.00 for Retail customers; $3,500.00 for Premier customers (Platinum Debit tier).
 - Contactless tap-to-pay single transaction limit: $250.00 without PIN entry.
 

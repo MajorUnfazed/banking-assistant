@@ -6,10 +6,10 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class LoginRequest(BaseModel):
-    identifier: str | None = Field(default=None, description="CIF number (e.g. CIF10001) or email address")
-    cif_number: str | None = Field(default=None, description="Alias for identifier when logging in by CIF")
-    email: str | None = Field(default=None, description="Alias for identifier when logging in by email")
-    password: str = Field(min_length=1)
+    identifier: str | None = Field(default=None, max_length=254, description="CIF number (e.g. CIF10001) or email address")
+    cif_number: str | None = Field(default=None, max_length=64, description="Alias for identifier when logging in by CIF")
+    email: str | None = Field(default=None, max_length=254, description="Alias for identifier when logging in by email")
+    password: str = Field(min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def ensure_identifier(self) -> "LoginRequest":
@@ -83,6 +83,7 @@ class CitationItem(BaseModel):
     product_category: str
     segment: str
     score: float
+    rerank_score: float | None = None
     citation: str
     snippet: str
 

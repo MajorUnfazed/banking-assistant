@@ -8,10 +8,10 @@ import pytest
 from fastmcp import Client
 from httpx import ASGITransport, AsyncClient
 
-from backend.config import settings
 from backend.main import create_app
 from backend.mcp_client import MCPClientManager, _build_stdio_transport
-from backend.security import create_cif_token, create_mcp_token, revoke_token
+from shared.config import settings
+from shared.security import create_cif_token, create_mcp_token, revoke_token
 
 
 @pytest.mark.asyncio
@@ -37,6 +37,11 @@ async def test_account_mcp_input_schemas_never_expose_cif_or_customer_id() -> No
         for prop_schema in props.values():
             assert prop_schema.get("description")
         assert tool.get("output_schema") is not None
+
+    tx_tool = next(t for t in tools if t["name"] == "get_recent_transactions")
+    tx_props = tx_tool["input_schema"]["properties"]
+    assert tx_props["limit"].get("minimum") == 1 and tx_props["limit"].get("maximum") == 50
+    assert tx_props["offset"].get("minimum") == 0 and tx_props["offset"].get("maximum") == 500
 
 
 @pytest.mark.asyncio
@@ -82,6 +87,16 @@ async def test_cif10001_accesses_own_accounts_cards_and_filtered_transactions_ma
         assert filtered.ok is True
         assert filtered.data["count"] == 1
         assert filtered.data["transactions"][0]["transaction_id"] == "TXN-9002"
+
+        # SQL LIKE wildcard characters (`%` and `_`) in merchant_query must be escaped literally
+        wildcard = await mgr.call_account_tool(
+            "get_recent_transactions",
+            {"merchant_query": "%"},
+            "CIF10001",
+            "iso-own-wildcard",
+        )
+        assert wildcard.ok is True
+        assert wildcard.data["count"] == 0
 
         # Case-insensitive transaction_id lookup
         status = await mgr.call_account_tool(

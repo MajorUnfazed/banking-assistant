@@ -6,8 +6,10 @@ import pytest
 from openai import APITimeoutError, RateLimitError
 
 from backend.guardrails import (
+    detect_voluntary_abstention,
     sanitize_retrieved_text,
     screen_input,
+    verify_citations,
     verify_output,
     wrap_untrusted_rag_chunks,
 )
@@ -243,3 +245,59 @@ async def test_llm_automatic_fallback_on_timeout() -> None:
     assert calls == 2
     assert provider.startswith("fallback:")
     assert resp.choices[0].message.content == "Fallback after timeout"
+
+
+def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metadata_and_numbers() -> None:
+    # 1. Even when retrieved_citations is empty (LLM skipped RAG), fake [DOC_ID | ...] must be stripped
+    empty_check = verify_citations(
+        "Wire fees are $10 [POL-FAKE-999 | v1.0 | Fake | Effective 2026-01-01].",
+        [],
+        abstained=False,
+    )
+    assert "POL-FAKE-999" in empty_check.hallucinated_doc_ids
+    assert "HALLUCINATED_CITATION_STRIPPED" in empty_check.flags
+    assert "POL-FAKE-999" not in empty_check.text
+
+    # 2. Metadata mismatch (wrong version/date on real doc ID) + ungrounded dollar figure caught
+    retrieved = [
+        {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "Domestic Wire Transfers",
+            "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers.",
+        }
+    ]
+    spoof = verify_citations(
+        "The fee is $999.00 [POL-WIRE-002 | v9.9 | Domestic Wire Transfers | Effective 2099-01-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "CITATION_METADATA_MISMATCH" in spoof.flags
+    assert "UNVERIFIED_NUMERIC_CLAIM" in spoof.flags
+    assert "$999" in spoof.unverified_claims
+
+    # 3. Voluntary abstention does NOT append **Verified Sources:**
+    vol_ans = "Horizon Sandbox Bank does not offer auto insurance policies."
+    assert detect_voluntary_abstention(vol_ans) is True
+    vol_check = verify_citations(vol_ans, retrieved, abstained=False)
+    assert "**Verified Sources:**" not in vol_check.text
+
+    # 4. XML wrapper includes page and citation attributes
+    xml = wrap_untrusted_rag_chunks(
+        [
+            {
+                "document_id": "FAQ-RETAIL-001",
+                "version": "1.1",
+                "effective_date": "2026-06-15",
+                "validity_status": "ACTIVE",
+                "section": "Dormancy",
+                "page": 3,
+                "citation": "[FAQ-RETAIL-001 | v1.1 | Dormancy | p.3 | Effective 2026-06-15]",
+                "text": "Dormant after 24 months.",
+            }
+        ]
+    )
+    assert 'page="3"' in xml
+    assert 'citation="[FAQ-RETAIL-001 | v1.1 | Dormancy | p.3 | Effective 2026-06-15]"' in xml

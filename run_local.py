@@ -50,14 +50,17 @@ def ensure_env(root_dir: Path | None = None) -> Path:
         content = example_file.read_text(encoding="utf-8")
         jwt_hex = secrets.token_hex(32)
         mcp_jwt_hex = secrets.token_hex(32)
+        admin_hex = secrets.token_hex(32)
         fernet_key = Fernet.generate_key().decode("utf-8")
         content = re.sub(r"^JWT_SECRET=.*$", f"JWT_SECRET={jwt_hex}", content, flags=re.MULTILINE)
         content = re.sub(r"^MCP_JWT_SECRET=.*$", f"MCP_JWT_SECRET={mcp_jwt_hex}", content, flags=re.MULTILINE)
+        content = re.sub(r"^ADMIN_API_KEY=.*$", f"ADMIN_API_KEY={admin_hex}", content, flags=re.MULTILINE)
         content = re.sub(r"^CARD_ENCRYPTION_KEY=.*$", f"CARD_ENCRYPTION_KEY={fernet_key}", content, flags=re.MULTILINE)
         env_file.write_text(content, encoding="utf-8")
         print(
             "Created .env from .env.example with freshly generated local JWT_SECRET, "
-            "MCP_JWT_SECRET, and Fernet CARD_ENCRYPTION_KEY. Add LLM_API_KEY to enable live LLM mode."
+            "MCP_JWT_SECRET, ADMIN_API_KEY, and Fernet CARD_ENCRYPTION_KEY. "
+            "Add LLM_API_KEY to enable live LLM mode."
         )
     return env_file
 

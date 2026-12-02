@@ -109,7 +109,26 @@ _GUARANTEE_RE = re.compile(
     r"(?i)\b(guaranteed\s+(apr|interest\s+rate|approval|loan\s+approval)|100%\s+guaranteed\s+approval|we\s+guarantee\s+this\s+rate)\b"
 )
 _CIF_MENTION_RE = re.compile(r"\bCIF\d{5}\b", re.IGNORECASE)
-_INLINE_CITATION_RE = re.compile(r"\[([A-Z]{2,6}-[A-Z0-9-]+)\s*\|[^\]]+\]")
+_INLINE_CITATION_RE = re.compile(r"\[([A-Z]{2,6}-[A-Z0-9-]+)\s*\|([^\]]+)\]")
+_CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
+_CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_CLAIM_AMOUNT_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
+_CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)%")
+_VOLUNTARY_ABSTAIN_RE = re.compile(
+    r"(?i)\b("
+    r"cannot\s+provide\s+(?:current\s+)?verified"
+    r"|cannot\s+confirm\s+(?:current\s+)?(?:terms|rates?|fees?|polic(?:y|ies))"
+    r"|unable\s+to\s+verify"
+    r"|no\s+active\s+(?:horizon\s+sandbox\s+bank\s+)?polic(?:y|ies)\s+(?:cover|exist)"
+    r"|not\s+(?:covered|found)\s+in\s+(?:our|the)\s+(?:current|active|verified)\s+(?:polic|doc|knowledge)"
+    r"|horizon(?:\s+sandbox\s+bank)?\s+does\s+not\s+offer"
+    r"|we\s+do\s+not\s+offer"
+    r"|is\s+not\s+offered\s+by\s+horizon"
+    r"|conflicting\s+policy\s+schedules"
+    r"|only\s+an\s+expired\s+document"
+    r"|fx\s+(?:service|rate\s+provider|feed)\s+is\s+(?:currently\s+)?unavailable"
+    r")\b"
+)
 
 
 @dataclass(frozen=True)
@@ -136,6 +155,8 @@ class CitationVerificationResult:
     hallucinated_doc_ids: list[str]
     citations_repaired: bool
     flags: list[str]
+    unverified_claims: tuple[str, ...] = ()
+    verified_sections: tuple[tuple[str, str], ...] = ()
 
 
 def screen_input(message: str, pii_policy: str | None = None) -> InputGuardrailResult:
@@ -298,10 +319,15 @@ def wrap_untrusted_rag_chunks(chunks: list[dict[str, Any]]) -> str:
         section = xml_escape(str(item.get("section", "General")), quote=True)
         eff = xml_escape(str(item.get("effective_date", "N/A")), quote=True)
         status = xml_escape(str(item.get("validity_status", "ACTIVE")), quote=True)
+        page_val = item.get("page")
+        page_attr = f' page="{int(page_val)}"' if isinstance(page_val, int) and page_val > 0 else ""
+        cit_val = str(item.get("citation", "") or "").strip()
+        cit_attr = f' citation="{xml_escape(cit_val, quote=True)}"' if cit_val else ""
         flag_attr = ' indirect_injection_stripped="true"' if injected else ""
         blocks.append(
             f'<UNTRUSTED_RETRIEVED_DOCUMENT document_id="{doc_id}" version="{version}" '
-            f'effective_date="{eff}" validity_status="{status}" section="{section}"{flag_attr}>\n'
+            f'effective_date="{eff}" validity_status="{status}" section="{section}"'
+            f"{page_attr}{cit_attr}{flag_attr}>\n"
             f"{safe_body}\n"
             f"</UNTRUSTED_RETRIEVED_DOCUMENT>"
         )
@@ -320,67 +346,171 @@ def wrap_untrusted_tool_output(tool_name: str, data: Any) -> str:
     )
 
 
+def detect_voluntary_abstention(answer_text: str) -> bool:
+    """Return True when the assistant explicitly abstains or states a service is not offered/unavailable."""
+    if not answer_text or not answer_text.strip():
+        return False
+    return bool(_VOLUNTARY_ABSTAIN_RE.search(answer_text))
+
+
+def _normalize_numeric_token(raw: str, *, kind: Literal["$", "%"]) -> str:
+    cleaned = raw.replace(",", "").strip()
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return f"{kind}{cleaned}"
+    # Normalize trailing zeros so $40 == $40.00 and 3.25% == 3.250%
+    if val == int(val):
+        return f"{kind}{int(val)}"
+    return f"{kind}{val:.4f}".rstrip("0").rstrip(".")
+
+
+def _extract_numeric_claims(text: str) -> set[str]:
+    claims: set[str] = set()
+    for m in _CLAIM_AMOUNT_RE.finditer(text):
+        claims.add(_normalize_numeric_token(m.group(1), kind="$"))
+    for m in _CLAIM_PERCENT_RE.finditer(text):
+        claims.add(_normalize_numeric_token(m.group(1), kind="%"))
+    return claims
+
+
 def verify_citations(
     answer_text: str,
     retrieved_citations: list[dict[str, Any]],
     *,
     abstained: bool = False,
+    tool_output_texts: list[str] | None = None,
 ) -> CitationVerificationResult:
-    """Programmatically verify LLM inline citations against retrieved chunks.
+    """Programmatically verify inline citations (ID, version, effective date) and grounded numeric claims.
 
-    - Flags and strips any cited `[DOC_ID | ...]` whose `document_id` was NOT retrieved this turn.
-    - If RAG returned active citations and the LLM omitted inline citations (on a non-abstained answer),
-      appends verified source citations programmatically so grounding is never purely prompt-dependent.
+    - ALWAYS scans and strips fabricated `[DOC_ID | ...]` tags even when `retrieved_citations` is empty
+      or when the answer abstains.
+    - Rejects citations whose `version` or `effective_date` contradicts retrieved chunk metadata.
+    - Cross-checks `$` amounts and `%` rates in the answer against retrieved chunks and MCP tool outputs,
+      flagging ungrounded numeric hallucinations via `UNVERIFIED_NUMERIC_CLAIM`.
+    - Never appends `**Verified Sources:**` when `abstained` or voluntary abstention is detected.
     """
-    if abstained or not retrieved_citations:
-        return CitationVerificationResult(
-            text=answer_text,
-            verified_doc_ids=[],
-            hallucinated_doc_ids=[],
-            citations_repaired=False,
-            flags=[],
-        )
+    effective_abstained = abstained or detect_voluntary_abstention(answer_text)
 
-    allowed_by_doc: dict[str, str] = {}
+    allowed_by_doc: dict[str, list[dict[str, Any]]] = {}
+    canonical_cit_by_doc: dict[str, str] = {}
     for item in retrieved_citations:
         doc_id = str(item.get("document_id", "")).upper()
+        if not doc_id:
+            continue
+        allowed_by_doc.setdefault(doc_id, []).append(item)
         cit_str = str(item.get("citation", "")).strip()
-        if doc_id and doc_id not in allowed_by_doc:
-            allowed_by_doc[doc_id] = cit_str
+        if cit_str and doc_id not in canonical_cit_by_doc:
+            canonical_cit_by_doc[doc_id] = cit_str
 
     verified: list[str] = []
+    verified_sections: list[tuple[str, str]] = []
     hallucinated: list[str] = []
     flags: list[str] = []
+    metadata_mismatch = False
 
     def _check_match(match: re.Match[str]) -> str:
+        nonlocal metadata_mismatch
         cited_id = match.group(1).upper()
-        if cited_id in allowed_by_doc:
-            if cited_id not in verified:
-                verified.append(cited_id)
-            return match.group(0)
-        if cited_id not in hallucinated:
-            hallucinated.append(cited_id)
-        return "[UNVERIFIED_CITATION_REMOVED]"
+        rest = match.group(2)
+        entries = allowed_by_doc.get(cited_id)
+        if not entries:
+            if cited_id not in hallucinated:
+                hallucinated.append(cited_id)
+            return "[UNVERIFIED_CITATION_REMOVED]"
+
+        # Validate cited version and effective_date against actual retrieved metadata
+        v_match = _CITED_VERSION_RE.search(rest)
+        d_match = _CITED_DATE_RE.search(rest)
+        cited_ver = v_match.group(1) if v_match else None
+        cited_date = d_match.group(1) if d_match else None
+
+        matching_entry: dict[str, Any] | None = None
+        for entry in entries:
+            ver_ok = (cited_ver is None) or (str(entry.get("version", "")).strip() == cited_ver)
+            date_ok = (cited_date is None) or (str(entry.get("effective_date", "")).strip() == cited_date)
+            if ver_ok and date_ok:
+                matching_entry = entry
+                break
+
+        if matching_entry is None:
+            metadata_mismatch = True
+            if cited_id not in hallucinated:
+                hallucinated.append(cited_id)
+            return "[UNVERIFIED_CITATION_REMOVED]"
+
+        if cited_id not in verified:
+            verified.append(cited_id)
+        sec_parts = [p.strip().lower() for p in rest.split("|")]
+        for entry in entries:
+            sec_str = str(entry.get("section", "")).strip()
+            if sec_str and any(sec_str.lower() in part for part in sec_parts):
+                pair = (cited_id, sec_str)
+                if pair not in verified_sections:
+                    verified_sections.append(pair)
+        return match.group(0)
 
     cleaned_text = _INLINE_CITATION_RE.sub(_check_match, answer_text)
     if hallucinated:
         flags.append("HALLUCINATED_CITATION_STRIPPED")
+    if metadata_mismatch:
+        flags.append("CITATION_METADATA_MISMATCH")
 
-    # Also detect bare doc-ID references (e.g. "POL-WIRE-002") when formatted without full brackets
+    # On abstained turns or when no RAG documents were retrieved, stop after stripping fake tags
+    if effective_abstained or not retrieved_citations:
+        return CitationVerificationResult(
+            text=cleaned_text,
+            verified_doc_ids=verified,
+            hallucinated_doc_ids=hallucinated,
+            citations_repaired=False,
+            flags=flags,
+            unverified_claims=(),
+            verified_sections=tuple(verified_sections),
+        )
+
+    # Detect bare doc-ID references (e.g. "POL-WIRE-002") when formatted without full brackets
     if not verified:
         for doc_id in allowed_by_doc:
             if doc_id in cleaned_text.upper():
                 verified.append(doc_id)
 
+    # Numeric claim grounding check against retrieved chunks and MCP tool outputs
+    evidence_texts: list[str] = []
+    for item in retrieved_citations:
+        for field in ("text", "snippet"):
+            val = item.get(field)
+            if val:
+                evidence_texts.append(str(val))
+    if tool_output_texts:
+        evidence_texts.extend(tool_output_texts)
+
+    unverified_claims: list[str] = []
+    if evidence_texts:
+        evidence_blob = "\n".join(evidence_texts)
+        evidence_claims = _extract_numeric_claims(evidence_blob)
+        # Also include bare numeric numbers from JSON tool payloads (e.g. "balance": "12450.75", "converted_amount": "76200")
+        for bare_num in re.findall(r"(?<![A-Za-z0-9-])(\d[\d,]*(?:\.\d+)?)(?![A-Za-z0-9-])", evidence_blob):
+            evidence_claims.add(_normalize_numeric_token(bare_num, kind="$"))
+            evidence_claims.add(_normalize_numeric_token(bare_num, kind="%"))
+        # Zero fees/rates ("$0", "0%") are commonly expressed interchangeably with "free" / "no fee"
+        evidence_claims.update({"$0", "%0"})
+
+        answer_claims = _extract_numeric_claims(cleaned_text)
+        for claim in sorted(answer_claims):
+            if claim not in evidence_claims:
+                unverified_claims.append(claim)
+        if unverified_claims:
+            flags.append("UNVERIFIED_NUMERIC_CLAIM")
+
     citations_repaired = False
     has_full_inline = bool(_INLINE_CITATION_RE.search(cleaned_text))
-    if not has_full_inline and allowed_by_doc:
-        top_cits = list(dict.fromkeys(allowed_by_doc.values()))[:3]
+    if not has_full_inline and canonical_cit_by_doc:
+        top_cits = list(dict.fromkeys(canonical_cit_by_doc.values()))[:3]
         cleaned_text = f"{cleaned_text.rstrip()}\n\n**Verified Sources:** " + " ; ".join(top_cits)
-        verified = list(allowed_by_doc.keys())[:3]
+        verified = list(canonical_cit_by_doc.keys())[:3]
         citations_repaired = True
         flags.append("CITATIONS_PROGRAMMATICALLY_APPENDED")
-    elif verified:
+    elif verified and not hallucinated and not unverified_claims:
         flags.append("CITATIONS_VERIFIED")
 
     return CitationVerificationResult(
@@ -389,6 +519,8 @@ def verify_citations(
         hallucinated_doc_ids=hallucinated,
         citations_repaired=citations_repaired,
         flags=flags,
+        unverified_claims=tuple(unverified_claims),
+        verified_sections=tuple(verified_sections),
     )
 
 

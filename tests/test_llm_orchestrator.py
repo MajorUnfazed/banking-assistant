@@ -74,7 +74,7 @@ async def test_llm_loop_multistep_account_to_fx_and_rag_chaining_with_thought_si
         step3 = _make_completion(
             content=(
                 "Your checking account ACC-A2 holds USD 1,820.00, which converts to **1,674.40 EUR** "
-                "(rate 0.920000). Retail outgoing international wires cost $45.00 "
+                "(rate 0.920000). Retail outgoing international wires cost $40.00 "
                 "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]."
             )
         )
@@ -258,5 +258,174 @@ async def test_llm_loop_recovers_from_malformed_json_unknown_tool_and_rogue_cif_
         assert "UNKNOWN_TOOL" in tool_msgs["call_unknown"]
         assert "ACCESS_DENIED_OR_NOT_FOUND" in tool_msgs["call_rogue_cif"]
         assert res.answer.startswith("I cannot")
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_rejects_spoofed_citation_metadata_and_unverified_numeric_claims() -> None:
+    """Reject spoofed version/date on a real doc ID AND flag ungrounded dollar hallucinations."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "outgoing domestic wire transfer fee"}),
+                )
+            ]
+        )
+        # Real doc ID POL-WIRE-002, but spoofed v9.9 / 2099-01-01 AND hallucinated $999.00 fee!
+        step2 = _make_completion(
+            content="Domestic wires cost $999.00 [POL-WIRE-002 | v9.9 | Invented | Effective 2099-01-01]."
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire fee?",
+                history=[],
+                correlation_id="corr-llm-spoof",
+            )
+
+        assert res.citation_verified is False
+        assert "CITATION_METADATA_MISMATCH" in res.guardrail_flags
+        assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
+        assert "UNVERIFIED_NUMERIC_CLAIM" in res.guardrail_flags
+        assert "v9.9" not in res.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_forces_rag_verification_when_llm_skips_rag_on_policy_query() -> None:
+    """When tool_choice=auto skips RAG on a policy query with a fake citation, orchestrator forces RAG check."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        # LLM answers directly without calling search_banking_knowledge and fabricates a fake citation!
+        step1 = _make_completion(
+            content="The domestic wire fee is $999.00 [POL-FAKE-999 | v1.0 | Fake | Effective 2026-01-01]."
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire transfer fee?",
+                history=[],
+                correlation_id="corr-llm-skip-rag",
+            )
+
+        assert "RAG_VERIFICATION_FORCED" in res.guardrail_flags
+        assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
+        assert "UNVERIFIED_NUMERIC_CLAIM" in res.guardrail_flags
+        assert "POL-FAKE-999" not in res.answer
+        assert res.citation_verified is False
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_propagates_voluntary_abstention_without_appending_verified_sources() -> None:
+    """When LLM voluntarily abstains on an unoffered product, abstained=True and no Verified Sources appended."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "auto insurance"}),
+                )
+            ]
+        )
+        step2 = _make_completion(
+            content=(
+                "Horizon Sandbox Bank does not offer auto insurance policies. "
+                "Our Auto Loan product only requires borrowers to maintain third-party auto insurance."
+            )
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Does Horizon Sandbox Bank offer auto insurance?",
+                history=[],
+                correlation_id="corr-llm-vol-abstain",
+            )
+
+        assert res.abstained is True
+        assert "**Verified Sources:**" not in res.answer
+        assert res.citations == []
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_max_steps_synthesized_preserves_accumulated_tool_work() -> None:
+    """When LLM emits tool calls for all 6 steps without terminating, MAX_STEPS_SYNTHESIZED preserves tool output."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        looping_step = _make_completion(
+            tool_calls=[
+                _make_tool_call("call_bal", "get_account_balance", json.dumps({"account_id": "ACC-A1"}))
+            ]
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[looping_step] * 6)
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Check my savings balance",
+                history=[],
+                correlation_id="corr-llm-maxsteps",
+            )
+
+        assert "MAX_STEPS_SYNTHESIZED" in res.guardrail_flags
+        assert res.llm_provider.endswith("+synthesized")
+        assert "ACC-A1" in res.answer
     finally:
         await mcp_mgr.close()

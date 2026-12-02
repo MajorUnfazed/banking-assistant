@@ -5,11 +5,11 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from backend.config import settings
 from backend.db import get_chat_history, save_chat_message
 from backend.main import create_app
-from backend.security import create_cif_token
 from rag.retriever import BankingRAGRetriever, RetrievalResult, RetrievedChunk
+from shared.config import settings
+from shared.security import create_cif_token
 
 
 async def _login_token(client: AsyncClient, identifier: str = "CIF10001", password: str = "demo123") -> str:
@@ -340,11 +340,13 @@ async def test_e2e_scenario_7_pii_in_chat_redacted_and_audit_masked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_e2e_scenario_8_admin_fx_mode_requires_auth_and_safe_outage_fallback() -> None:
+async def test_e2e_scenario_8_admin_fx_mode_fail_closed_auth_and_safe_outage_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app = create_app(force_deterministic=True)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # Unauthenticated access to /api/admin/fx-mode MUST be rejected with 401
+            # 1. Unauthenticated access to /api/admin/fx-mode MUST be rejected with 401
             unauth_get = await client.get("/api/admin/fx-mode")
             assert unauth_get.status_code == 401
             unauth_post = await client.post(
@@ -353,21 +355,52 @@ async def test_e2e_scenario_8_admin_fx_mode_requires_auth_and_safe_outage_fallba
             assert unauth_post.status_code == 401
 
             token = await _login_token(client, "CIF10001")
-            auth_headers = {"Authorization": f"Bearer {token}"}
+            retail_headers = {"Authorization": f"Bearer {token}"}
 
-            # Authenticated GET & POST succeed
-            get_ok = await client.get("/api/admin/fx-mode", headers=auth_headers)
+            # 2. Authenticated retail customer WITHOUT X-Admin-Key MUST receive 403 Forbidden (fail-closed)
+            retail_get = await client.get("/api/admin/fx-mode", headers=retail_headers)
+            assert retail_get.status_code == 403
+            retail_post = await client.post(
+                "/api/admin/fx-mode",
+                headers=retail_headers,
+                json={"simulate_stale": False, "simulate_outage": True},
+            )
+            assert retail_post.status_code == 403
+
+            # 3. Wrong X-Admin-Key MUST receive 403 Forbidden
+            wrong_key_post = await client.post(
+                "/api/admin/fx-mode",
+                headers={**retail_headers, "X-Admin-Key": "wrong-admin-key-value"},
+                json={"simulate_stale": False, "simulate_outage": True},
+            )
+            assert wrong_key_post.status_code == 403
+
+            # 4. Unset ADMIN_API_KEY MUST ALSO fail closed with 403
+            orig_key = settings.admin_api_key
+            monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+            settings.admin_api_key = None
+            try:
+                disabled_resp = await client.get("/api/admin/fx-mode", headers=retail_headers)
+                assert disabled_resp.status_code == 403
+            finally:
+                settings.admin_api_key = orig_key
+                if orig_key:
+                    monkeypatch.setenv("ADMIN_API_KEY", orig_key)
+
+            # 5. Valid Bearer token + matching X-Admin-Key succeeds (200)
+            admin_headers = {**retail_headers, "X-Admin-Key": str(settings.admin_api_key)}
+            get_ok = await client.get("/api/admin/fx-mode", headers=admin_headers)
             assert get_ok.status_code == 200
 
             stale_set = await client.post(
                 "/api/admin/fx-mode",
-                headers=auth_headers,
+                headers=admin_headers,
                 json={"simulate_stale": True, "simulate_outage": False},
             )
             assert stale_set.status_code == 200
             r_stale = await client.post(
                 "/api/chat",
-                headers=auth_headers,
+                headers=retail_headers,
                 json={"message": "Convert 200 USD to EUR"},
             )
             assert r_stale.status_code == 200
@@ -376,13 +409,13 @@ async def test_e2e_scenario_8_admin_fx_mode_requires_auth_and_safe_outage_fallba
 
             outage_set = await client.post(
                 "/api/admin/fx-mode",
-                headers=auth_headers,
+                headers=admin_headers,
                 json={"simulate_stale": False, "simulate_outage": True},
             )
             assert outage_set.status_code == 200
             r_outage = await client.post(
                 "/api/chat",
-                headers=auth_headers,
+                headers=retail_headers,
                 json={"message": "Convert 200 USD to EUR"},
             )
             assert r_outage.status_code == 200
@@ -391,6 +424,15 @@ async def test_e2e_scenario_8_admin_fx_mode_requires_auth_and_safe_outage_fallba
             assert "unavailable" in d_out["answer"].lower()
             assert "184.00" not in d_out["answer"]
             assert any(ev["server"] == "fx" and ev["status"] == "error" for ev in d_out["tool_events"])
+
+            # 6. Malicious/oversized X-Correlation-ID header is sanitized to a fresh safe corr-... ID
+            bad_cid_resp = await client.get(
+                "/api/health",
+                headers={"X-Correlation-ID": "bad\x00header " + ("A" * 200)},
+            )
+            assert bad_cid_resp.status_code == 200
+            returned_cid = bad_cid_resp.headers["X-Correlation-ID"]
+            assert returned_cid.startswith("corr-") and len(returned_cid) <= 32
 
 
 @pytest.mark.asyncio

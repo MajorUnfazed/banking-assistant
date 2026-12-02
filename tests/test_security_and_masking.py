@@ -1,5 +1,6 @@
 """Security, encryption, masking, JWT hardening, revocation, and bootstrap keygen tests."""
 
+import hashlib
 import io
 import json
 import logging
@@ -11,9 +12,11 @@ import pytest
 from cryptography.fernet import Fernet
 
 from backend.audit import log_audit_event
-from backend.config import Settings, settings
 from backend.guardrails import screen_input
-from backend.security import (
+from run_local import ensure_env
+from shared.config import Settings, settings
+from shared.security import (
+    LEGACY_PBKDF2_ITERATIONS,
     MaskingFilter,
     clear_revoked_tokens_cache,
     correlation_id_var,
@@ -22,13 +25,13 @@ from backend.security import (
     decrypt_card_number,
     encrypt_card_number,
     hash_password,
+    is_token_revoked,
     mask_sensitive_text,
     revoke_token,
     verify_cif_token,
     verify_mcp_token,
     verify_password,
 )
-from run_local import ensure_env
 
 
 def test_fernet_card_encryption_roundtrip_and_uniqueness() -> None:
@@ -123,8 +126,29 @@ def test_password_hashing_600k_and_legacy_100k_compatibility() -> None:
     assert hashed.startswith("pbkdf2_sha256$600000$")
     assert verify_password("SecureSandbox!2026", hashed) is True
     assert verify_password("wrong-pass", hashed) is False
+
+    # Explicitly exercise legacy 2-part 100k-iteration PBKDF2 hash format (`salt$digest`)
+    legacy_salt = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    legacy_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        b"LegacyPass!2024",
+        legacy_salt.encode("utf-8"),
+        LEGACY_PBKDF2_ITERATIONS,
+    ).hex()
+    legacy_hash = f"{legacy_salt}${legacy_digest}"
+    assert verify_password("LegacyPass!2024", legacy_hash) is True
+    assert verify_password("wrong-legacy", legacy_hash) is False
+
     assert verify_password("any", "malformed_hash_without_separator") is False
     assert verify_password("any", "") is False
+
+
+def test_revocation_check_fails_closed_on_corrupt_sqlite_database(tmp_path: Path) -> None:
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"NOT A VALID SQLITE DATABASE HEADER" * 16)
+    token = create_cif_token("CIF10001")
+    clear_revoked_tokens_cache()
+    assert is_token_revoked(token, db_path=corrupt_db) is True
 
 
 def test_session_jwt_verification_expiry_tampering_missing_exp_and_persisted_revocation() -> None:
@@ -212,10 +236,11 @@ def test_settings_rejects_placeholder_secrets_and_ensure_env_generates_valid_key
     with pytest.raises(ValueError):
         Settings(_env_file=None, jwt_secret="a" * 64, card_encryption_key="replace-with-fernet-key")
 
-    # Simulate fresh clone `.env.example` -> `ensure_env()` produces valid cryptographic keys
+    # Simulate fresh clone `.env.example` -> `ensure_env()` produces valid cryptographic keys incl. ADMIN_API_KEY
     (tmp_path / ".env.example").write_text(
         "JWT_SECRET=replace-with-random-hex-secret\n"
         "MCP_JWT_SECRET=\n"
+        "ADMIN_API_KEY=\n"
         "CARD_ENCRYPTION_KEY=replace-with-fernet-key\n",
         encoding="utf-8",
     )
@@ -223,5 +248,6 @@ def test_settings_rejects_placeholder_secrets_and_ensure_env_generates_valid_key
     loaded = Settings(_env_file=str(generated_env))
     assert len(loaded.jwt_secret) == 64
     assert loaded.mcp_jwt_secret is not None and len(loaded.mcp_jwt_secret) == 64
+    assert loaded.admin_api_key is not None and len(loaded.admin_api_key) == 64
     assert loaded.jwt_secret != loaded.mcp_jwt_secret
     Fernet(loaded.card_encryption_key.encode("utf-8"))

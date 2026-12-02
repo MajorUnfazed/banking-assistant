@@ -47,7 +47,12 @@ def _build_stdio_transport(
     if env_overrides:
         env.update(env_overrides)
 
-    stderr_log = settings.resolve_path("logs/mcp_stderr.log")
+    server_label: Literal["fx", "account"] = "fx" if "fx_server" in module_name else "account"
+    stderr_dir_override = env.get("MCP_STDERR_DIR")
+    if stderr_dir_override:
+        stderr_log = settings.resolve_path(stderr_dir_override) / f"mcp_{server_label}_stderr.log"
+    else:
+        stderr_log = settings.get_mcp_stderr_path(server_label)
     stderr_log.parent.mkdir(parents=True, exist_ok=True)
 
     return StdioTransport(
@@ -172,19 +177,33 @@ class MCPClientManager:
                 logger.warning("Error closing MCP server '%s': %s", server, exc)
 
     async def start(self) -> None:
-        """Open isolated persistent stdio sessions for FX and Account MCP servers."""
+        """Open isolated persistent stdio sessions for FX and Account MCP servers with atomic rollback."""
         if self._persistent:
             return
-        self._persistent = True
-        for server in ("fx", "account"):
-            self._locks[server] = asyncio.Lock()
-            await self._connect_server(server)
+        started_servers: list[Literal["fx", "account"]] = []
+        try:
+            for server in ("fx", "account"):
+                self._locks[server] = asyncio.Lock()
+                await self._connect_server(server)
+                started_servers.append(server)
+            self._persistent = True
+        except Exception:
+            self._persistent = False
+            for srv in reversed(started_servers):
+                await self._disconnect_server(srv)
+            self._locks.clear()
+            raise
 
     async def close(self) -> None:
-        """Gracefully close all persistent MCP server subprocesses."""
+        """Gracefully close all persistent MCP server subprocesses while respecting per-server locks."""
         self._persistent = False
         for server in ("account", "fx"):
-            await self._disconnect_server(server)
+            lock = self._locks.get(server)
+            if lock is not None:
+                async with lock:
+                    await self._disconnect_server(server)
+            else:
+                await self._disconnect_server(server)
 
     async def list_server_tools(self, server: Literal["fx", "account"]) -> list[dict[str, Any]]:
         """Discover live tool definitions and JSON schemas via MCP `list_tools`."""
@@ -197,6 +216,8 @@ class MCPClientManager:
                         self._clients[server].list_tools(),
                         timeout=self._timeout,
                     )
+                except TimeoutError:
+                    raise
                 except Exception:
                     logger.warning("Reconnecting '%s' MCP server after list_tools failure", server)
                     await self._disconnect_server(server)
@@ -206,7 +227,11 @@ class MCPClientManager:
                         timeout=self._timeout,
                     )
         else:
-            async with Client(self._transport_for(server)) as client:
+            async with AsyncExitStack() as stack:
+                client = await asyncio.wait_for(
+                    stack.enter_async_context(Client(self._transport_for(server))),
+                    timeout=self._timeout,
+                )
                 tools = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
 
         return [
@@ -241,7 +266,8 @@ class MCPClientManager:
                         ),
                         timeout=self._timeout,
                     )
-                except (McpError, ToolError):
+                except (McpError, ToolError, TimeoutError):
+                    # Never retry application errors or timeouts (prevents 3x timeout amplification)
                     raise
                 except Exception as first_exc:
                     logger.warning(
@@ -262,7 +288,11 @@ class MCPClientManager:
                         timeout=self._timeout,
                     )
 
-        async with Client(self._transport_for(server)) as client:
+        async with AsyncExitStack() as stack:
+            client = await asyncio.wait_for(
+                stack.enter_async_context(Client(self._transport_for(server))),
+                timeout=self._timeout,
+            )
             return await asyncio.wait_for(
                 client.call_tool(name, arguments, meta=meta, raise_on_error=False),
                 timeout=self._timeout,

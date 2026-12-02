@@ -1,7 +1,9 @@
 """Multi-format banking corpus ingestion, token-aware chunking, and persistent Chroma sync."""
 
+import gc
 import hashlib
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -58,6 +60,8 @@ def get_sentence_transformer(model_name: str | None = None) -> "SentenceTransfor
         if target not in _EMBEDDER_CACHE:
             from sentence_transformers import SentenceTransformer
 
+            # Silence noisy HF sequence-length advisory logs during pre-chunk token measurement
+            logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
             logger.info("Loading local sentence-transformers embedding model: %s", target)
             try:
                 _EMBEDDER_CACHE[target] = SentenceTransformer(target, local_files_only=True)
@@ -67,11 +71,13 @@ def get_sentence_transformer(model_name: str | None = None) -> "SentenceTransfor
 
 
 def _count_tokens(text: str) -> int:
-    """Count exact WordPiece tokens using the active embedder tokenizer without sequence-length warnings."""
+    """Count exact untruncated WordPiece tokens using the active embedder tokenizer without warnings."""
+    if not text:
+        return 0
     model = get_sentence_transformer()
     tokenizer = getattr(model, "tokenizer", None)
     if tokenizer is not None:
-        return len(tokenizer.tokenize(text)) + 2
+        return len(tokenizer.encode(text, add_special_tokens=True, truncation=False))
     return max(1, len(text.split()) * 4 // 3)
 
 
@@ -175,21 +181,32 @@ def _parse_txt_document(raw_text: str, filename: str) -> tuple[dict[str, str], l
     lines = raw_text.lstrip("\ufeff").splitlines()
     body_start = 0
 
-    # Parse optional leading key: value header block before first blank line
+    # Parse optional leading key: value header block before first blank line.
+    # Tolerate unknown metadata keys inside the block as long as >=1 canonical key is present.
     header_hits = 0
+    all_header_like = True
+    candidate_end = 0
+    parsed_known: dict[str, str] = {}
     for idx, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
-            if header_hits > 0:
-                body_start = idx + 1
+            candidate_end = idx + 1
             break
         m = _TXT_HEADER_LINE_RE.match(stripped)
-        if m and m.group(1).lower() in meta:
-            meta[m.group(1).lower()] = m.group(2).strip().strip('"').strip("'")
-            header_hits += 1
+        if m:
+            key_lower = m.group(1).lower()
+            if key_lower in meta:
+                parsed_known[key_lower] = m.group(2).strip().strip('"').strip("'")
+                header_hits += 1
         else:
-            body_start = 0
+            all_header_like = False
             break
+    else:
+        candidate_end = len(lines)
+
+    if all_header_like and header_hits > 0:
+        meta.update(parsed_known)
+        body_start = candidate_end
 
     body_text = "\n".join(lines[body_start:]).strip()
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body_text) if p.strip()]
@@ -251,53 +268,62 @@ def _render_html_table(table: Tag) -> str:
 
 
 def _extract_html_section_text(section_tag: Tag) -> str:
-    """Preserve paragraphs, lists, definition lists, divs, and tables without dropping or duplicating."""
+    """Preserve paragraphs, lists, definition lists, nested divs, and all tables without dropping content."""
     blocks: list[str] = []
     seen_texts: set[str] = set()
 
-    for child in section_tag.children:
-        if not isinstance(child, Tag):
-            continue
-        tag_name = child.name.lower()
-        if tag_name == "table":
-            rendered = _render_html_table(child)
-            if rendered and rendered not in seen_texts:
-                blocks.append(rendered)
-                seen_texts.add(rendered)
-        elif tag_name in {"ul", "ol"}:
-            for li in child.find_all("li", recursive=False):
-                txt = re.sub(r"\s+", " ", li.get_text(" ", strip=True)).strip()
-                if txt and txt not in seen_texts:
-                    blocks.append(f"- {txt}")
-                    seen_texts.add(txt)
-        elif tag_name == "dl":
-            terms = child.find_all(["dt", "dd"], recursive=False)
-            idx = 0
-            while idx < len(terms):
-                if terms[idx].name == "dt" and idx + 1 < len(terms) and terms[idx + 1].name == "dd":
-                    pair = f"- {terms[idx].get_text(' ', strip=True)}: {terms[idx + 1].get_text(' ', strip=True)}"
-                    blocks.append(pair)
-                    idx += 2
-                else:
-                    txt = terms[idx].get_text(" ", strip=True)
-                    if txt:
-                        blocks.append(txt)
-                    idx += 1
-        elif tag_name in {"p", "div", "blockquote"}:
-            nested_table = child.find("table")
-            if nested_table is not None:
-                rendered = _render_html_table(nested_table)
-                if rendered and rendered not in seen_texts:
-                    blocks.append(rendered)
-                    seen_texts.add(rendered)
-            txt = re.sub(r"\s+", " ", child.get_text(" ", strip=True)).strip()
-            if txt and txt not in seen_texts and nested_table is None:
-                blocks.append(txt)
-                seen_texts.add(txt)
+    def _emit(block: str) -> None:
+        cleaned = block.strip()
+        if cleaned and cleaned not in seen_texts:
+            blocks.append(cleaned)
+            seen_texts.add(cleaned)
 
+    def _walk(node: Tag) -> None:
+        for child in node.children:
+            if not isinstance(child, Tag):
+                continue
+            tag_name = child.name.lower()
+            if tag_name == "table":
+                _emit(_render_html_table(child))
+            elif tag_name in {"ul", "ol"}:
+                for li in child.find_all("li", recursive=False):
+                    txt = re.sub(r"\s+", " ", li.get_text(" ", strip=True)).strip()
+                    if txt:
+                        _emit(f"- {txt}")
+            elif tag_name == "dl":
+                terms = child.find_all(["dt", "dd"], recursive=False)
+                idx = 0
+                while idx < len(terms):
+                    if terms[idx].name == "dt" and idx + 1 < len(terms) and terms[idx + 1].name == "dd":
+                        _emit(
+                            f"- {terms[idx].get_text(' ', strip=True)}: "
+                            f"{terms[idx + 1].get_text(' ', strip=True)}"
+                        )
+                        idx += 2
+                    else:
+                        _emit(terms[idx].get_text(" ", strip=True))
+                        idx += 1
+            elif tag_name in {"div", "article", "main", "body"}:
+                has_block_children = any(
+                    isinstance(gc, Tag)
+                    and gc.name.lower() in {"p", "div", "table", "ul", "ol", "dl", "blockquote", "article", "section"}
+                    for gc in child.children
+                )
+                if has_block_children:
+                    _walk(child)
+                else:
+                    _emit(re.sub(r"\s+", " ", child.get_text(" ", strip=True)))
+            elif tag_name in {"p", "blockquote"}:
+                nested_tables = child.find_all("table")
+                if nested_tables:
+                    for tbl in nested_tables:
+                        _emit(_render_html_table(tbl))
+                else:
+                    _emit(re.sub(r"\s+", " ", child.get_text(" ", strip=True)))
+
+    _walk(section_tag)
     if not blocks:
-        fallback = re.sub(r"\s+", " ", section_tag.get_text(" ", strip=True)).strip()
-        return fallback
+        return re.sub(r"\s+", " ", section_tag.get_text(" ", strip=True)).strip()
     return "\n".join(blocks).strip()
 
 
@@ -325,9 +351,14 @@ def _parse_html_document(raw_html: str, filename: str) -> tuple[dict[str, str], 
             if text:
                 sections.append((title, 0, text))
     else:
-        cleaned = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
+        body_root = soup.body if soup.body is not None else soup
+        heading = body_root.find(["h1", "h2"])
+        title = heading.get_text(" ", strip=True) if heading else "Overview"
+        if heading:
+            heading.extract()
+        cleaned = _extract_html_section_text(body_root)
         if cleaned:
-            sections.append(("Overview", 0, cleaned))
+            sections.append((title, 0, cleaned))
 
     return meta, sections
 
@@ -344,11 +375,14 @@ def _unwrap_soft_hyphens(raw_text: str) -> str:
     return re.sub(r"([A-Za-z]+)-\s*\n\s*([a-z][A-Za-z]*)", _repl, raw_text)
 
 
+_PDF_BLOCK_START_RE = re.compile(r"^(?:[-*•]\s+|\d+\.\s+|Q:\s*|A:\s*|Section:\s*)", re.IGNORECASE)
+
+
 def _clean_pdf_page_sections(
     raw_text: str,
     repeated_artifacts: set[str],
 ) -> list[tuple[str, str]]:
-    """Strip PDF running headers/footers and split into one or more `(section_title, text)` pairs."""
+    """Strip PDF running headers/footers, unwrap wrapped bullets/sentences, and split sections."""
     text = _unwrap_soft_hyphens(raw_text)
     sections: list[tuple[str, str]] = []
     current_title = "General Overview"
@@ -366,7 +400,17 @@ def _clean_pdf_page_sections(
                 current_lines = []
             current_title = line.split(":", 1)[1].strip() or current_title
             continue
-        current_lines.append(line)
+
+        # Join soft-wrapped PDF continuation lines so bullets and Q/A items never split mid-sentence
+        is_new_block = bool(_PDF_BLOCK_START_RE.match(line))
+        if (
+            current_lines
+            and not is_new_block
+            and not current_lines[-1].endswith((".", "?", "!", ":"))
+        ):
+            current_lines[-1] = f"{current_lines[-1]} {line}"
+        else:
+            current_lines.append(line)
 
     if current_lines:
         sections.append((current_title, "\n".join(current_lines).strip()))
@@ -445,6 +489,62 @@ def _split_into_atomic_units(text: str) -> list[str]:
     return units
 
 
+def _split_oversized_table(table_text: str, body_budget: int) -> list[str]:
+    """Split a large Markdown pipe-table strictly on complete row boundaries, repeating the header row."""
+    rows = [ln.strip() for ln in table_text.splitlines() if ln.strip()]
+    if len(rows) <= 2:
+        return [table_text]
+
+    header_rows = [rows[0]]
+    data_start = 1
+    if len(rows) > 1 and re.fullmatch(r"\|[\s:|-]+\|", rows[1]):
+        header_rows.append(rows[1])
+        data_start = 2
+
+    header_block = "\n".join(header_rows)
+    out: list[str] = []
+    cur_rows = list(header_rows)
+    for row in rows[data_start:]:
+        candidate = "\n".join(cur_rows + [row])
+        if len(cur_rows) > len(header_rows) and _count_tokens(candidate) > body_budget:
+            out.append("\n".join(cur_rows))
+            cur_rows = list(header_rows) + [row]
+        else:
+            cur_rows.append(row)
+    if len(cur_rows) > len(header_rows) or not out:
+        out.append("\n".join(cur_rows) if cur_rows else header_block)
+    return out
+
+
+def _hard_cap_chunk(text: str, *, header_prefix: str, max_total_tokens: int) -> list[str]:
+    """Guarantee every emitted chunk satisfies `_count_tokens(header_prefix + chunk) <= max_total_tokens`."""
+    if _count_tokens(header_prefix + text) <= max_total_tokens:
+        return [text]
+
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > 1 and all(ln.strip().startswith("|") and ln.strip().endswith("|") for ln in lines):
+        header_tokens = _count_tokens(header_prefix)
+        budget = max(48, max_total_tokens - header_tokens - 4)
+        table_parts = _split_oversized_table(text, budget)
+        if all(_count_tokens(header_prefix + part) <= max_total_tokens for part in table_parts):
+            return table_parts
+
+    # Fall back to clean line/word boundary splitting so no chunk can ever exceed max_total_tokens
+    parts: list[str] = []
+    words = text.split()
+    buf: list[str] = []
+    for word in words:
+        candidate = " ".join(buf + [word])
+        if buf and _count_tokens(header_prefix + candidate) > max_total_tokens:
+            parts.append(" ".join(buf))
+            buf = [word]
+        else:
+            buf.append(word)
+    if buf:
+        parts.append(" ".join(buf))
+    return parts
+
+
 def _chunk_section_text_tokens(
     text: str,
     *,
@@ -454,24 +554,24 @@ def _chunk_section_text_tokens(
 ) -> list[str]:
     """Token-aware chunker that guarantees `header_prefix + body <= _MAX_EMBEDDER_TOKENS` (240 < 256).
 
-    Preserves tables atomically, splits strictly on bullet/sentence boundaries (never mid-sentence),
-    and carries over active numbered subheadings across chunk boundaries so sub-context is never lost.
+    Preserves tables atomically (or splits oversized tables strictly by complete rows with repeated
+    headers), splits strictly on bullet/sentence boundaries, and carries active subheadings cleanly.
     """
     normalized = re.sub(r"\n{3,}", "\n\n", text).strip()
     if not normalized:
         return []
 
     header_tokens = _count_tokens(header_prefix)
-    body_budget = max(80, min(max_tokens, _MAX_EMBEDDER_TOKENS - header_tokens - 6))
+    body_budget = max(60, min(max_tokens, _MAX_EMBEDDER_TOKENS - header_tokens - 6))
 
     if _count_tokens(header_prefix + normalized) <= _MAX_EMBEDDER_TOKENS:
         return [normalized]
 
     units = _split_into_atomic_units(normalized)
     if not units:
-        return [normalized]
+        return _hard_cap_chunk(normalized, header_prefix=header_prefix, max_total_tokens=_MAX_EMBEDDER_TOKENS)
 
-    chunks: list[str] = []
+    raw_chunks: list[str] = []
     current_units: list[str] = []
     current_tokens = 0
     active_sublabel: str | None = None
@@ -481,34 +581,38 @@ def _chunk_section_text_tokens(
             active_sublabel = unit
 
         unit_tokens = _count_tokens(unit)
-        # If a single unit exceeds budget, split gracefully on words while respecting budget
         if unit_tokens > body_budget:
             if current_units:
-                chunks.append("\n".join(current_units).strip())
+                raw_chunks.append("\n".join(current_units).strip())
                 current_units = []
                 current_tokens = 0
-            words = unit.split()
-            buf: list[str] = []
-            for word in words:
-                candidate = " ".join(buf + [word])
-                if buf and _count_tokens(candidate) > body_budget:
-                    chunks.append(" ".join(buf))
-                    buf = [word]
-                else:
-                    buf.append(word)
-            if buf:
-                chunks.append(" ".join(buf))
+            unit_lines = [ln.strip() for ln in unit.splitlines() if ln.strip()]
+            if len(unit_lines) > 1 and all(ln.startswith("|") and ln.endswith("|") for ln in unit_lines):
+                raw_chunks.extend(_split_oversized_table(unit, body_budget))
+            else:
+                words = unit.split()
+                buf: list[str] = []
+                for word in words:
+                    candidate = " ".join(buf + [word])
+                    if buf and _count_tokens(candidate) > body_budget:
+                        raw_chunks.append(" ".join(buf))
+                        buf = [word]
+                    else:
+                        buf.append(word)
+                if buf:
+                    raw_chunks.append(" ".join(buf))
             continue
 
         if current_units and (current_tokens + unit_tokens > body_budget):
-            chunks.append("\n".join(current_units).strip())
+            raw_chunks.append("\n".join(current_units).strip())
 
-            # Carry sentence/bullet-level overlap plus active numbered subheading if not already present
+            # Carry sentence/bullet-level overlap ONLY if overlap + next unit strictly fits body_budget
             overlap_buf: list[str] = []
             overlap_count = 0
+            max_overlap_allowed = min(overlap_tokens, max(0, body_budget - unit_tokens))
             for prev in reversed(current_units):
                 pt = _count_tokens(prev)
-                if overlap_count + pt > overlap_tokens and overlap_buf:
+                if overlap_count + pt > max_overlap_allowed:
                     break
                 overlap_buf.insert(0, prev)
                 overlap_count += pt
@@ -525,9 +629,19 @@ def _chunk_section_text_tokens(
         current_tokens += unit_tokens
 
     if current_units:
-        chunks.append("\n".join(current_units).strip())
+        raw_chunks.append("\n".join(current_units).strip())
 
-    return chunks
+    # Final hard invariant pass: guarantee EVERY emitted chunk is <= _MAX_EMBEDDER_TOKENS (240)
+    verified_chunks: list[str] = []
+    for chunk_body in raw_chunks:
+        verified_chunks.extend(
+            _hard_cap_chunk(
+                chunk_body,
+                header_prefix=header_prefix,
+                max_total_tokens=_MAX_EMBEDDER_TOKENS,
+            )
+        )
+    return verified_chunks
 
 
 def _load_file_chunks(
@@ -631,6 +745,27 @@ def load_and_chunk_corpus(
     return all_chunks
 
 
+def _release_chroma_system(target_chroma: Path) -> None:
+    """Release cached ChromaDB SharedSystemClient handles so Windows releases mmap locks cleanly."""
+    try:
+        from chromadb.api.client import SharedSystemClient
+
+        cache = getattr(SharedSystemClient, "_identifier_to_system", None)
+        if isinstance(cache, dict):
+            resolved_target = str(target_chroma.resolve())
+            for key in list(cache.keys()):
+                if str(key) == resolved_target or str(target_chroma) in str(key):
+                    system = cache.pop(key, None)
+                    if system is not None and hasattr(system, "stop"):
+                        try:
+                            system.stop()
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+    gc.collect()
+
+
 def _cleanup_orphaned_hnsw_dirs(target_chroma: Path) -> int:
     """Remove stale HNSW UUID segment directories not referenced by chroma.sqlite3."""
     sqlite_file = target_chroma / "chroma.sqlite3"
@@ -654,8 +789,8 @@ def _cleanup_orphaned_hnsw_dirs(target_chroma: Path) -> int:
             try:
                 shutil.rmtree(child)
                 removed += 1
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("Could not remove orphaned HNSW directory %s: %s", child.name, exc)
     return removed
 
 
@@ -672,7 +807,7 @@ def _compute_corpus_file_hashes(corpus_dir: Path) -> dict[str, str]:
 def needs_reingest(corpus_dir: Path | None = None, chroma_path: Path | None = None) -> bool:
     """Return True if the vector index is missing or any corpus file was added, modified, or deleted."""
     target_dir = corpus_dir if corpus_dir is not None else settings.resolve_path(settings.corpus_dir)
-    target_chroma = chroma_path if chroma_path is not None else settings.resolve_path(settings.chroma_path)
+    target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     manifest_path = target_chroma / _MANIFEST_FILENAME
     if not target_chroma.exists() or not manifest_path.exists():
         return True
@@ -690,18 +825,43 @@ def delete_document(
     chroma_path: Path | None = None,
     collection_name: str = "banking_knowledge_base",
 ) -> int:
-    """Delete all indexed chunks belonging to `document_id` and return deleted count."""
-    target_chroma = chroma_path if chroma_path is not None else settings.resolve_path(settings.chroma_path)
+    """Delete all indexed chunks belonging to `document_id`, update manifest, and return deleted count."""
+    target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     client = chromadb.PersistentClient(path=str(target_chroma))
     collection = client.get_or_create_collection(
         name=collection_name,
         embedding_function=LocalSentenceTransformerEmbeddingFunction(),
         metadata={"hnsw:space": "cosine"},
     )
-    existing = collection.get(where={"document_id": document_id}, include=[])
+    existing = collection.get(where={"document_id": document_id}, include=["metadatas"])
     ids = list(existing.get("ids") or [])
+    deleted_sources = {
+        str((m or {}).get("source", ""))
+        for m in (existing.get("metadatas") or [])
+        if (m or {}).get("source")
+    }
     if ids:
         collection.delete(ids=ids)
+        manifest_path = target_chroma / _MANIFEST_FILENAME
+        manifest: dict[str, Any] = {}
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                manifest = {}
+        file_hashes = dict(manifest.get("file_hashes") or {})
+        for src in deleted_sources:
+            file_hashes.pop(src, None)
+        manifest.update(
+            {
+                "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "collection_name": collection_name,
+                "embedding_model": settings.embedding_model,
+                "file_hashes": file_hashes,
+                "total_chunks": int(collection.count()),
+            }
+        )
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return len(ids)
 
 
@@ -728,7 +888,7 @@ def ingest_corpus(
 ) -> dict[str, Any]:
     """Ingest or incrementally sync the banking corpus into persistent ChromaDB."""
     target_dir = corpus_dir if corpus_dir is not None else settings.resolve_path(settings.corpus_dir)
-    target_chroma = chroma_path if chroma_path is not None else settings.resolve_path(settings.chroma_path)
+    target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     target_chroma.mkdir(parents=True, exist_ok=True)
 
     chunks = load_and_chunk_corpus(target_dir)
@@ -777,10 +937,16 @@ def ingest_corpus(
             _upsert_in_batches(collection, changed_chunks)
             upserted_count = len(changed_chunks)
 
-    orphans_removed = _cleanup_orphaned_hnsw_dirs(target_chroma)
+    # Release open Chroma mmap handles on full collection reset so Windows can purge old HNSW directories
+    orphans_removed = 0
+    if reset:
+        del collection
+        del client
+        _release_chroma_system(target_chroma)
+        orphans_removed = _cleanup_orphaned_hnsw_dirs(target_chroma)
 
     manifest = {
-        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "collection_name": collection_name,
         "embedding_model": settings.embedding_model,
         "file_hashes": _compute_corpus_file_hashes(target_dir),

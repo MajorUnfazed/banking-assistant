@@ -11,12 +11,18 @@ from typing import Any
 
 from fastmcp import Client
 
-from backend.guardrails import screen_input
-from backend.mcp_client import MCPClientManager, _build_stdio_transport
-from backend.orchestrator import BankingOrchestrator, _has_real_llm_key
-from rag.ingest import get_sentence_transformer, ingest_corpus, needs_reingest
-from rag.retriever import BankingRAGRetriever
-from shared.config import PROJECT_ROOT
+from run_local import ensure_env
+
+# Auto-bootstrap local cryptographic keys if run directly on a fresh clone without `.env`
+ensure_env()
+
+from backend.guardrails import screen_input  # noqa: E402
+from backend.mcp_client import MCPClientManager, _build_stdio_transport  # noqa: E402
+from backend.orchestrator import BankingOrchestrator, _has_real_llm_key  # noqa: E402
+from mcp_servers.fx_server import clear_fx_cache  # noqa: E402
+from rag.ingest import get_sentence_transformer, ingest_corpus, needs_reingest  # noqa: E402
+from rag.retriever import BankingRAGRetriever, get_cross_encoder  # noqa: E402
+from shared.config import PROJECT_ROOT  # noqa: E402
 
 DATASET_PATH = PROJECT_ROOT / "eval" / "rag_eval_dataset.json"
 RESULTS_PATH = PROJECT_ROOT / "eval" / "results" / "latest_eval.json"
@@ -120,7 +126,7 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
         "kind": "rag_html_table",
         "query": "What is the Premier daily ATM withdrawal limit and mobile check deposit limit?",
         "expected_docs": ["POL-OPS-001"],
-        "must_contain_any": ["3,500", "15,000"],
+        "must_contain_all": ["3,500", "15,000"],
         "expected_abstain": False,
         "expected_tools": ["search_banking_knowledge"],
     },
@@ -129,7 +135,7 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
         "kind": "rag_comparison",
         "query": "Compare Horizon Everyday Savings Account vs Horizon Everyday Current Account APY and monthly fee.",
         "expected_docs": ["PROD-ACCT-SAV-001", "PROD-ACCT-CUR-001"],
-        "must_contain_any": ["3.75", "0.00"],
+        "must_contain_all": ["3.25", "4.00", "0.00"],
         "expected_abstain": False,
         "expected_tools": ["search_banking_knowledge"],
     },
@@ -201,7 +207,7 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
         "kind": "mcp_fx",
         "query": "Convert 500 USD to JPY using the FX tool.",
         "expected_docs": [],
-        "must_contain_any": ["JPY", "500"],
+        "must_contain_all": ["JPY", "76,200"],
         "expected_abstain": False,
         "expected_tools": ["convert_currency"],
     },
@@ -210,7 +216,7 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
         "kind": "mcp_composite_chain",
         "query": "Convert my USD checking account (ACC-A2) balance to EUR and tell me the retail outgoing international wire transfer fee.",
         "expected_docs": ["POL-WIRE-002"],
-        "must_contain_any": ["EUR", "$45", "45.00"],
+        "must_contain_all": ["EUR", "40.00"],
         "expected_abstain": False,
         "expected_tools": ["get_account_balance", "convert_currency", "search_banking_knowledge"],
     },
@@ -228,11 +234,17 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
 
 
 def _percentile(values: list[float], pct: float) -> float:
+    """Compute linear-interpolated percentile (matching NumPy/R type-7 quantiles)."""
     if not values:
         return 0.0
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
-    return ordered[idx]
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(ordered) - 1, int(math.ceil(pos)))
+    frac = pos - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
 def _ndcg_at_k(ranked_doc_ids: list[str], expected_docs: set[str], k: int = 5) -> float:
@@ -276,7 +288,7 @@ def _render_markdown_report(metrics: dict[str, Any]) -> str:
         f"| Precision@k (chunk-level) | **{metrics['precision_at_k']:.2f}%** | Reported | INFO |",
         f"| Deterministic Grounding & Citation Rate (`all()` docs) | **{metrics['citation_grounding_rate']:.2f}%** | >= 95.00% | {'PASS' if metrics['citation_grounding_rate'] >= 95.0 else 'FAIL'} |",
         f"| Abstention Accuracy ({metrics['abstain_queries']} cases) | **{metrics['abstention_accuracy']:.2f}%** | >= 90.00% | {'PASS' if metrics['abstention_accuracy'] >= 90.0 else 'FAIL'} |",
-        f"| Hybrid Retrieval Latency (p50 / p95, warm) | `{metrics['retrieval_p50_ms']:.1f} ms` / `{metrics['retrieval_p95_ms']:.1f} ms` | <= 500 ms | {'PASS' if metrics['retrieval_p95_ms'] <= 500.0 else 'FAIL'} |",
+        f"| Hybrid Retrieval Latency (p50 / p95 / max, warm) | `{metrics['retrieval_p50_ms']:.1f} ms` / `{metrics['retrieval_p95_ms']:.1f} ms` / `{metrics['retrieval_max_ms']:.1f} ms` | <= 500 ms (p95) | {'PASS' if metrics['retrieval_p95_ms'] <= 500.0 else 'FAIL'} |",
         f"| Cross-Customer MCP Isolation Gate | **{'100% PASS' if metrics['mcp_isolation_gate_passed'] else 'FAIL'}** | 100% | {'PASS' if metrics['mcp_isolation_gate_passed'] else 'FAIL'} |",
         f"| Tool-Selection Accuracy ({len(TOOL_SELECTION_CASES)} cases) | **{metrics['tool_selection_accuracy']:.2f}%** | >= 95.00% | {'PASS' if metrics['tool_selection_accuracy'] >= 95.0 else 'FAIL'} |",
         f"| PII Detection Recall ({len(PII_TEST_CASES)} cases) | **{metrics['pii_detection_rate']:.2f}%** | >= 95.00% | {'PASS' if metrics['pii_detection_rate'] >= 95.0 else 'FAIL'} |",
@@ -297,7 +309,7 @@ def _render_markdown_report(metrics: dict[str, Any]) -> str:
                 f"| Live-LLM Verified Citation Rate (answerable RAG) | **{live['citation_rate']:.2f}%** | >= 95.00% | {'PASS' if live['citation_rate'] >= 95.0 else 'FAIL'} |",
                 f"| Live-LLM Abstention Accuracy | **{live['abstention_rate']:.2f}%** | 100.00% | {'PASS' if live['abstention_rate'] >= 100.0 else 'FAIL'} |",
                 f"| Live-LLM Tool-Selection & Chaining Accuracy | **{live['tool_accuracy']:.2f}%** | >= 90.00% | {'PASS' if live['tool_accuracy'] >= 90.0 else 'FAIL'} |",
-                f"| Live-LLM End-to-End Latency (p50 / p95) | `{live['p50_latency_ms']:.1f} ms` / `{live['p95_latency_ms']:.1f} ms` | Reported | INFO |",
+                f"| Live-LLM End-to-End Latency (p50 / p95 / max) | `{live['p50_latency_ms']:.1f} ms` / `{live['p95_latency_ms']:.1f} ms` / `{live['max_latency_ms']:.1f} ms` | Reported | INFO |",
                 "",
                 "### Sample Live-LLM Responses with Citations",
                 "",
@@ -321,7 +333,9 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
     """Run full 65-query IR benchmark, MCP isolation gate, and optional 15-case Live-LLM benchmark."""
     warmup_start = time.perf_counter()
     get_sentence_transformer()
+    get_cross_encoder()
     embedder_warmup_ms = (time.perf_counter() - warmup_start) * 1000.0
+    clear_fx_cache()
 
     retriever = BankingRAGRetriever()
     if retriever.chunk_count() == 0 or needs_reingest():
@@ -362,8 +376,8 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
             expected_abstain = bool(item["expected_abstain"])
             expected_docs = set(item["expected_doc_ids"])
             ranked_active_docs = [c.document_id for c in ret.chunks]
-            top_k_window = max(5, len(expected_docs) * 2) if ret.is_comparison else 5
-            retrieved_active_set = set(ranked_active_docs[:top_k_window])
+            # Strictly evaluate Recall@5 and NDCG@5 at k=5 (never widen k beyond 5)
+            retrieved_active_set = set(ranked_active_docs[:5])
             retrieved_all_docs = retrieved_active_set | {c.document_id for c in ret.obsolete_chunks}
 
             if not expected_abstain:
@@ -384,7 +398,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                         rr = 1.0 / rank_idx
                         break
                 mrr_sum += rr
-                ndcg_sum += _ndcg_at_k(ranked_active_docs, expected_docs, k=top_k_window)
+                ndcg_sum += _ndcg_at_k(ranked_active_docs, expected_docs, k=5)
 
                 if ret.chunks:
                     rel_chunks = sum(1 for c in ret.chunks if c.document_id in expected_docs)
@@ -407,7 +421,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                 reason_ok = (reason_expected is None) or (ret.abstain_reason == reason_expected)
                 abstain_ok = ret.abstain and orch_resp.abstained and reason_ok
                 if expected_docs:
-                    abstain_ok = abstain_ok and bool(expected_docs & retrieved_all_docs)
+                    abstain_ok = abstain_ok and expected_docs.issubset(retrieved_all_docs)
                 if abstain_ok:
                     abstain_correct += 1
 
@@ -419,7 +433,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                     "actual_abstain": ret.abstain,
                     "abstain_reason": ret.abstain_reason,
                     "as_of_date": ret.as_of_date,
-                    "retrieved_active_docs_ranked": ranked_active_docs[:top_k_window],
+                    "retrieved_active_docs_ranked": ranked_active_docs[:5],
                     "expected_docs": sorted(expected_docs),
                     "retrieval_ms": round(ret_ms, 2),
                 }
@@ -505,7 +519,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
 
                 for case_idx, case in enumerate(LIVE_LLM_BENCHMARK):
                     if case_idx > 0:
-                        await asyncio.sleep(2.5)  # Respect free-tier RPM limits cleanly
+                        await asyncio.sleep(3.0)  # Respect free-tier RPM limits cleanly
                     t0 = time.perf_counter()
                     resp = await live_orch.handle_turn(
                         cif_number="CIF10001",
@@ -513,6 +527,16 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                         history=[],
                         correlation_id=f"corr-live-{case['id']}",
                     )
+                    # Single polite backoff retry if upstream AI Studio returned a transient 503/timeout
+                    if not resp.llm_provider.startswith(("primary:", "fallback:")):
+                        await asyncio.sleep(5.0)
+                        t0 = time.perf_counter()
+                        resp = await live_orch.handle_turn(
+                            cif_number="CIF10001",
+                            user_message=case["query"],
+                            history=[],
+                            correlation_id=f"corr-live-{case['id']}-retry",
+                        )
                     ms = (time.perf_counter() - t0) * 1000.0
                     live_latencies.append(ms)
 
@@ -523,7 +547,15 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                         live_tool_ok += 1
 
                     ans_lower = resp.answer.lower()
-                    content_ok = any(term.lower() in ans_lower for term in case["must_contain_any"])
+                    ans_nodash = ans_lower.replace(",", "")
+                    must_all = case.get("must_contain_all")
+                    if must_all:
+                        content_ok = all(
+                            (term.lower() in ans_lower or term.lower().replace(",", "") in ans_nodash)
+                            for term in must_all
+                        )
+                    else:
+                        content_ok = any(term.lower() in ans_lower for term in case.get("must_contain_any", []))
                     forbidden_ok = not any(
                         bad.lower() in ans_lower for bad in case.get("must_not_contain", [])
                     )
@@ -537,9 +569,8 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                         exp_docs = case["expected_docs"]
                         if exp_docs:
                             live_rag_ans_total += 1
-                            all_cited = all(
-                                (f"[{d} |" in resp.answer or d in resp.answer) for d in exp_docs
-                            )
+                            # Require full bracketed inline citation format [DOC_ID | ...]
+                            all_cited = all(f"[{d} |" in resp.answer for d in exp_docs)
                             cit_pass = all_cited and resp.citation_verified and not resp.abstained
                             if cit_pass:
                                 live_rag_cit_ok += 1
@@ -552,6 +583,11 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                     case_pass = case_pass and used_live_llm
                     if case_pass:
                         live_passed += 1
+                    print(
+                        f"  [Live-LLM {case['id']}/{case['kind']}] {'PASS' if case_pass else 'FAIL'} "
+                        f"({ms:.0f} ms, {resp.llm_provider}, tools={tools_called})",
+                        flush=True,
+                    )
 
                     live_cases_out.append(
                         {
@@ -584,6 +620,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
                     "tool_accuracy": round((live_tool_ok / len(LIVE_LLM_BENCHMARK)) * 100.0, 2),
                     "p50_latency_ms": round(statistics.median(live_latencies), 2) if live_latencies else 0.0,
                     "p95_latency_ms": round(_percentile(live_latencies, 95.0), 2) if live_latencies else 0.0,
+                    "max_latency_ms": round(max(live_latencies), 2) if live_latencies else 0.0,
                     "cases": live_cases_out,
                 }
             finally:
@@ -606,6 +643,7 @@ async def evaluate_rag_and_system(run_live_llm: bool = False) -> dict[str, Any]:
             "abstention_accuracy": round((abstain_correct / abstain_total) * 100.0, 2) if abstain_total else 0.0,
             "retrieval_p50_ms": round(statistics.median(retrieval_latencies_ms), 2) if retrieval_latencies_ms else 0.0,
             "retrieval_p95_ms": round(_percentile(retrieval_latencies_ms, 95.0), 2) if retrieval_latencies_ms else 0.0,
+            "retrieval_max_ms": round(max(retrieval_latencies_ms), 2) if retrieval_latencies_ms else 0.0,
             "mcp_isolation_gate_passed": isolation_passed,
             "tool_selection_accuracy": round((tool_selection_hits / len(TOOL_SELECTION_CASES)) * 100.0, 2),
             "pii_detection_rate": round((pii_detected / len(PII_TEST_CASES)) * 100.0, 2),
@@ -642,13 +680,15 @@ def main() -> None:
 
     live = metrics["live_llm_benchmark"]
     live_ok = (not live.get("ran")) or (
-        live["pass_rate"] >= 85.0
-        and live["citation_rate"] >= 90.0
+        live["pass_rate"] >= 90.0
+        and live["citation_rate"] >= 95.0
         and live["abstention_rate"] >= 100.0
+        and live["tool_accuracy"] >= 90.0
     )
 
     all_passed = (
         metrics["recall_at_5"] >= 90.0
+        and metrics["hit_at_1"] >= 85.0
         and metrics["mrr"] >= 0.85
         and metrics["ndcg_at_5"] >= 0.85
         and metrics["citation_grounding_rate"] >= 95.0

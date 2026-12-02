@@ -54,11 +54,19 @@ BANKING_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_NO_PLURAL_STRIP_4 = frozenset({"this", "does", "news", "visa", "bias", "axis", "plus", "less", "pass", "loss", "mass", "boss"})
+_SHORT_PLURAL_MAP: dict[str, str] = {"cds": "cd", "fds": "fd"}
 
 
 def stem_token(token: str) -> str:
     """Apply conservative English suffix normalization while preserving banking acronyms."""
-    if len(token) <= 4 or token.isdigit():
+    if token in _SHORT_PLURAL_MAP:
+        return _SHORT_PLURAL_MAP[token]
+    if len(token) <= 3 or token.isdigit() or token == "overseas":
+        return token
+    if len(token) == 4:
+        if token.endswith("s") and not token.endswith(("ss", "us", "is")) and token not in _NO_PLURAL_STRIP_4:
+            return token[:-1]
         return token
     if token.endswith("ies") and len(token) > 5:
         return token[:-3] + "y"
@@ -68,18 +76,20 @@ def stem_token(token: str) -> str:
         return token[:-2]
     if token.endswith("es") and len(token) > 5 and token[-3] in "sxzho":
         return token[:-2]
-    if token.endswith("s") and not token.endswith("ss") and len(token) > 4:
+    if token.endswith("s") and not token.endswith(("ss", "us", "is")) and len(token) > 4:
         return token[:-1]
     return token
 
 
+def _raw_content_tokens(text: str) -> list[str]:
+    """Extract lowercase non-stopword tokens before stemming."""
+    return [tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) > 1 and tok not in STOPWORDS]
+
+
 def tokenize_text(text: str, *, expand_synonyms: bool = False) -> list[str]:
     """Tokenize and normalize text into BM25 terms with optional banking synonym expansion."""
-    raw_tokens = _TOKEN_RE.findall(text.lower())
     out: list[str] = []
-    for tok in raw_tokens:
-        if len(tok) <= 1 or tok in STOPWORDS:
-            continue
+    for tok in _raw_content_tokens(text):
         stemmed = stem_token(tok)
         out.append(stemmed)
         if expand_synonyms:
@@ -133,18 +143,19 @@ class BM25Index:
         """Return `(doc_id, bm25_score, query_term_coverage)` sorted descending by BM25 score."""
         if self._doc_count == 0:
             return []
-        raw_base_terms = list(dict.fromkeys(tokenize_text(query, expand_synonyms=False)))
+        raw_tokens = list(dict.fromkeys(_raw_content_tokens(query)))
         q_terms = tokenize_text(query, expand_synonyms=True)
-        if not q_terms:
+        if not q_terms or not raw_tokens:
             return []
 
         unique_q = list(dict.fromkeys(q_terms))
-        base_count = max(1, len(raw_base_terms))
-        # Map each base query token to itself + any banking synonyms so coverage counts synonym hits fairly
+        base_count = max(1, len(raw_tokens))
+        # Map each raw query token to its stem + any banking synonyms (checked against BOTH raw and stemmed keys)
         term_groups: list[set[str]] = []
-        for base_tok in raw_base_terms:
-            group = {base_tok}
-            syns = BANKING_SYNONYMS.get(base_tok)
+        for raw_tok in raw_tokens:
+            stemmed = stem_token(raw_tok)
+            group = {stemmed}
+            syns = BANKING_SYNONYMS.get(raw_tok) or BANKING_SYNONYMS.get(stemmed)
             if syns:
                 group.update(stem_token(s) for s in syns)
             term_groups.append(group)

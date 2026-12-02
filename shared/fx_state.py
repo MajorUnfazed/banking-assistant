@@ -7,11 +7,15 @@ from pathlib import Path
 from shared.config import settings
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def env_bool(name: str, default: bool) -> bool:
+    """Parse a boolean environment variable with fallback default."""
     raw = os.environ.get(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+_env_bool = env_bool
 
 
 def _get_state_path(state_path: Path | None = None) -> Path:

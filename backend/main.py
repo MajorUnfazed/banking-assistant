@@ -2,6 +2,8 @@
 
 import asyncio
 import hmac
+import os
+import re
 import time
 import uuid
 from collections import defaultdict, deque
@@ -53,7 +55,9 @@ from shared.security import (
 logger = get_logger("banking_api")
 
 _LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
+_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS = 25
 _LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 def create_app(
@@ -66,6 +70,7 @@ def create_app(
     mcp_mgr = mcp_client or MCPClientManager()
     rag_retriever = retriever
     login_failures: dict[str, deque[float]] = defaultdict(deque)
+    ip_login_failures: dict[str, deque[float]] = defaultdict(deque)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -113,18 +118,24 @@ def create_app(
     async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         logger.error("Unhandled exception on %s %s: %s", request.method, request.url.path, exc)
+        resp_headers: dict[str, str] = {"X-Correlation-ID": cid}
+        origin = request.headers.get("origin", "")
+        if origin and origin in settings.get_cors_origins_list():
+            resp_headers["Access-Control-Allow-Origin"] = origin
+            resp_headers["Access-Control-Allow-Credentials"] = "true"
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
                 "detail": "An internal server error occurred. Please retry or contact support.",
                 "correlation_id": cid,
             },
-            headers={"X-Correlation-ID": cid},
+            headers=resp_headers,
         )
 
     @app.middleware("http")
     async def attach_correlation_id(request: Request, call_next: Any) -> Any:
-        cid = request.headers.get("x-correlation-id") or f"corr-{uuid.uuid4().hex[:12]}"
+        raw_cid = (request.headers.get("x-correlation-id") or "").strip()
+        cid = raw_cid if _CORRELATION_ID_RE.match(raw_cid) else f"corr-{uuid.uuid4().hex[:12]}"
         token = correlation_id_var.set(cid)
         request.state.correlation_id = cid
         try:
@@ -159,19 +170,44 @@ def create_app(
         auth: tuple[str, str] = Depends(require_auth),
         x_admin_key: str | None = Header(default=None),
     ) -> tuple[str, str]:
-        """Require authenticated session; also enforce X-Admin-Key when ADMIN_API_KEY is configured."""
-        configured_key = (settings.admin_api_key or "").strip()
-        if configured_key:
-            provided = (x_admin_key or "").strip()
-            if not provided or not hmac.compare_digest(provided, configured_key):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin privileges required for FX simulation controls.",
-                )
+        """Fail-closed admin guard: require valid Bearer JWT AND configured X-Admin-Key header."""
+        configured_key = (os.environ.get("ADMIN_API_KEY") or settings.admin_api_key or "").strip()
+        if not configured_key:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin FX simulation controls are disabled until ADMIN_API_KEY is configured.",
+            )
+        provided = (x_admin_key or "").strip()
+        if not provided or not hmac.compare_digest(provided, configured_key):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin privileges (valid X-Admin-Key) required for FX simulation controls.",
+            )
         return auth
 
-    def _check_login_rate_limit(bucket_key: str) -> None:
+    def _evict_stale_buckets(store: dict[str, deque[float]], now: float) -> None:
+        if len(store) <= 512:
+            return
+        stale_keys = [
+            k for k, dq in store.items() if not dq or (now - dq[-1]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS
+        ]
+        for k in stale_keys:
+            store.pop(k, None)
+
+    def _check_login_rate_limit(client_host: str, bucket_key: str) -> None:
         now = time.monotonic()
+        _evict_stale_buckets(login_failures, now)
+        _evict_stale_buckets(ip_login_failures, now)
+
+        ip_attempts = ip_login_failures[client_host]
+        while ip_attempts and (now - ip_attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+            ip_attempts.popleft()
+        if len(ip_attempts) >= _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts from this network. Please wait 60 seconds and try again.",
+            )
+
         attempts = login_failures[bucket_key]
         while attempts and (now - attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
             attempts.popleft()
@@ -206,11 +242,13 @@ def create_app(
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         client_host = request.client.host if request.client else "local"
         bucket_key = f"{client_host}:{(body.identifier or '').strip().lower()}"
-        _check_login_rate_limit(bucket_key)
+        _check_login_rate_limit(client_host, bucket_key)
 
-        customer = authenticate_customer(body.identifier or "", body.password)
+        customer = await asyncio.to_thread(authenticate_customer, body.identifier or "", body.password)
         if customer is None:
-            login_failures[bucket_key].append(time.monotonic())
+            now_fail = time.monotonic()
+            login_failures[bucket_key].append(now_fail)
+            ip_login_failures[client_host].append(now_fail)
             log_audit_event(
                 correlation_id=cid,
                 cif_number=body.identifier,
@@ -350,7 +388,11 @@ def create_app(
         cards = get_customer_cards(cif)
         customer_context = {
             "segment": profile["segment"],
-            "card_tiers": [f"{c['card_tier']} {c['card_type']}" for c in cards],
+            "card_tiers": [
+                f"{c['card_tier']} {c['card_type']}"
+                for c in cards
+                if str(c.get("status", "ACTIVE")).upper() == "ACTIVE"
+            ],
         }
 
         orchestrator: BankingOrchestrator = app.state.orchestrator
@@ -380,6 +422,8 @@ def create_app(
             notices.append("Cross-customer identifier redacted by output safety filter.")
         if "HALLUCINATED_CITATION_STRIPPED" in all_flags:
             notices.append("Unverified citation tag stripped by programmatic citation checker.")
+        if "UNVERIFIED_NUMERIC_CLAIM" in all_flags:
+            notices.append("One or more numeric figures could not be matched verbatim against retrieved sources.")
         guardrail_notice = " ".join(notices) if notices else None
 
         elapsed = (time.perf_counter() - started) * 1000.0

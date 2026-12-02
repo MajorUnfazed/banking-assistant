@@ -41,56 +41,56 @@ mcp = FastMCP(
 
 
 class AccountBalanceItem(BaseModel):
-    account_id: str
-    masked_account_number: str
-    account_type: str
-    currency: str
-    balance: str
-    status: str
+    account_id: str = Field(description="Internal sandbox account identifier (e.g. ACC-A1).")
+    masked_account_number: str = Field(description="Masked account number (ACCT-****-XXXX).")
+    account_type: str = Field(description="Account type (SAVINGS, CURRENT, FIXED_DEPOSIT).")
+    currency: str = Field(description="3-letter ISO-4217 account currency code.")
+    balance: str = Field(description="Decimal balance formatted to 2 decimal places.")
+    status: str = Field(description="Account status (ACTIVE or FROZEN).")
 
 
 class AccountBalanceOutput(BaseModel):
-    accounts: list[AccountBalanceItem]
-    as_of: str
-    source: str
+    accounts: list[AccountBalanceItem] = Field(description="Authenticated customer's non-closed accounts.")
+    as_of: str = Field(description="UTC ISO-8601 ledger query timestamp.")
+    source: str = Field(description="Read-only ledger data source label.")
 
 
 class TransactionItem(BaseModel):
-    transaction_id: str
-    account_id: str
-    masked_account_number: str
-    amount: str
-    currency: str
-    tx_type: str
-    category: str
-    merchant: str
-    status: str
-    created_at: str
+    transaction_id: str = Field(description="Unique transaction identifier (e.g. TXN-9001).")
+    account_id: str = Field(description="Owning account identifier.")
+    masked_account_number: str = Field(description="Masked owning account number.")
+    amount: str = Field(description="Transaction amount formatted to 2 decimal places.")
+    currency: str = Field(description="3-letter ISO-4217 transaction currency.")
+    tx_type: str = Field(description="Transaction direction (DEBIT or CREDIT).")
+    category: str = Field(description="Merchant/ledger category.")
+    merchant: str = Field(description="Merchant or counterparty name.")
+    status: str = Field(description="Settlement status (COMPLETED, PENDING, or FAILED).")
+    created_at: str = Field(description="UTC ISO-8601 transaction timestamp.")
 
 
 class RecentTransactionsOutput(BaseModel):
-    transactions: list[TransactionItem]
-    count: int
-    total_matching: int
-    offset: int
-    limit: int
-    as_of: str
+    transactions: list[TransactionItem] = Field(description="Page of matching transactions sorted newest-first.")
+    count: int = Field(description="Number of transactions returned in this page.")
+    total_matching: int = Field(description="Total matching transactions across all pages.")
+    offset: int = Field(description="Pagination offset applied.")
+    limit: int = Field(description="Maximum page size applied.")
+    as_of: str = Field(description="UTC ISO-8601 ledger query timestamp.")
 
 
 class CustomerCardItem(BaseModel):
-    card_id: str
-    card_type: str
-    card_tier: str
-    card_last4: str
-    masked_card_number: str
-    credit_limit: str | None
-    status: str
+    card_id: str = Field(description="Internal sandbox card identifier.")
+    card_type: str = Field(description="Card product type (DEBIT or CREDIT).")
+    card_tier: str = Field(description="Card tier label (e.g. Classic, Gold, Platinum, Premier Rewards).")
+    card_last4: str = Field(description="Last 4 digits of card number.")
+    masked_card_number: str = Field(description="PCI-masked card number (****-****-****-XXXX).")
+    credit_limit: str | None = Field(description="Credit limit for CREDIT cards, or null for DEBIT cards.")
+    status: str = Field(description="Card status (ACTIVE, FROZEN, or CLOSED).")
 
 
 class CustomerCardsOutput(BaseModel):
-    cards: list[CustomerCardItem]
-    count: int
-    as_of: str
+    cards: list[CustomerCardItem] = Field(description="Authenticated customer's masked card summaries.")
+    count: int = Field(description="Total number of cards returned.")
+    as_of: str = Field(description="UTC ISO-8601 ledger query timestamp.")
 
 
 def _get_db_path() -> Path:
@@ -220,7 +220,7 @@ def get_account_balance(
                     """
                     SELECT account_id, account_number, account_type, currency, balance, status
                     FROM accounts
-                    WHERE cif_number = ? AND account_id = ?
+                    WHERE cif_number = ? AND account_id = ? AND status != 'CLOSED'
                     """,
                     (verified_cif, cleaned_id),
                 ).fetchall()
@@ -277,6 +277,19 @@ def get_account_balance(
             as_of=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             source="Horizon Sandbox Core Ledger (Read-Only)",
         )
+    except ToolError as exc:
+        if not str(exc).startswith(UNIFORM_ACCESS_ERROR):
+            log_mcp_audit_event(
+                server="account",
+                tool_name="get_account_balance",
+                trace_id=trace_id,
+                cif_number=verified_cif,
+                status="error",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                error_code=str(exc).split(":", 1)[0].strip(),
+                metadata={"account_id": str(account_id) if account_id is not None else None},
+            )
+        raise
     finally:
         correlation_id_var.reset(token)
 
@@ -290,11 +303,11 @@ def get_recent_transactions(
     ] = None,
     limit: Annotated[
         int,
-        Field(default=10, description="Maximum number of transactions to return (integer between 1 and 50)."),
+        Field(default=10, ge=1, le=50, description="Maximum number of transactions to return (integer between 1 and 50)."),
     ] = 10,
     offset: Annotated[
         int,
-        Field(default=0, description="Pagination offset (integer >= 0)."),
+        Field(default=0, ge=0, le=500, description="Pagination offset (integer between 0 and 500)."),
     ] = 0,
     start_date: Annotated[
         str | None,
@@ -373,8 +386,15 @@ def get_recent_transactions(
                 where_clauses.append("t.status = ?")
                 params.append(status)
             if merchant_query and merchant_query.strip():
-                where_clauses.append("LOWER(t.merchant) LIKE ?")
-                params.append(f"%{merchant_query.strip().lower()}%")
+                escaped_merchant = (
+                    merchant_query.strip()
+                    .lower()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                where_clauses.append("LOWER(t.merchant) LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped_merchant}%")
 
             where_sql = " AND ".join(where_clauses)
 
@@ -439,6 +459,19 @@ def get_recent_transactions(
             limit=limit,
             as_of=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
+    except ToolError as exc:
+        if not str(exc).startswith(UNIFORM_ACCESS_ERROR):
+            log_mcp_audit_event(
+                server="account",
+                tool_name="get_recent_transactions",
+                trace_id=trace_id,
+                cif_number=verified_cif,
+                status="error",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                error_code=str(exc).split(":", 1)[0].strip(),
+                metadata={"limit": limit, "offset": offset},
+            )
+        raise
     finally:
         correlation_id_var.reset(token)
 
@@ -512,6 +545,19 @@ def check_transaction_status(
             status=row["status"],
             created_at=row["created_at"],
         )
+    except ToolError as exc:
+        if not str(exc).startswith(UNIFORM_ACCESS_ERROR):
+            log_mcp_audit_event(
+                server="account",
+                tool_name="check_transaction_status",
+                trace_id=trace_id,
+                cif_number=verified_cif,
+                status="error",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                error_code=str(exc).split(":", 1)[0].strip(),
+                metadata={"transaction_id": str(transaction_id)},
+            )
+        raise
     finally:
         correlation_id_var.reset(token)
 
@@ -583,6 +629,19 @@ def get_customer_cards(
             count=len(cards),
             as_of=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
+    except ToolError as exc:
+        if not str(exc).startswith(UNIFORM_ACCESS_ERROR):
+            log_mcp_audit_event(
+                server="account",
+                tool_name="get_customer_cards",
+                trace_id=trace_id,
+                cif_number=verified_cif,
+                status="error",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                error_code=str(exc).split(":", 1)[0].strip(),
+                metadata={"card_type": str(card_type) if card_type is not None else None},
+            )
+        raise
     finally:
         correlation_id_var.reset(token)
 

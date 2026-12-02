@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import os
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -39,8 +40,13 @@ class Settings(BaseSettings):
     corpus_dir: str = "data/corpus"
     audit_log_path: str = "logs/audit.jsonl"
     mcp_audit_log_path: str = "logs/mcp_audit.jsonl"
+    mcp_stderr_dir: str = "logs"
     fx_state_path: str = "data/fx_runtime_state.json"
     embedding_model: str = "all-MiniLM-L6-v2"
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    rag_reranker_enabled: bool = True
+    rag_reranker_min_logit: float = -3.5
+    rag_reference_date: str = "2026-12-02"
 
     jwt_secret: str
     mcp_jwt_secret: str | None = None
@@ -62,7 +68,7 @@ class Settings(BaseSettings):
     fx_live_api_enabled: bool = True
     fx_api_url: str = "https://api.frankfurter.dev/v1/latest"
     fx_api_timeout_seconds: float = Field(default=3.0, gt=0.0)
-    fx_cache_ttl_seconds: int = Field(default=300, ge=1)
+    fx_cache_ttl_seconds: int = Field(default=300, ge=0)
     fx_simulate_stale: bool = False
     fx_simulate_outage: bool = False
 
@@ -97,6 +103,30 @@ class Settings(BaseSettings):
         cleaned = value.strip()
         if len(cleaned) < 32 or _is_placeholder(cleaned):
             raise ValueError("MCP_JWT_SECRET must be at least 32 characters and not a placeholder value.")
+        return cleaned
+
+    @field_validator("admin_api_key")
+    @classmethod
+    def validate_admin_api_key(cls, value: str | None) -> str | None:
+        """Allow unset ADMIN_API_KEY (admin endpoints fail closed), else enforce >=16 non-placeholder chars."""
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if len(cleaned) < 16 or _is_placeholder(cleaned):
+            raise ValueError("ADMIN_API_KEY must be at least 16 characters and not a placeholder value.")
+        return cleaned
+
+    @field_validator("rag_reference_date")
+    @classmethod
+    def validate_rag_reference_date(cls, value: str) -> str:
+        """Accept 'today' or a valid YYYY-MM-DD ISO date string for deterministic temporal evaluation."""
+        cleaned = value.strip()
+        if cleaned.lower() == "today":
+            return "today"
+        try:
+            date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValueError("RAG_REFERENCE_DATE must be 'today' or an ISO YYYY-MM-DD date.") from exc
         return cleaned
 
     @field_validator("card_encryption_key")
@@ -134,6 +164,28 @@ class Settings(BaseSettings):
         """Return effective SQLite database path honoring dynamic DATABASE_PATH env overrides."""
         override = os.environ.get("DATABASE_PATH")
         return self.resolve_path(override or self.database_path)
+
+    def get_chroma_path(self) -> Path:
+        """Return effective ChromaDB directory honoring dynamic CHROMA_PATH env overrides."""
+        override = os.environ.get("CHROMA_PATH")
+        return self.resolve_path(override or self.chroma_path)
+
+    def get_mcp_stderr_path(self, server: Literal["fx", "account"]) -> Path:
+        """Return per-server MCP stderr log path honoring dynamic MCP_STDERR_DIR env overrides."""
+        override = os.environ.get("MCP_STDERR_DIR")
+        base_dir = self.resolve_path(override or self.mcp_stderr_dir)
+        return base_dir / f"mcp_{server}_stderr.log"
+
+    def get_reference_date(self) -> date:
+        """Return the effective current reference date for temporal RAG evaluation.
+
+        Defaults to the deterministic sandbox date (`2026-12-02`) so corpora and tests remain
+        reproducible across wall-clock drift; set `RAG_REFERENCE_DATE=today` for live system dates.
+        """
+        raw = os.environ.get("RAG_REFERENCE_DATE", self.rag_reference_date).strip()
+        if not raw or raw.lower() == "today":
+            return date.today()
+        return date.fromisoformat(raw)
 
     def get_cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""

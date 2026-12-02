@@ -30,7 +30,7 @@ _fernet: Fernet | None = None
 _fernet_cache_key: str | None = None
 _fernet_lock = threading.Lock()
 
-_revoked_tokens: set[str] = set()
+_revoked_tokens: dict[str, float] = {}
 _revocation_lock = threading.Lock()
 _mcp_audit_lock = threading.Lock()
 
@@ -259,6 +259,13 @@ def _ensure_revoked_table(conn: sqlite3.Connection) -> None:
     )
 
 
+def _prune_revoked_cache_locked(now_ts: float) -> None:
+    """Evict expired entries from the in-memory revocation cache to bound memory usage."""
+    expired = [fp for fp, exp_ts in _revoked_tokens.items() if exp_ts + 60.0 < now_ts]
+    for fp in expired:
+        _revoked_tokens.pop(fp, None)
+
+
 def revoke_token(
     token: str,
     expires_at: str | None = None,
@@ -266,10 +273,8 @@ def revoke_token(
 ) -> None:
     """Revoke a JWT both in-memory and in SQLite for cross-process visibility."""
     fp = _token_fingerprint(token)
-    with _revocation_lock:
-        _revoked_tokens.add(fp)
-
     now = datetime.now(UTC)
+    exp_dt: datetime
     if expires_at is None:
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
@@ -281,6 +286,15 @@ def revoke_token(
         except jwt.PyJWTError:
             exp_dt = now + timedelta(hours=2)
         expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        try:
+            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            exp_dt = now + timedelta(hours=2)
+
+    with _revocation_lock:
+        _prune_revoked_cache_locked(now.timestamp())
+        _revoked_tokens[fp] = exp_dt.timestamp()
 
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     target_db = _resolve_revocation_db(db_path)
@@ -301,15 +315,16 @@ def revoke_token(
             conn.commit()
         finally:
             conn.close()
-    except sqlite3.Error:
-        # In-memory revocation remains active even if DB is unavailable
-        pass
+    except sqlite3.Error as exc:
+        get_logger("horizon.security").warning("Failed to persist token revocation to SQLite: %s", exc)
 
 
 def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
-    """Check both process-local cache and persisted SQLite revocation store (read-only safe)."""
+    """Check both process-local cache and persisted SQLite revocation store (fail-closed on DB error)."""
     fp = _token_fingerprint(token)
+    now_ts = datetime.now(UTC).timestamp()
     with _revocation_lock:
+        _prune_revoked_cache_locked(now_ts)
         if fp in _revoked_tokens:
             return True
 
@@ -325,12 +340,19 @@ def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
                 (fp,),
             ).fetchone()
             return row is not None
-        except sqlite3.Error:
-            return False
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False
+            get_logger("horizon.security").warning("Revocation DB query failed (fail-closed): %s", exc)
+            return True
+        except sqlite3.Error as exc:
+            get_logger("horizon.security").warning("Revocation DB error (fail-closed): %s", exc)
+            return True
         finally:
             conn.close()
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as exc:
+        get_logger("horizon.security").warning("Revocation DB connection failed (fail-closed): %s", exc)
+        return True
 
 
 def clear_revoked_tokens_cache() -> None:
