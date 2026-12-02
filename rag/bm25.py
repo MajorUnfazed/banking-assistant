@@ -27,6 +27,7 @@ BANKING_SYNONYMS: dict[str, tuple[str, ...]] = {
     "charges": ("dispute", "chargeback", "fee"),
     "dispute": ("chargeback", "unauthorized", "billing"),
     "inactive": ("dormant", "dormancy", "inactivity"),
+    "inactivity": ("inactive", "dormant", "dormancy"),
     "unused": ("dormant", "dormancy", "inactivity"),
     "dormant": ("inactive", "dormancy", "inactivity"),
     "break": ("early", "withdrawal", "premature", "penalty"),

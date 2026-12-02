@@ -602,3 +602,48 @@ async def test_partial_discovery_recovers_dropped_server_tools() -> None:
         assert orch._partial_discovery is False
     finally:
         await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_mcp_validation_error_on_limit_prompt_not_clobbered_by_forced_rag() -> None:
+    """When Account MCP returns INVALID_PARAMS on 'limit 100', orchestrator MUST NOT trigger RAG_VERIFICATION_FORCED."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_txns",
+                    "get_recent_transactions",
+                    json.dumps({"limit": 100}),
+                )
+            ]
+        )
+        step2 = _make_completion(
+            content="The maximum limit for recent transactions is 50 per request. Please specify a limit between 1 and 50."
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Show my recent transactions with limit 100",
+                history=[],
+                correlation_id="corr-llm-mcp-err-noclbr",
+            )
+
+        assert "RAG_VERIFICATION_FORCED" not in res.guardrail_flags
+        assert "HARD_ABSTENTION_ENFORCED" not in res.guardrail_flags
+        assert res.abstained is False
+        assert "50" in res.answer
+    finally:
+        await mcp_mgr.close()

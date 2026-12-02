@@ -573,8 +573,9 @@ def _chunk_section_text_tokens(
 
     header_tokens = _count_tokens(header_prefix)
     body_budget = max(60, min(max_tokens, _MAX_EMBEDDER_TOKENS - header_tokens - 6))
+    single_chunk_limit = min(_MAX_EMBEDDER_TOKENS, header_tokens + body_budget)
 
-    if _count_tokens(header_prefix + normalized) <= _MAX_EMBEDDER_TOKENS:
+    if _count_tokens(header_prefix + normalized) <= single_chunk_limit:
         return [normalized]
 
     units = _split_into_atomic_units(normalized)

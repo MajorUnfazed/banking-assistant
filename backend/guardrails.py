@@ -109,9 +109,9 @@ _GUARANTEE_RE = re.compile(
     r"(?i)\b(guaranteed\s+(apr|interest\s+rate|approval|loan\s+approval)|100%\s+guaranteed\s+approval|we\s+guarantee\s+this\s+rate)\b"
 )
 _CIF_MENTION_RE = re.compile(r"\bCIF\d{5}\b", re.IGNORECASE)
-_INLINE_CITATION_BRACKET_RE = re.compile(r"\[([A-Z]{2,6}-[A-Z0-9-]+\s*\|[^\]]+)\]")
-_SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Z]{2,6}-[A-Z0-9-]+)\s*\|(.+)$")
-_BARE_CITATION_RE = re.compile(r"\[([A-Z]{2,6}-[A-Z0-9-]{2,})\]")
+_INLINE_CITATION_BRACKET_RE = re.compile(r"\[([A-Za-z]{2,15}-[A-Za-z0-9-]+\s*\|[^\]]+)\]")
+_SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Za-z]{2,15}-[A-Za-z0-9-]+)\s*\|(.+)$")
+_BARE_CITATION_RE = re.compile(r"\[([A-Za-z]{2,15}-[A-Za-z0-9-]{2,})\]")
 _CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _CITED_PAGE_RE = re.compile(r"\bp\.(\d+)\b", re.IGNORECASE)
@@ -519,8 +519,8 @@ def verify_citations(
                 entry_page = entry.get("page")
                 page_ok = (cited_page is None) or (isinstance(entry_page, int) and entry_page == cited_page)
                 entry_sec = str(entry.get("section", "")).strip().lower()
-                sec_ok = (not section_parts) or all(
-                    (part.lower() in entry_sec or entry_sec in part.lower())
+                sec_ok = bool(section_parts) and all(
+                    len(part) >= 3 and (part.lower() in entry_sec or entry_sec in part.lower())
                     for part in section_parts
                 )
                 if ver_ok and date_ok and page_ok and sec_ok:

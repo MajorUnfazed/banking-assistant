@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import chromadb
 import numpy as np
 
-from rag.bm25 import BANKING_SYNONYMS, BM25Index, stem_token
+from rag.bm25 import BM25Index, stem_token
 from rag.grounding import (
     _WORD_RE,
     check_corpus_entity_grounding,
@@ -84,7 +84,7 @@ _DENSE_QUERY_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b([6-9]\d)\s*[- ]?year[- ]?old\b"), "senior citizen"),
     (re.compile(r"(?i)\b(unused|inactive|(?:haven'?t|not)\s+(?:used|touched|accessed))\b.*\baccount\b"), "dormant account dormancy inactivity"),
     (re.compile(r"(?i)\b(dispute|fraudulent|unauthorized)\b.*\b(charge|purchase|transaction)\b"), "dispute chargeback unauthorized transaction"),
-    (re.compile(r"(?i)(?:\b(late|missed|overdue)\b.*\b(pay|payment|bill|card|emi)\b|\b(pay|payment|bill|card|emi)\b.*\b(late|missed|overdue)\b)"), "late payment fee penalty grace period"),
+    (re.compile(r"(?i)(?:\b(late|miss(?:ed)?|overdue)\b.*\b(pay|payment|bill|card|emi)\b|\b(pay|payment|bill|card|emi)\b.*\b(late|miss(?:ed)?|overdue)\b)"), "late payment fee penalty grace period"),
     (re.compile(r"(?i)\b(women|female)\b.*\b(loan|education|discount|concession)\b"), "female student concession education loan"),
     (re.compile(r"(?i)\b(travel(?:l?ing)?|abroad|overseas)\b.*\b(card|notify|notice|use)\b"), "travel notice card abroad foreign transaction"),
     (re.compile(r"(?i)\bfdic\b"), "deposit insurance policy coverage limit"),
@@ -360,7 +360,8 @@ class BankingRAGRetriever:
         return curr
 
     def _build_alias_vocab(self, eligible_vocab: set[str]) -> set[str]:
-        """Collect single-word aliases from active corpus products & banking synonyms for entity grounding."""
+        """Collect single-word aliases strictly from active corpus product aliases (never expired-only synonyms)."""
+        _ = eligible_vocab
         aliases: set[str] = set()
         for prod, prod_aliases in _PRODUCT_ALIASES.items():
             if prod not in self._corpus_products:
@@ -370,10 +371,6 @@ class BankingRAGRetriever:
                 if len(toks) == 1:
                     aliases.add(toks[0])
                     aliases.add(stem_token(toks[0]))
-        for key, targets in BANKING_SYNONYMS.items():
-            if any(t in eligible_vocab or stem_token(t) in eligible_vocab for t in targets):
-                aliases.add(key)
-                aliases.add(stem_token(key))
         return aliases
 
     def _query_chroma_dense(
@@ -975,8 +972,12 @@ class BankingRAGRetriever:
         cat_filter = category.strip().lower() if category else None
         chroma_where = {"product_category": cat_filter} if cat_filter else None
         mentioned_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", query)]
+        has_explicit_version_ref = bool(re.search(r"(?i)\bv\d+(?:\.\d+)?\b", query))
+        # Only cap UPCOMING versions on year-bounded diffs (e.g. "2024 to 2026"); allow explicit "v2.0 to v3.0" diffs
         max_version_diff_year = (
-            (max(mentioned_years) if mentioned_years else today.year) if is_version_diff else None
+            max(mentioned_years)
+            if (is_version_diff and mentioned_years)
+            else (today.year if (is_version_diff and not has_explicit_version_ref) else None)
         )
 
         eligible_ids, inactive_ids, rolled_by_prod = self._partition_temporal_ids(

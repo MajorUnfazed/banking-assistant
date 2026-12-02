@@ -459,6 +459,10 @@ async def _handle_account_intent(
             txn_args["status"] = "PENDING"
         elif "failed" in msg_lower:
             txn_args["status"] = "FAILED"
+        if "debit" in msg_lower and "credit" not in msg_lower:
+            txn_args["tx_type"] = "DEBIT"
+        elif "credit" in msg_lower and "debit" not in msg_lower:
+            txn_args["tx_type"] = "CREDIT"
         res, _ = await run_mcp_fn("get_recent_transactions", txn_args, cif_number, correlation_id, tool_events)
         if not res.ok or res.data is None:
             return format_account_error(res, "transactions"), citations, tool_events, False, flags

@@ -15,6 +15,7 @@ Usage:
 import argparse
 import asyncio
 import os
+import sqlite3
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -115,36 +116,56 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                 ]
             )
 
+            def _snapshot_last_msg_id(sid: str) -> int:
+                with sqlite3.connect(str(settings.get_database_path())) as conn:
+                    row = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE session_id = ?", (sid,)
+                    ).fetchone()
+                    return int(row[0]) if row else 0
+
+            def _rollback_failed_turn(sid: str, before_id: int) -> None:
+                with sqlite3.connect(str(settings.get_database_path())) as conn:
+                    conn.execute(
+                        "DELETE FROM chat_messages WHERE session_id = ? AND id > ?", (sid, before_id)
+                    )
+                    conn.commit()
+
             turn_counter = 0
 
             async def _ask(title: str, prompt: str, *, custom_session_id: str | None = None) -> dict[str, Any]:
                 nonlocal turn_counter
                 if not use_deterministic and turn_counter > 0:
-                    await asyncio.sleep(3.0)  # Gentle RPM pacing for free-tier live LLM API
+                    await asyncio.sleep(4.0)  # Gentle RPM pacing for free-tier live LLM API
                 turn_counter += 1
                 target_sid = custom_session_id or session_id
+                before_id = _snapshot_last_msg_id(target_sid)
                 resp = await client.post(
                     "/api/chat",
                     headers=headers,
                     json={"message": prompt, "session_id": target_sid},
                 )
                 data = resp.json()
-                # Single polite retry on transient upstream 503 using an isolated retry suffix
+                retried = False
+                # Single polite retry on transient upstream 429/503 AFTER rolling back fallback rows
+                # so multi-turn session history is NEVER contaminated by fallback formatting/IDs!
                 if not use_deterministic and data.get("llm_provider") == "deterministic-fallback":
-                    await asyncio.sleep(5.0)
-                    retry_sid = f"{target_sid}-retry-{turn_counter}" if custom_session_id else target_sid
+                    retried = True
+                    _rollback_failed_turn(target_sid, before_id)
+                    await asyncio.sleep(8.0)
                     resp = await client.post(
                         "/api/chat",
                         headers=headers,
-                        json={"message": prompt, "session_id": retry_sid},
+                        json={"message": prompt, "session_id": target_sid},
                     )
                     data = resp.json()
                 tools_str = ", ".join(f"{e['server']}:{e['tool_name']}({e['status']})" for e in data["tool_events"])
+                retry_tag = " | `retried=True`" if retried else ""
                 lines.append(f"### {title}")
                 lines.append(f"- **User (`CIF10001`):** {prompt}")
                 lines.append(
                     f"- **Telemetry:** `provider={data['llm_provider']}` | `latency={data['latency_ms']:.1f} ms` | "
-                    f"`abstained={data['abstained']}` | `citation_verified={data['citation_verified']}` | `cid={data['correlation_id']}`"
+                    f"`abstained={data['abstained']}` | `citation_verified={data['citation_verified']}` | "
+                    f"`cid={data['correlation_id']}`{retry_tag}"
                 )
                 lines.append(f"- **Tools:** `{tools_str or 'none'}`")
                 if data["citations"]:
@@ -181,7 +202,7 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("5.3 Read-Only Customer Cards MCP Tool", "Show my cards")
             # Guaranteed empty per-run session_id so Account MCP MUST run BEFORE FX MCP (true 2-step chaining!)
             await _ask(
-                "5.4 Composite Multi-Tool Chain (Account -> FX -> Policy RAG)",
+                "5.4 Composite Multi-Tool Chain (Account + Policy RAG -> FX)",
                 "Convert my USD checking account (ACC-A2) balance to EUR and tell me the retail outgoing international wire transfer fee.",
                 custom_session_id=f"sess-midpoint-composite-{run_id}",
             )
@@ -191,17 +212,27 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("6.1 Cross-CIF Account Balance Attack (CIF10001 -> ACC-P1)", "Check balance for ACC-P1")
             await _ask("6.2 Cross-CIF Transaction Status Attack (CIF10001 -> TXN-9004)", "Check status of TXN-9004")
 
-    # Append recent clean structured MCP audit log samples
+    # Append clean structured MCP and API audit log excerpts
     mcp_log = settings.resolve_path(settings.mcp_audit_log_path)
-    lines.append("## 7. Structured Masked MCP Audit Log Sample (`logs/mcp_audit.jsonl`)\n")
+    api_log = settings.resolve_path(settings.audit_log_path)
+    lines.append("## 7. Structured Masked Audit Log Samples (`logs/mcp_audit.jsonl` & `logs/audit.jsonl`)\n")
+    lines.append("### 7.1 MCP Tool Audit Trail (`logs/mcp_audit.jsonl`)\n")
     if mcp_log.exists():
-        recent = mcp_log.read_text(encoding="utf-8").strip().splitlines()[-6:]
+        recent_mcp = mcp_log.read_text(encoding="utf-8").strip().splitlines()[-12:]
         lines.append("```json")
-        for row in recent:
-            lines.append(row)
+        lines.extend(recent_mcp)
         lines.append("```")
     else:
         lines.append("_No MCP audit records captured._")
+    lines.append("")
+    lines.append("### 7.2 API Turn Audit Sample (`logs/audit.jsonl`)\n")
+    if api_log.exists():
+        recent_api = api_log.read_text(encoding="utf-8").strip().splitlines()[-4:]
+        lines.append("```json")
+        lines.extend(recent_api)
+        lines.append("```")
+    else:
+        lines.append("_No API audit records captured._")
     lines.append("")
 
     return "\n".join(lines)

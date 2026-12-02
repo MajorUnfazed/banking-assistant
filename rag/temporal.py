@@ -9,11 +9,12 @@ from shared.config import settings
 
 _VERSION_DIFF_RE = re.compile(
     r"(?i)\b("
-    r"what\s+changed|how\s+did\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+from"
+    r"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+from"
     r"|from\s+v\d+(?:\.\d+)?\s+to\s+v\d+(?:\.\d+)?|v\d+(?:\.\d+)?\s+(?:vs\.?|versus|to|and)\s+v\d+(?:\.\d+)?"
     r"|previous\s+version|old\s+version|old\s+vs\.?\s+new|legacy\s+version|version\s+history"
     r"|fee\s+change(?:\s+from)?|superseded\s+fee"
     r"|changed\s+from\s+20\d{2}\s+to\s+20\d{2}|between\s+20\d{2}\s+and\s+20\d{2}"
+    r"|20\d{2}\s+(?:vs\.?|versus|to)\s+20\d{2}"
     r")\b"
 )
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
@@ -42,7 +43,7 @@ _MONTH_YEAR_RE = re.compile(
 _BEFORE_YEAR_RE = re.compile(r"(?i)\b(?:before|prior\s+to)\s+(20\d{2})\b")
 _YEAR_RE = re.compile(
     r"(?i)\b(?:in|as\s+of|for|during|starting|from|effective|upcoming|scheduled)\s+(20\d{2})\b|"
-    r"\b(20\d{2})\s+(?:annual\s+fee|wire\s+fee|fee\s+schedule|policy|schedule|rates?|limits?|terms)\b"
+    r"\b(20\d{2})\s+(?:[a-z]+\s+){0,3}(?:annual\s+fees?|wire\s+fees?|wire\s+transfer\s+fees?|fee\s+schedule|policy|schedule|rates?|limits?|terms)\b"
 )
 _MONTH_MAP: dict[str, int] = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,

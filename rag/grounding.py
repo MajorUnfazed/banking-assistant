@@ -239,7 +239,7 @@ def check_corpus_entity_grounding(
             if len(tok) <= 1 or _DOC_ID_TOKEN_RE.match(tok):
                 continue
             low = tok.lower()
-            if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS:
+            if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS or low in segment_tokens or low.startswith("i'"):
                 continue
             if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
                 continue
@@ -269,12 +269,24 @@ def check_corpus_entity_grounding(
             continue
         stem = stem_token(candidate)
         has_stem_prefix = len(stem) >= 5 and any(v.startswith(stem) for v in effective_vocab)
+        # Support hyphenated compound terms like "auto-renewal" when every non-generic sub-part matches corpus stems
+        hyphen_grounded = False
+        if "-" in candidate:
+            sub_parts = [p for p in candidate.split("-") if len(p) >= 2 and p not in _GENERIC_MODIFIERS]
+            if sub_parts and all(
+                _in_vocab(p)
+                or (len(stem_token(p)) >= 4 and any(v.startswith(stem_token(p)) for v in effective_vocab))
+                for p in sub_parts
+            ):
+                hyphen_grounded = True
         if (
             len(candidate) >= 3
             and candidate not in _GENERIC_MODIFIERS
             and candidate not in _ENTITY_SKIP_WORDS
+            and candidate not in segment_tokens
             and not _in_vocab(candidate)
             and not has_stem_prefix
+            and not hyphen_grounded
         ):
             return candidate
 

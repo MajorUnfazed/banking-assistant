@@ -635,6 +635,7 @@ class BankingOrchestrator:
         last_abstained_rag: RetrievalResult | None,
         had_active_rag: bool,
         had_non_rag_success: bool,
+        had_mcp_tool_call: bool,
         had_fx_unavailable: bool,
         provider_used: str,
     ) -> OrchestratorResponse:
@@ -643,6 +644,7 @@ class BankingOrchestrator:
         if (
             not had_active_rag
             and not had_non_rag_success
+            and not had_mcp_tool_call
             and not had_fx_unavailable
             and last_abstained_rag is None
             and (_POLICY_CLAIM_RE.search(user_message) or _POLICY_CLAIM_RE.search(content))
@@ -841,6 +843,7 @@ class BankingOrchestrator:
         accumulated_tool_summaries: list[str] = []
         last_abstained_rag: RetrievalResult | None = None
         had_non_rag_success = False
+        had_mcp_tool_call = False
         had_active_rag = False
         had_fx_unavailable = False
         provider_used = f"primary:{settings.llm_model}"
@@ -868,6 +871,7 @@ class BankingOrchestrator:
                     last_abstained_rag=last_abstained_rag,
                     had_active_rag=had_active_rag,
                     had_non_rag_success=had_non_rag_success,
+                    had_mcp_tool_call=had_mcp_tool_call,
                     had_fx_unavailable=had_fx_unavailable,
                     provider_used=provider_used,
                 )
@@ -942,6 +946,7 @@ class BankingOrchestrator:
                             "Retrieved policy sources: " + ", ".join(c.citation for c in rag_res.chunks[:3])
                         )
                 if mcp_res is not None:
+                    had_mcp_tool_call = True
                     if mcp_res.ok:
                         had_non_rag_success = True
                         serialized_mcp = json.dumps(mcp_res.data, ensure_ascii=False)

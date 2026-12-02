@@ -427,6 +427,22 @@ def test_temporal_edge_cases_and_malformed_as_of_date(monkeypatch: pytest.Monkey
     assert not inferred_inc.abstain
     assert {c.document_id for c in inferred_inc.chunks} == {"POL-WIRE-001"}
 
+    # 10. Year-before-adjective, historical segment mention ("Retail" in 2024), "2024 vs 2026", and "v2.0 to v3.0" diff
+    y_adj = retriever.retrieve("What were the 2024 domestic wire transfer fees?")
+    assert not y_adj.abstain and y_adj.chunks[0].document_id == "POL-WIRE-001"
+    hist_retail = retriever.retrieve("What was the outgoing domestic wire transfer fee for Retail customers in 2024?")
+    assert not hist_retail.abstain and hist_retail.chunks[0].document_id == "POL-WIRE-001"
+    vs_diff = retriever.retrieve("Compare wire transfer fees in 2024 vs 2026")
+    assert not vs_diff.abstain and {"POL-WIRE-001", "POL-WIRE-002"}.issubset({c.document_id for c in vs_diff.chunks})
+    v3_diff = retriever.retrieve("How do wire transfer fees change from v2.0 to v3.0?")
+    assert not v3_diff.abstain and {"POL-WIRE-002", "POL-WIRE-003"}.issubset({c.document_id for c in v3_diff.chunks})
+
+    # 11. Hyphenated in-corpus feature ("auto-renewal") passes; expired-synonym OOC ("cryptocurrency credit card") abstains
+    auto_ren = retriever.retrieve("Does Horizon offer auto-renewal on fixed deposits?")
+    assert auto_ren.abstain is False and auto_ren.chunks[0].document_id == "PROD-ACCT-FD-001"
+    crypto_cc = retriever.retrieve("Does Horizon offer a cryptocurrency credit card?")
+    assert crypto_cc.abstain is True
+
 
 @pytest.mark.parametrize(
     ("query", "expected_doc"),

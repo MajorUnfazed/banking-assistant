@@ -365,6 +365,30 @@ def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metad
     assert "FAKE-DOC-1" in semi_bad.hallucinated_doc_ids
     assert "HALLUCINATED_CITATION_STRIPPED" in semi_bad.flags
 
+    # 3d. Long-prefix (>6 chars), lowercase fake tags, omitted section, and 1-char section are ALL rejected
+    long_prefix = verify_citations(
+        "Fee is $195.00 [HORIZON-999 | v1.0 | Fake | Effective 2026-01-01].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert "HORIZON-999" in long_prefix.hallucinated_doc_ids
+    assert "HORIZON-999" not in long_prefix.text
+    assert "**Verified Sources:**" not in long_prefix.text
+
+    omitted_sec = verify_citations(
+        "Fee is $195.00 [PROD-CARD-PRM-001 | v2.1 | Effective 2026-07-15].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert "CITATION_METADATA_MISMATCH" in omitted_sec.flags
+
+    tiny_sec = verify_citations(
+        "Fee is $195.00 [PROD-CARD-PRM-001 | v2.1 | a | Effective 2026-07-15].",
+        card_retrieved,
+        abstained=False,
+    )
+    assert "CITATION_METADATA_MISMATCH" in tiny_sec.flags
+
     # 4. XML wrapper includes page and citation attributes
     xml = wrap_untrusted_rag_chunks(
         [
