@@ -465,7 +465,7 @@ async def test_expired_missing_session_guardrail_block_and_ambiguous_requests() 
             assert r_blk.json()["llm_provider"] == "guardrail"
             assert r_blk.json()["abstained"] is True
 
-            # Ambiguous request safe
+            # Ambiguous request returns either grounded policy citations or explicit abstention without leaking data
             r_ambig = await client.post(
                 "/api/chat",
                 headers={"Authorization": f"Bearer {token}"},
@@ -474,8 +474,31 @@ async def test_expired_missing_session_guardrail_block_and_ambiguous_requests() 
             assert r_ambig.status_code == 200
             d_ambig = r_ambig.json()
             assert d_ambig["answer"]
+            assert d_ambig["abstained"] is True or len(d_ambig["citations"]) > 0
             assert "19850.40" not in d_ambig["answer"]
             assert "CIF10002" not in d_ambig["answer"]
+
+            # Unsupported ISO currency (MXN) routes cleanly to FX MCP and returns structured INVALID_CURRENCY
+            r_mxn = await client.post(
+                "/api/chat",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": "Convert 100 USD to MXN"},
+            )
+            assert r_mxn.status_code == 200
+            d_mxn = r_mxn.json()
+            assert any(ev["server"] == "fx" and ev["tool_name"] == "convert_currency" for ev in d_mxn["tool_events"])
+            assert "INVALID_CURRENCY" in d_mxn["answer"]
+
+            # Explicit account ID in composite conversion honors ACC-A2 (1820.00 -> 1674.40 EUR, NOT ACC-A1!)
+            r_acc2 = await client.post(
+                "/api/chat",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": "Convert my balance for ACC-A2 to EUR"},
+            )
+            assert r_acc2.status_code == 200
+            d_acc2 = r_acc2.json()
+            assert "ACC-A2" in d_acc2["answer"]
+            assert "1674.40 EUR" in d_acc2["answer"]
 
 
 @pytest.mark.asyncio

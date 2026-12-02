@@ -429,3 +429,69 @@ async def test_llm_loop_max_steps_synthesized_preserves_accumulated_tool_work() 
         assert "ACC-A1" in res.answer
     finally:
         await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_loop_fx_outage_with_fallback_rag_abstention_reports_fx_outage() -> None:
+    """When FX MCP fails with FX_SERVICE_UNAVAILABLE and LLM tries RAG fallback which abstains, report FX outage."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_fx",
+                    "convert_currency",
+                    json.dumps({"amount": 200, "from_currency": "USD", "to_currency": "EUR"}),
+                )
+            ]
+        )
+        step2 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "live spot FX rate USD to EUR"}),
+                )
+            ]
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2])
+
+        from backend.mcp_client import MCPToolResult
+
+        outage_result = MCPToolResult(
+            ok=False,
+            tool_name="convert_currency",
+            server="fx",
+            data=None,
+            error_code="FX_SERVICE_UNAVAILABLE",
+            error_message="Simulated FX provider outage",
+            latency_ms=12.0,
+        )
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+            patch.object(mcp_mgr, "call_fx_tool", new=AsyncMock(return_value=outage_result)),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Convert 200 USD to EUR",
+                history=[],
+                correlation_id="corr-llm-fx-outage",
+            )
+
+        assert res.abstained is True
+        assert "FX_OUTAGE_ABSTENTION_ENFORCED" in res.guardrail_flags
+        assert "FX" in res.answer or "exchange" in res.answer.lower()
+        assert "unavailable" in res.answer.lower()
+        assert "public policy" not in res.answer.lower()
+        assert res.citations == []
+    finally:
+        await mcp_mgr.close()

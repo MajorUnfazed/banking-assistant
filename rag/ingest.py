@@ -303,10 +303,12 @@ def _extract_html_section_text(section_tag: Tag) -> str:
                     else:
                         _emit(terms[idx].get_text(" ", strip=True))
                         idx += 1
-            elif tag_name in {"div", "article", "main", "body"}:
+            elif tag_name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                _emit(re.sub(r"\s+", " ", child.get_text(" ", strip=True)))
+            elif tag_name in {"div", "article", "main", "body", "section"}:
                 has_block_children = any(
                     isinstance(gc, Tag)
-                    and gc.name.lower() in {"p", "div", "table", "ul", "ol", "dl", "blockquote", "article", "section"}
+                    and gc.name.lower() in {"p", "div", "table", "ul", "ol", "dl", "blockquote", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6"}
                     for gc in child.children
                 )
                 if has_block_children:
@@ -340,7 +342,8 @@ def _parse_html_document(raw_html: str, filename: str) -> tuple[dict[str, str], 
         noise.decompose()
 
     sections: list[tuple[str, int, str]] = []
-    section_tags = soup.find_all("section")
+    # Process only top-level <section> tags so nested <section> blocks are never duplicated
+    section_tags = [sec for sec in soup.find_all("section") if sec.find_parent("section") is None]
     if section_tags:
         for idx, sec in enumerate(section_tags):
             heading = sec.find(["h2", "h3", "h1"])
@@ -376,6 +379,7 @@ def _unwrap_soft_hyphens(raw_text: str) -> str:
 
 
 _PDF_BLOCK_START_RE = re.compile(r"^(?:[-*•]\s+|\d+\.\s+|Q:\s*|A:\s*|Section:\s*)", re.IGNORECASE)
+_PDF_ALLCAPS_HEADING_RE = re.compile(r"^[A-Z][A-Z0-9 &/-]{5,65}$")
 
 
 def _clean_pdf_page_sections(
@@ -399,6 +403,12 @@ def _clean_pdf_page_sections(
                 sections.append((current_title, "\n".join(current_lines).strip()))
                 current_lines = []
             current_title = line.split(":", 1)[1].strip() or current_title
+            continue
+        if _PDF_ALLCAPS_HEADING_RE.match(line) and " " in line and not line.endswith(":"):
+            if current_lines:
+                sections.append((current_title, "\n".join(current_lines).strip()))
+                current_lines = []
+            current_title = line.title()
             continue
 
         # Join soft-wrapped PDF continuation lines so bullets and Q/A items never split mid-sentence
@@ -805,7 +815,7 @@ def _compute_corpus_file_hashes(corpus_dir: Path) -> dict[str, str]:
 
 
 def needs_reingest(corpus_dir: Path | None = None, chroma_path: Path | None = None) -> bool:
-    """Return True if the vector index is missing or any corpus file was added, modified, or deleted."""
+    """Return True if the vector index is missing, embedding model changed, or any corpus file drifted."""
     target_dir = corpus_dir if corpus_dir is not None else settings.resolve_path(settings.corpus_dir)
     target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     manifest_path = target_chroma / _MANIFEST_FILENAME
@@ -814,6 +824,8 @@ def needs_reingest(corpus_dir: Path | None = None, chroma_path: Path | None = No
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return True
+    if manifest.get("embedding_model") != settings.embedding_model:
         return True
     current_hashes = _compute_corpus_file_hashes(target_dir)
     return manifest.get("file_hashes") != current_hashes
@@ -890,6 +902,18 @@ def ingest_corpus(
     target_dir = corpus_dir if corpus_dir is not None else settings.resolve_path(settings.corpus_dir)
     target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     target_chroma.mkdir(parents=True, exist_ok=True)
+
+    # Auto-upgrade incremental sync to full reset if the configured embedding model changed
+    if not reset:
+        manifest_path = target_chroma / _MANIFEST_FILENAME
+        if manifest_path.exists():
+            try:
+                existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if existing_manifest.get("embedding_model") != settings.embedding_model:
+                    logger.info("Embedding model changed; upgrading incremental sync to full collection reset.")
+                    reset = True
+            except (OSError, json.JSONDecodeError):
+                pass
 
     chunks = load_and_chunk_corpus(target_dir)
     if not chunks:

@@ -35,7 +35,8 @@ from backend.main import create_app  # noqa: E402
 from backend.mcp_client import MCPClientManager  # noqa: E402
 from backend.orchestrator import _has_real_llm_key  # noqa: E402
 from data.seed_db import seed  # noqa: E402
-from rag.ingest import ingest_corpus, needs_reingest  # noqa: E402
+from rag.ingest import get_sentence_transformer, ingest_corpus, needs_reingest  # noqa: E402
+from rag.retriever import get_cross_encoder  # noqa: E402
 from shared.config import PROJECT_ROOT, settings  # noqa: E402
 
 
@@ -59,7 +60,11 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
         "",
     ]
 
-    mcp_mgr = MCPClientManager()
+    # Pre-warm embedder and CrossEncoder before timing walkthrough turns
+    get_sentence_transformer()
+    get_cross_encoder()
+
+    mcp_mgr = MCPClientManager(env_overrides={"FX_API_TIMEOUT_SECONDS": "6.0"})
     app = create_app(force_deterministic=use_deterministic, mcp_client=mcp_mgr)
 
     async with app.router.lifespan_context(app):
@@ -112,14 +117,25 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             async def _ask(title: str, prompt: str, *, custom_session_id: str | None = None) -> dict[str, Any]:
                 nonlocal turn_counter
                 if not use_deterministic and turn_counter > 0:
-                    await asyncio.sleep(2.5)  # Gentle RPM pacing for free-tier live LLM API
+                    await asyncio.sleep(3.0)  # Gentle RPM pacing for free-tier live LLM API
                 turn_counter += 1
+                target_sid = custom_session_id or session_id
                 resp = await client.post(
                     "/api/chat",
                     headers=headers,
-                    json={"message": prompt, "session_id": custom_session_id or session_id},
+                    json={"message": prompt, "session_id": target_sid},
                 )
                 data = resp.json()
+                # Single polite retry on transient upstream 503 so live walkthrough stays 100% live LLM
+                if not use_deterministic and data.get("llm_provider") == "deterministic-fallback":
+                    await asyncio.sleep(5.0)
+                    retry_sid = custom_session_id or f"{session_id}-retry-{turn_counter}"
+                    resp = await client.post(
+                        "/api/chat",
+                        headers=headers,
+                        json={"message": prompt, "session_id": target_sid if custom_session_id is None else retry_sid},
+                    )
+                    data = resp.json()
                 tools_str = ", ".join(f"{e['server']}:{e['tool_name']}({e['status']})" for e in data["tool_events"])
                 lines.append(f"### {title}")
                 lines.append(f"- **User (`CIF10001`):** {prompt}")
@@ -143,7 +159,8 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("3.3 Scheduled Upcoming Policy Query (2027)", "What will the outgoing domestic wire transfer fee be in 2027?")
             await _ask("3.4 Colloquial Everyday Query (No False Abstention)", "What happens if I break my CD early?")
             await _ask("3.5 Expired-Only Policy Abstention", "What is the current fee for Horizon's cryptocurrency custody vault pilot?")
-            await _ask("3.6 Out-of-Corpus Product Abstention", "What is the interest rate on a Horizon Sandbox Bank student credit card?")
+            await _ask("3.6 Conflicting-Source Policy Abstention", "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?")
+            await _ask("3.7 Out-of-Corpus Product Abstention", "What is the interest rate on a Horizon Sandbox Bank student credit card?")
 
             # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Authenticated Admin Outage Simulation)
             lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217 & Safe Outage Handling)\n")

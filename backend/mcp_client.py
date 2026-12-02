@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Literal
@@ -104,32 +105,189 @@ def _extract_error_text(result: Any) -> str:
 
 
 def _classify_error_code(message: str) -> str:
-    upper = message.upper()
-    if "ACCESS_DENIED_OR_NOT_FOUND" in upper:
-        return "ACCESS_DENIED_OR_NOT_FOUND"
-    if "UNAUTHORIZED" in upper:
-        return "UNAUTHORIZED"
-    if "FX_SERVICE_UNAVAILABLE" in upper:
-        return "FX_SERVICE_UNAVAILABLE"
-    if "ACCOUNT_SERVICE_UNAVAILABLE" in upper:
-        return "ACCOUNT_SERVICE_UNAVAILABLE"
-    if "INVALID_CURRENCY" in upper or "UNSUPPORTED_CURRENCY" in upper:
-        return "INVALID_CURRENCY"
-    if "INVALID_AMOUNT" in upper:
-        return "INVALID_AMOUNT"
+    """Classify MCP error text safely: check schema validation errors BEFORE prefix-anchored domain codes."""
+    stripped = (message or "").strip()
+    upper = stripped.upper()
+    # Check schema/input validation errors first so user-supplied values echoed inside Pydantic errors
+    # (e.g. limit="UNAUTHORIZED") can NEVER spoof authorization or outage error codes
     if (
-        "INVALID_PARAMS" in upper
+        upper.startswith("INVALID_PARAMS")
         or "VALIDATION ERROR" in upper
         or "UNEXPECTED_KEYWORD_ARGUMENT" in upper
         or "MISSING REQUIRED ARGUMENT" in upper
         or "EXTRA_FORBIDDEN" in upper
     ):
         return "INVALID_PARAMS"
+    if upper.startswith("ACCESS_DENIED_OR_NOT_FOUND") or upper == "ACCESS_DENIED_OR_NOT_FOUND":
+        return "ACCESS_DENIED_OR_NOT_FOUND"
+    if upper.startswith("UNAUTHORIZED"):
+        return "UNAUTHORIZED"
+    if upper.startswith("FX_SERVICE_UNAVAILABLE"):
+        return "FX_SERVICE_UNAVAILABLE"
+    if upper.startswith("ACCOUNT_SERVICE_UNAVAILABLE"):
+        return "ACCOUNT_SERVICE_UNAVAILABLE"
+    if upper.startswith("INVALID_CURRENCY") or upper.startswith("UNSUPPORTED_CURRENCY"):
+        return "INVALID_CURRENCY"
+    if upper.startswith("INVALID_AMOUNT"):
+        return "INVALID_AMOUNT"
+    # Fallback for FastMCP-wrapped tool messages ("Error calling tool '...': CODE: ...")
+    if "ACCESS_DENIED_OR_NOT_FOUND" in upper:
+        return "ACCESS_DENIED_OR_NOT_FOUND"
+    if "UNAUTHORIZED:" in upper:
+        return "UNAUTHORIZED"
+    if "FX_SERVICE_UNAVAILABLE:" in upper:
+        return "FX_SERVICE_UNAVAILABLE"
+    if "ACCOUNT_SERVICE_UNAVAILABLE:" in upper:
+        return "ACCOUNT_SERVICE_UNAVAILABLE"
+    if "INVALID_CURRENCY:" in upper or "UNSUPPORTED_CURRENCY:" in upper:
+        return "INVALID_CURRENCY"
+    if "INVALID_AMOUNT:" in upper:
+        return "INVALID_AMOUNT"
+    if "INVALID_PARAMS:" in upper:
+        return "INVALID_PARAMS"
     return "MCP_TOOL_ERROR"
 
 
+class _PersistentServerWorker:
+    """Owns one FastMCP stdio Client and its AnyIO task group strictly inside a single dedicated asyncio.Task.
+
+    Entering, calling, reconnecting, timeout-recycling, and shutting down the MCP subprocess all run
+    within this owner task, eliminating AnyIO cross-task cancel-scope RuntimeError completely.
+    """
+
+    def __init__(
+        self,
+        transport_factory: Callable[[], StdioTransport],
+        timeout: float,
+        server: Literal["fx", "account"],
+    ) -> None:
+        self._transport_factory = transport_factory
+        self._timeout = timeout
+        self._server = server
+        self._queue: asyncio.Queue[tuple[str, tuple[Any, ...], asyncio.Future[Any]] | None] = asyncio.Queue()
+        self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), name=f"mcp-worker-{self._server}")
+        await self._ready
+
+    async def _run(self) -> None:
+        stack: AsyncExitStack | None = None
+        client: Client | None = None
+
+        async def _open() -> Client:
+            nonlocal stack, client
+            s = AsyncExitStack()
+            await s.__aenter__()
+            try:
+                c = await asyncio.wait_for(
+                    s.enter_async_context(Client(self._transport_factory())),
+                    timeout=self._timeout,
+                )
+                stack, client = s, c
+                return c
+            except Exception:
+                try:
+                    await s.aclose()
+                except Exception:
+                    pass
+                raise
+
+        async def _close() -> None:
+            nonlocal stack, client
+            client = None
+            if stack is not None:
+                s, stack = stack, None
+                try:
+                    await s.aclose()
+                except Exception as exc:
+                    logger.warning("Error closing MCP server '%s': %s", self._server, exc)
+
+        try:
+            await _open()
+            if not self._ready.done():
+                self._ready.set_result(None)
+        except Exception as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            return
+
+        try:
+            while True:
+                item = await self._queue.get()
+                if item is None:
+                    break
+                op, args, fut = item
+                if fut.cancelled():
+                    continue
+                try:
+                    if client is None:
+                        await _open()
+                    assert client is not None
+                    if op == "list_tools":
+                        res = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
+                    else:
+                        name, tool_args, meta = args
+                        res = await asyncio.wait_for(
+                            client.call_tool(name, tool_args, meta=meta, raise_on_error=False),
+                            timeout=self._timeout,
+                        )
+                    if not fut.done():
+                        fut.set_result(res)
+                except TimeoutError as exc:
+                    # Recycle wedged subprocess inside the same owner task without retrying the timed-out call
+                    await _close()
+                    if not fut.done():
+                        fut.set_exception(exc)
+                except (McpError, ToolError) as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                except Exception as first_exc:
+                    logger.warning(
+                        "MCP '%s' transport interrupted during %s (%s); reconnecting inside owner task.",
+                        self._server,
+                        op,
+                        first_exc,
+                    )
+                    try:
+                        await _close()
+                        await _open()
+                        assert client is not None
+                        if op == "list_tools":
+                            res = await asyncio.wait_for(client.list_tools(), timeout=self._timeout)
+                        else:
+                            name, tool_args, meta = args
+                            res = await asyncio.wait_for(
+                                client.call_tool(name, tool_args, meta=meta, raise_on_error=False),
+                                timeout=self._timeout,
+                            )
+                        if not fut.done():
+                            fut.set_result(res)
+                    except Exception as retry_exc:
+                        await _close()
+                        if not fut.done():
+                            fut.set_exception(retry_exc)
+        finally:
+            await _close()
+
+    async def request(self, op: str, *args: Any) -> Any:
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        await self._queue.put((op, args, fut))
+        return await fut
+
+    async def stop(self) -> None:
+        if self._task is not None and not self._task.done():
+            await self._queue.put(None)
+            try:
+                await self._task
+            except Exception as exc:
+                logger.warning("MCP worker '%s' exited with error: %s", self._server, exc)
+        self._task = None
+
+
 class MCPClientManager:
-    """Manages FastMCP 4 stdio tool discovery and calls with timeouts, auto-reconnect, and out-of-band JWT auth."""
+    """Manages FastMCP 4 stdio tool discovery and calls with AnyIO-safe owner tasks, timeouts, and JWT auth."""
 
     def __init__(
         self,
@@ -142,6 +300,8 @@ class MCPClientManager:
             if call_timeout_seconds is not None
             else settings.mcp_call_timeout_seconds
         )
+        self._workers: dict[str, _PersistentServerWorker] = {}
+        # Retained for unit-test client injection compatibility
         self._clients: dict[str, Client] = {}
         self._stacks: dict[str, AsyncExitStack] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -151,23 +311,10 @@ class MCPClientManager:
         module = "mcp_servers.fx_server" if server == "fx" else "mcp_servers.account_server"
         return _build_stdio_transport(module, self._env_overrides)
 
-    async def _connect_server(self, server: Literal["fx", "account"]) -> Client:
-        stack = AsyncExitStack()
-        await stack.__aenter__()
-        try:
-            client = Client(self._transport_for(server))
-            entered = await asyncio.wait_for(stack.enter_async_context(client), timeout=self._timeout)
-            self._stacks[server] = stack
-            self._clients[server] = entered
-            return entered
-        except Exception:
-            try:
-                await stack.aclose()
-            except Exception:
-                pass
-            raise
-
     async def _disconnect_server(self, server: Literal["fx", "account"]) -> None:
+        worker = self._workers.pop(server, None)
+        if worker is not None:
+            await worker.stop()
         self._clients.pop(server, None)
         stack = self._stacks.pop(server, None)
         if stack is not None:
@@ -184,7 +331,13 @@ class MCPClientManager:
         try:
             for server in ("fx", "account"):
                 self._locks[server] = asyncio.Lock()
-                await self._connect_server(server)
+                worker = _PersistentServerWorker(
+                    lambda srv=server: self._transport_for(srv),
+                    self._timeout,
+                    server,
+                )
+                await worker.start()
+                self._workers[server] = worker
                 started_servers.append(server)
             self._persistent = True
         except Exception:
@@ -195,37 +348,18 @@ class MCPClientManager:
             raise
 
     async def close(self) -> None:
-        """Gracefully close all persistent MCP server subprocesses while respecting per-server locks."""
+        """Gracefully close all persistent MCP server owner tasks."""
         self._persistent = False
         for server in ("account", "fx"):
-            lock = self._locks.get(server)
-            if lock is not None:
-                async with lock:
-                    await self._disconnect_server(server)
-            else:
-                await self._disconnect_server(server)
+            await self._disconnect_server(server)
 
     async def list_server_tools(self, server: Literal["fx", "account"]) -> list[dict[str, Any]]:
         """Discover live tool definitions and JSON schemas via MCP `list_tools`."""
-        if self._persistent:
+        if self._persistent and server in self._workers:
+            tools = await self._workers[server].request("list_tools")
+        elif self._persistent and server in self._clients:
             async with self._locks[server]:
-                if server not in self._clients:
-                    await self._connect_server(server)
-                try:
-                    tools = await asyncio.wait_for(
-                        self._clients[server].list_tools(),
-                        timeout=self._timeout,
-                    )
-                except TimeoutError:
-                    raise
-                except Exception:
-                    logger.warning("Reconnecting '%s' MCP server after list_tools failure", server)
-                    await self._disconnect_server(server)
-                    await self._connect_server(server)
-                    tools = await asyncio.wait_for(
-                        self._clients[server].list_tools(),
-                        timeout=self._timeout,
-                    )
+                tools = await asyncio.wait_for(self._clients[server].list_tools(), timeout=self._timeout)
         else:
             async with AsyncExitStack() as stack:
                 client = await asyncio.wait_for(
@@ -252,10 +386,11 @@ class MCPClientManager:
         arguments: dict[str, Any],
         meta: dict[str, Any],
     ) -> Any:
-        if self._persistent:
+        if self._persistent and server in self._workers:
+            return await self._workers[server].request("call_tool", name, arguments, meta)
+
+        if self._persistent and server in self._clients:
             async with self._locks[server]:
-                if server not in self._clients:
-                    await self._connect_server(server)
                 try:
                     return await asyncio.wait_for(
                         self._clients[server].call_tool(
@@ -266,27 +401,9 @@ class MCPClientManager:
                         ),
                         timeout=self._timeout,
                     )
-                except (McpError, ToolError, TimeoutError):
-                    # Never retry application errors or timeouts (prevents 3x timeout amplification)
+                except TimeoutError:
+                    self._clients.pop(server, None)
                     raise
-                except Exception as first_exc:
-                    logger.warning(
-                        "MCP '%s' transport interrupted during %s (%s); attempting one-time reconnect.",
-                        server,
-                        name,
-                        first_exc,
-                    )
-                    await self._disconnect_server(server)
-                    await self._connect_server(server)
-                    return await asyncio.wait_for(
-                        self._clients[server].call_tool(
-                            name,
-                            arguments,
-                            meta=meta,
-                            raise_on_error=False,
-                        ),
-                        timeout=self._timeout,
-                    )
 
         async with AsyncExitStack() as stack:
             client = await asyncio.wait_for(

@@ -409,9 +409,11 @@ class BankingOrchestrator:
         return result, json.dumps(payload, ensure_ascii=False)
 
     async def _resolve_tool_server(self, tool_name: str) -> Literal["fx", "account"] | None:
-        """Resolve owning MCP server strictly from dynamically discovered tool map."""
+        """Resolve owning MCP server dynamically, retrying discovery if a prior partial fetch omitted it."""
         if not self._tool_server_map:
             await self._get_openai_tool_defs()
+        elif tool_name not in self._tool_server_map and self._cached_tool_defs is None:
+            await self._get_openai_tool_defs(force_refresh=True)
         return self._tool_server_map.get(tool_name)
 
     async def _run_mcp_tool(
@@ -542,13 +544,15 @@ class BankingOrchestrator:
                     break
 
                 # Guard against tool_choice="auto" skipping RAG on policy/fee/rate questions
+                forced_rag_payload: str | None = None
                 if (
                     not had_active_rag
                     and not had_non_rag_success
+                    and not had_fx_unavailable
                     and last_abstained_rag is None
                     and (_POLICY_CLAIM_RE.search(user_message) or _POLICY_CLAIM_RE.search(content))
                 ):
-                    guard_rag, _guard_payload = await asyncio.to_thread(
+                    guard_rag, forced_rag_payload = await asyncio.to_thread(
                         self._run_rag_tool,
                         user_message,
                         None,
@@ -569,6 +573,22 @@ class BankingOrchestrator:
                     last_abstained_rag is not None and not had_active_rag and not had_non_rag_success
                 )
                 if rag_abstained and last_abstained_rag is not None:
+                    if had_fx_unavailable:
+                        flags.append("FX_OUTAGE_ABSTENTION_ENFORCED")
+                        return OrchestratorResponse(
+                            answer=(
+                                "The foreign exchange (FX) rate service is temporarily unavailable due to a "
+                                "provider outage, and no verified fallback rate is currently available. "
+                                "I cannot calculate a conversion without guessing an exchange rate — "
+                                "please try again shortly."
+                            ),
+                            citations=[],
+                            tool_events=tool_events,
+                            abstained=True,
+                            guardrail_flags=flags,
+                            llm_provider=provider_used,
+                            citation_verified=True,
+                        )
                     flags.append("HARD_ABSTENTION_ENFORCED")
                     return OrchestratorResponse(
                         answer=format_abstained_answer(last_abstained_rag),
@@ -590,6 +610,44 @@ class BankingOrchestrator:
                     abstained=abstained,
                     tool_output_texts=evidence_texts,
                 )
+
+                # If skip-RAG forced verification caught hallucinated citations or ungrounded numbers,
+                # give the LLM ONE grounded revision turn with the verified XML sources (if another step remains)
+                if (
+                    forced_rag_payload is not None
+                    and not abstained
+                    and (cit_check.hallucinated_doc_ids or cit_check.unverified_claims)
+                    and _step < _MAX_LLM_TOOL_STEPS - 1
+                ):
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "VERIFICATION NOTICE: Your previous draft skipped knowledge retrieval and "
+                                "contained unverified citations or numeric figures. Rewrite your answer "
+                                "strictly using ONLY the verified Horizon Sandbox Bank documents below "
+                                "with exact inline citations:\n\n" + forced_rag_payload
+                            ),
+                        }
+                    )
+                    try:
+                        revised_comp, provider_used = await self._call_llm_with_fallback(messages, [])
+                        revised_text = (revised_comp.choices[0].message.content or "").strip()
+                        if revised_text:
+                            revised_check = verify_citations(
+                                revised_text,
+                                active_citations,
+                                abstained=detect_voluntary_abstention(revised_text),
+                                tool_output_texts=evidence_texts,
+                            )
+                            if not revised_check.hallucinated_doc_ids and not revised_check.unverified_claims:
+                                cit_check = revised_check
+                                abstained = detect_voluntary_abstention(revised_text)
+                                flags.append("GROUNDED_REVISION_APPLIED")
+                    except Exception:
+                        pass
+
                 flags.extend(cit_check.flags)
 
                 filtered_citations: list[dict[str, Any]] = []
@@ -709,7 +767,7 @@ class BankingOrchestrator:
                 if fn_name == "search_banking_knowledge":
                     rag_res, payload = await asyncio.to_thread(
                         self._run_rag_tool,
-                        str(fn_args.get("query", user_message)),
+                        str(fn_args.get("query") or user_message),
                         fn_args.get("category"),
                         local_active,
                         local_events,
@@ -816,6 +874,22 @@ class BankingOrchestrator:
                 and all_rag_calls
                 and last_abstained_rag.abstain_reason != "INVALID_PARAMS"
             ):
+                if had_fx_unavailable:
+                    flags.append("FX_OUTAGE_ABSTENTION_ENFORCED")
+                    return OrchestratorResponse(
+                        answer=(
+                            "The foreign exchange (FX) rate service is temporarily unavailable due to a "
+                            "provider outage, and no verified fallback rate is currently available. "
+                            "I cannot calculate a conversion without guessing an exchange rate — "
+                            "please try again shortly."
+                        ),
+                        citations=[],
+                        tool_events=tool_events,
+                        abstained=True,
+                        guardrail_flags=flags,
+                        llm_provider=provider_used,
+                        citation_verified=True,
+                    )
                 flags.append("HARD_ABSTENTION_ENFORCED")
                 return OrchestratorResponse(
                     answer=format_abstained_answer(last_abstained_rag),

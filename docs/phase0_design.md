@@ -28,18 +28,18 @@ mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio 
 └── account_server.py           # Strict ?mode=ro SQLite, split-key MCP JWT + revocation verify, 4 read-only tools
 
 backend/                        # FastAPI Boundary & Agent Orchestration
-├── main.py                     # REST routes, Bearer auth, auth-protected /api/admin/fx-mode, login rate limit, global error handler
-├── orchestrator.py             # Dynamic tool-server routing, parallel LLM calls, hard abstention, verify_citations()
-├── deterministic_fallback.py   # Decoupled real-tool composite multi-tool fallback engine
-├── mcp_client.py               # FastMCP 4 stdio sessions, timeouts, auto-reconnect, Pydantic error sanitization
-├── guardrails.py               # Input screening, XML-escaped untrusted wrappers, verify_citations(), verify_output()
-├── db.py                       # WAL SQLite queries, constant-time login, latest-N chronological chat history
+├── main.py                     # REST routes, Bearer auth, lifespan Embedder+CrossEncoder pre-warm, fail-closed /api/admin/fx-mode, rate limit, global error handler
+├── orchestrator.py             # Dynamic tool-server routing, parallel LLM calls, hard/FX-outage abstention, 1-turn revision, verify_citations()
+├── deterministic_fallback.py   # Decoupled real-tool composite multi-tool fallback engine (asyncio.to_thread RAG + ISO FX validation)
+├── mcp_client.py               # FastMCP 4 stdio _PersistentServerWorker (single-task AnyIO scope), fail-fast timeouts + recycle, validation-first error sanitization
+├── guardrails.py               # Input screening, XML-escaped untrusted wrappers, strict (doc/ver/date/sec/page) + unit-safe numeric verify_citations(), verify_output()
+├── db.py                       # WAL SQLite queries (status != 'CLOSED'), constant-time login, latest-N chronological chat history
 ├── schemas.py                  # Pydantic v2 REST request/response contracts
 └── audit.py                    # Masked JSONL API audit logger (logs/audit.jsonl)
 
 eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ├── eval/rag_eval_dataset.json  # 65 labeled queries (policy, accounts, loans, cards, colloquial, temporal, comparison, OOC)
-├── eval/run_eval.py            # Recall@5, Hit@1, MRR, NDCG@5, Precision@k + 15-case Stratified Live-LLM Benchmark
+├── eval/run_eval.py            # Clean-clone auto-seed/ingest, Recall@5/Hit@1/MRR/NDCG@5/Precision@k + 15-case Stratified Live-LLM Benchmark (deterministic FX)
 └── scripts/demo_midpoint.py    # Backend-only CLI walkthrough saving docs/midpoint_demo_transcript.md
 ```
 
@@ -48,21 +48,21 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ## 2. Phase 1 RAG Design Rationale
 
 ### 2.1 Multi-Format Ingestion & Token-Aware Chunking (`rag/ingest.py`)
-- **Formats:** `.md` (PyYAML `yaml.safe_load` frontmatter, `##` & `###` section paths), `.html`/`.htm` (BeautifulSoup stripping `script/style/nav/footer` while converting `<table>` into atomic pipe-delimited rows and preserving `<dl>`/`<div>`/`<p>`/`<li>`), `.txt` (optional leading `key: value` headers + paragraph/section split), and `.pdf` (`pypdf` with generic repeated running header/footer removal, multi-section-per-page splitting, and compound-prefix-safe soft-hyphen unwrapping).
+- **Formats:** `.md` (PyYAML `yaml.safe_load` frontmatter, `##` & `###` section paths), `.html`/`.htm` (BeautifulSoup stripping `script/style/nav/footer`, preserving `h1..h6` headings, deduplicating nested `<section>` tags, converting `<table>` into atomic pipe-delimited rows, and preserving `<dl>`/`<div>`/`<p>`/`<li>`), `.txt` (optional leading `key: value` headers + paragraph/section split), and `.pdf` (`pypdf` with generic repeated running header/footer removal, generic ALL-CAPS & numbered multi-section-per-page splitting, and compound-prefix-safe soft-hyphen unwrapping).
 - **Token Budget (`<= 240` tokens incl. contextual header):** `all-MiniLM-L6-v2` silently truncates inputs exceeding `256` WordPiece tokens. `_chunk_section_text_tokens()` measures exact tokenizer length of `header_prefix + body` and splits strictly on sentence/bullet boundaries (`max_tokens=200`, `overlap_tokens=30`), carrying forward active numbered subheadings across splits. Verified invariant across all 70 chunks: **`max_tokens = 235 <= 256` (zero truncated chunks)**.
 - **Honest Page Metadata & Versioned IDs:** PDF chunks store real 1-based page numbers (`page >= 1`); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions can coexist cleanly under a single `document_id`.
-- **Idempotent Incremental Sync & Lifecycle:** Each chunk stores SHA-256 `content_hash`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts only modified documents; `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes; `delete_document()` deletes by `document_id`; `reset=True` cleans orphaned HNSW UUID directories on disk.
+- **Idempotent Incremental Sync & Lifecycle:** Each chunk stores SHA-256 `content_hash`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts only modified documents; `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes **and `embedding_model` drift** (auto-resetting on model change); `delete_document()` deletes by `document_id` and updates the manifest; `reset=True` and incremental cleanup remove orphaned HNSW UUID directories on disk.
 
 ### 2.2 Hybrid Retrieval & Neural Reranking (`Chroma HNSW` + `BM25Okapi` + `RRF` + `CrossEncoder`) (`rag/bm25.py`, `rag/retriever.py`)
-- **Why True Hybrid + Cross-Encoder Reranking:** Dense-only top-k misses exact policy IDs (`POL-WIRE-002`) and shorthand (`CD`, `NRE`). Real ChromaDB HNSW vector search (`collection.query()`) runs alongside our pure-Python `BM25Index`, candidates are fused via Reciprocal Rank Fusion (`RRF_k = 60`), and the top-8 active candidates are reranked locally by `cross-encoder/ms-marco-MiniLM-L-6-v2` (`rag_reranker_min_logit = -3.5`).
-- **Coverage-Weighted Scoring & Corpus-Driven OOC Grounding:** Raw BM25 is weighted by query-term coverage (`0.25 + 0.75 * coverage`) using both raw and stemmed synonym lookups, while `check_corpus_entity_grounding()` dynamically checks external proper nouns, `<modifier> <banking_head_noun>` phrases against top retrieved chunks, and feature inquiries directly against the indexed corpus vocabulary (zero hardcoded competitor lists).
-- **Comparison, Personalization & Thread-Safe Cache:** Multi-product comparisons dynamically match corpus `product_name` values + aliases with round-robin top-1 coverage per compared product. Cache reloads are lock-protected (`threading.Lock`) and keyed by `(chunk_count, sha256(.corpus_manifest.json))` so in-place updates and `delete_document()` take effect immediately.
+- **Why True Hybrid + Cross-Encoder Reranking:** Dense-only top-k misses exact policy IDs (`POL-WIRE-002`) and shorthand (`CD`, `NRE`). Real ChromaDB HNSW vector search (`collection.query()`) runs alongside our pure-Python `BM25Index`, candidates are fused via Reciprocal Rank Fusion (`RRF_k = 60`), and the top-8 active candidates are reranked locally by `cross-encoder/ms-marco-MiniLM-L-6-v2` (`rag_reranker_min_logit = -3.5`), while un-reranked rank-9+ candidates receive calibrated tail scores so they never leapfrog top reranked evidence and active-vs-inactive comparisons use apples-to-apples pre-rerank `hybrid_score` + a `dense_score >= 0.50` floor on expired-only abstention.
+- **Coverage-Weighted Scoring & Corpus-Driven OOC Grounding:** Raw BM25 is weighted by query-term coverage (`0.25 + 0.75 * coverage`) using both raw and stemmed synonym lookups, while `check_corpus_entity_grounding()` dynamically checks external proper nouns, `<modifier> <banking_head_noun>` / attribute-noun phrases against top retrieved chunks, and feature inquiries directly against the indexed corpus vocabulary (zero hardcoded competitor lists or eval-specific age literals).
+- **Comparison, Personalization & Thread-Safe Cache:** Multi-product comparisons dynamically match corpus `product_name` values + aliases with round-robin top-1 coverage per compared product. Cache reloads are lock-protected (`threading.Lock`) and keyed by `(chunk_count, sha256(.corpus_manifest.json))` with self-healing `chunk_count()` collection reconnection so in-place updates, resets, and `delete_document()` take effect immediately.
 - **Abstention & Conflict Detection:** Enforces 4 abstention paths: `EMPTY_CORPUS`, `CONFLICTING_SOURCES` (pre-tagged `CONFLICTING` schedules AND tier-scoped `detect_active_numeric_conflicts()` for `$` and `%` across active docs), `OBSOLETE_SOURCE_ONLY` (`EXPIRED` without active replacement), and `INSUFFICIENT_EVIDENCE` (calibrated hybrid + dense + CrossEncoder logit gate + corpus entity grounding).
 
 ### 2.3 Temporal Versioning & Deterministic Effective-Date Engine
 - Uses configurable `RAG_REFERENCE_DATE` (defaults to `2026-12-02` for deterministic sandbox evaluation; set `"today"` for wall-clock production dates) and parses `effective_date` / `expiry_date` into `datetime.date`.
-- `extract_temporal_intent()` resolves explicit ISO dates, `"before <Month> <Day>, <Year>"`, `"before <Month> <Year>"`, leap-year-aware month+year (`calendar.monthrange`), historical years (`in 2024`), future years (`in 2027`), and version-diff queries (`v1.0 to v2.1`), while rejecting malformed `as_of_date` strings with `ValueError` (`INVALID_PARAMS`).
-- Passing `as_of_date == reference_date` stays in current-policy mode so active conflict and expired-only guards remain enforced; explicit historical `as_of_date` bounds are respected even when `include_inactive=True`; and `UPCOMING` policy notices (`POL-WIRE-003`) surface independently alongside `SUPERSEDED` notices.
+- `extract_temporal_intent()` resolves explicit ISO dates, `"before <Month> <Day>, <Year>"`, `"before <Month> <Year>"`, leap-year-aware month+year (`calendar.monthrange`), historical years (`in 2024`), future years (`in 2027` -> `2027-12-31`), and bounded version-diff queries (`2024 to 2026`, `v1.0 to v2.1`), while rejecting malformed `as_of_date` strings with `ValueError` (`INVALID_PARAMS`).
+- **True Effective-Date Roll-Forward:** When `RAG_REFERENCE_DATE` (or `as_of_date`) moves on or past a scheduled `UPCOMING` policy's `effective_date` (e.g., `RAG_REFERENCE_DATE=2027-02-01`), `POL-WIRE-003` (`2027-01-01`) automatically promotes to active policy and supersedes `POL-WIRE-002` without manual status edits. Explicit historical `as_of_date` bounds preserve `CONFLICTING`/`EXPIRED` checks and exclude out-of-window future documents, while current-mode queries surface `UPCOMING` and `SUPERSEDED` notices independently.
 
 ---
 
@@ -170,7 +170,7 @@ sequenceDiagram
 | `GET /api/auth/me` | Bearer JWT | — | `MeResponse` | Masked profile, accounts, encrypted-at-rest masked cards |
 | `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists SHA-256 token hash to `revoked_tokens` (fail-closed read check) |
 | `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, latest-N chronological order |
-| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails, Async Hybrid+CrossEncoder RAG + MCP, `verify_citations()` (ID+ver+date+numeric), `verify_output()` |
+| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails, Async Hybrid+CrossEncoder RAG + MCP, 1-turn grounded revision + `FX_OUTAGE_ABSTENTION_ENFORCED`, strict `verify_citations()` (ID+ver+date+sec+page+unit-safe numeric), `verify_output()` |
 | `GET /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | — | `FxModeResponse` | Returns `401` anonymous, `403` missing/wrong `X-Admin-Key` or unset `ADMIN_API_KEY` |
 | `POST /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, audits real CIF |
 

@@ -276,8 +276,8 @@ async def test_adversarial_cif_argument_rejected_by_client_and_raw_mcp_server() 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_limit", [0, -5, 51, 100, True])
-async def test_recent_transactions_rejects_out_of_bounds_and_boolean_limit(bad_limit: int | bool) -> None:
+@pytest.mark.parametrize("bad_limit", [0, -5, 51, 100, True, "UNAUTHORIZED"])
+async def test_recent_transactions_rejects_out_of_bounds_and_boolean_limit(bad_limit: int | bool | str) -> None:
     mgr = MCPClientManager()
     res = await mgr.call_account_tool(
         "get_recent_transactions", {"limit": bad_limit}, "CIF10001", "iso-limit"

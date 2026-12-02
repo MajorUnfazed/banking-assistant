@@ -95,9 +95,11 @@ _MONTH_MAP: dict[str, int] = {
 _DENSE_QUERY_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bcds?\b"), "fixed deposit certificate of deposit term deposit"),
     (re.compile(r"(?i)\bbreak\b.*\b(cd|deposit|fd)\b"), "early withdrawal premature withdrawal penalty"),
-    (re.compile(r"(?i)\b(65|60)\s*[- ]?year[- ]?old\b"), "senior citizen"),
-    (re.compile(r"(?i)\b(unused|inactive)\b.*\baccount\b"), "dormant account dormancy inactivity"),
+    (re.compile(r"(?i)\b([6-9]\d)\s*[- ]?year[- ]?old\b"), "senior citizen"),
+    (re.compile(r"(?i)\b(unused|inactive|not\s+touched|haven'?t\s+used)\b.*\baccount\b"), "dormant account dormancy inactivity"),
     (re.compile(r"(?i)\bdispute\b.*\bcharge\b"), "dispute chargeback unauthorized transaction"),
+    (re.compile(r"(?i)\b(women|female)\b.*\b(loan|education|discount|concession)\b"), "female student concession education loan"),
+    (re.compile(r"(?i)\b(travel(?:l?ing)?|abroad|overseas)\b.*\b(card|notify|notice|use)\b"), "travel notice card abroad foreign transaction"),
 )
 
 # Static aliases complement dynamic corpus product_name matching for side-by-side comparison queries
@@ -148,8 +150,11 @@ _BANKING_HEAD_NOUNS: frozenset[str] = frozenset(
         "checking", "savings", "transfer", "transfers", "wire", "wires", "credit", "debit",
         "trading", "brokerage", "investment", "investments", "fund", "funds", "order",
         "orders", "equity", "wallet", "banking", "financing", "refinancing", "overdraft",
-        "overdrafts", "custody", "plan", "plans",
+        "overdrafts", "custody", "plan", "plans", "lease", "leasing",
     }
+)
+_ATTRIBUTE_HEAD_NOUNS: frozenset[str] = frozenset(
+    {"fee", "fees", "rate", "rates", "limit", "limits", "penalty", "penalties", "charge", "charges"}
 )
 _GENERIC_MODIFIERS: frozenset[str] = STOPWORDS | frozenset(
     {
@@ -181,6 +186,7 @@ _GENERIC_MODIFIERS: frozenset[str] = STOPWORDS | frozenset(
 _ENTITY_SKIP_WORDS: frozenset[str] = frozenset(
     {
         "i", "hi", "hello", "hey", "please", "thanks", "sorry", "yes", "no", "ok",
+        "us", "uk", "eu",
         "horizon", "sandbox", "bank", "banking", "q", "a", "v1", "v2", "v3",
         "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may",
         "jun", "june", "jul", "july", "aug", "august", "sep", "sept", "september",
@@ -197,7 +203,11 @@ _ENTITY_SKIP_WORDS: frozenset[str] = frozenset(
 _FEATURE_INQUIRY_RE = re.compile(
     r"(?i)\b(?:support|offer|accept|provide|allow|enable|have|carry|issue|"
     r"fee\s+for|fees\s+for|rate\s+for|rates\s+for|cost\s+of|charge\s+for)\s+"
-    r"(?:a\s+|an\s+|the\s+)?([a-z][a-z0-9'-]{2,})\b"
+    r"(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9'-]{2,})\b"
+)
+_LOCATION_PREPOSITIONS: frozenset[str] = frozenset({"to", "in", "from", "across", "visiting", "outside", "while"})
+_INTERNATIONAL_CORPUS_HINTS: frozenset[str] = frozenset(
+    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc"}
 )
 _DOC_ID_TOKEN_RE = re.compile(r"^(?:POL|PROD|FAQ)-[A-Z0-9-]+$")
 _CONFLICT_GENERIC_TOKENS: frozenset[str] = frozenset(
@@ -294,6 +304,11 @@ def extract_temporal_intent(
         return date(year, month, day), is_version_diff
 
     # 6. Year-level temporal references ("in 2025", "2027 wire fee")
+    #    Skip single-year point-in-time narrowing when the query explicitly compares two years (e.g. "2024 to 2026")
+    all_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\b", query)})
+    if is_version_diff and len(all_years) >= 2:
+        return None, is_version_diff
+
     year_match = _YEAR_RE.search(query)
     if year_match:
         year_str = year_match.group(1) or year_match.group(2)
@@ -302,7 +317,7 @@ def extract_temporal_intent(
             if year < current.year:
                 return date(year, 12, 31), is_version_diff
             if year > current.year:
-                return date(year, 1, 15), is_version_diff
+                return date(year, 12, 31), is_version_diff
 
     return None, is_version_diff
 
@@ -355,7 +370,18 @@ def check_corpus_entity_grounding(
     segment_tokens = corpus_segments or {"retail", "premier", "wealth", "senior", "nri", "corporate", "salary"}
 
     def _in_vocab(word: str) -> bool:
-        return bool(_token_variants(word) & corpus_vocab)
+        variants = _token_variants(word)
+        if variants & corpus_vocab:
+            return True
+        # Handle pluralized acronyms like "NRIs" -> "nri"
+        low_w = word.lower()
+        if len(low_w) >= 4 and low_w.endswith("s") and low_w[:-1] in corpus_vocab:
+            return True
+        return False
+
+    top_chunk_words = set(_WORD_RE.findall(cleaned_chunks[0])) if cleaned_chunks else set()
+    top_supports_international = bool(top_chunk_words & _INTERNATIONAL_CORPUS_HINTS)
+    top_ce = top_chunks[0].rerank_score if top_chunks else None
 
     def _pair_grounded(mod_word: str, head_word: str) -> bool:
         mod_vars = _token_variants(mod_word)
@@ -393,9 +419,14 @@ def check_corpus_entity_grounding(
     for idx in range(1, len(q_words)):
         head = q_words[idx]
         mod = q_words[idx - 1]
-        if head not in _BANKING_HEAD_NOUNS:
-            continue
         if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
+            continue
+        if head in _ATTRIBUTE_HEAD_NOUNS:
+            # Attribute nouns like "notary fee": reject ONLY if modifier is completely absent from corpus_vocab
+            if not _in_vocab(mod):
+                return f"{mod} {head}"
+            continue
+        if head not in _BANKING_HEAD_NOUNS:
             continue
         if mod == "business" and idx + 1 < len(q_words) and q_words[idx + 1] in {"day", "days"}:
             continue
@@ -403,37 +434,49 @@ def check_corpus_entity_grounding(
             return f"{mod} {head}"
 
     # 2. Check unindexed external proper nouns & ALL-CAPS acronyms (zero hardcoded competitor lists)
-    #    Split into sentences so sentence-initial capitalized words aren't misread as proper nouns,
-    #    except ALL-CAPS acronyms >= 2 chars (e.g., HELOC, IRA, HSA, ACH, ZELLE, AMEX).
+    #    Skip harmless travel/country destinations when the top chunk already matches international/travel/KYC policy
     sentences = re.split(r"[.!?]+\s+", query.strip())
     for sent in sentences:
-        # Preserve hyphenated doc IDs like POL-WIRE-002 before word scanning
         raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", sent)
         for pos, raw_tok in enumerate(raw_tokens):
-            tok = raw_tok.rstrip("'s") if raw_tok.endswith("'s") else raw_tok
+            tok = raw_tok[:-2] if raw_tok.lower().endswith("'s") else raw_tok
             if len(tok) <= 1 or _DOC_ID_TOKEN_RE.match(tok):
                 continue
             low = tok.lower()
             if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS:
                 continue
-            # Skip person names introduced after "I am <Name>" / "my name is <Name>"
             if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
+                continue
+            # Preserve travel/abroad destination queries ("travelling to France", "debit card in Japan")
+            prev_word = raw_tokens[pos - 1].lower() if pos > 0 else ""
+            next_word = raw_tokens[pos + 1].lower() if pos + 1 < len(raw_tokens) else ""
+            if (
+                (prev_word in _LOCATION_PREPOSITIONS or next_word in {"citizen", "citizens", "resident", "residents"})
+                and top_supports_international
+                and (top_ce is None or top_ce >= -2.5)
+            ):
                 continue
             is_all_caps_acronym = tok.isupper() and len(tok) >= 2 and tok.isalpha()
             is_mid_sentence_proper = pos > 0 and tok[0].isupper() and any(ch.islower() for ch in tok[1:])
             if (is_all_caps_acronym or is_mid_sentence_proper) and not _in_vocab(low):
                 return tok
 
-    # 3. Check explicit lowercase feature/service inquiry ("support zelle", "offer heloc", "fee for cashier")
+    # 3. Check explicit lowercase feature/service inquiry ("support zelle", "offer 401k", "fee for cashier")
     for m in _FEATURE_INQUIRY_RE.finditer(query):
         candidate = m.group(1).strip("'").lower()
         if candidate.endswith("'s"):
             candidate = candidate[:-2]
+        # Skip verb gerunds ("replacing a lost card", "wiring money") and stem-prefix matches ("replac" -> "replacement")
+        if candidate.endswith("ing") and candidate not in {"checking", "trading", "leasing", "banking"}:
+            continue
+        stem = stem_token(candidate)
+        has_stem_prefix = len(stem) >= 5 and any(v.startswith(stem) for v in corpus_vocab)
         if (
             len(candidate) >= 3
             and candidate not in _GENERIC_MODIFIERS
             and candidate not in _ENTITY_SKIP_WORDS
             and not _in_vocab(candidate)
+            and not has_stem_prefix
         ):
             return candidate
 
@@ -462,6 +505,7 @@ class RetrievedChunk:
     expiry_date: str = ""
     bm25_score: float = 0.0
     rerank_score: float | None = None
+    hybrid_score: float = 0.0
 
     def to_citation_dict(self) -> dict[str, Any]:
         snippet = self.text.strip()
@@ -647,7 +691,8 @@ class BankingRAGRetriever:
     def chunk_count(self) -> int:
         try:
             return int(self._collection.count())
-        except (AttributeError, RuntimeError):
+        except Exception:
+            # Self-heal across Chroma NotFoundError (external reset=True) or stopped Rust bindings
             self._reconnect_collection()
             return int(self._collection.count())
 
@@ -755,6 +800,7 @@ class BankingRAGRetriever:
         include_inactive: bool,
         is_historical_or_future: bool,
         has_explicit_as_of: bool,
+        max_version_diff_year: int | None = None,
     ) -> bool:
         status = str(meta.get("validity_status", "ACTIVE")).upper()
         if status == "CONFLICTING":
@@ -764,16 +810,20 @@ class BankingRAGRetriever:
         exp = _parse_iso_date(str(meta.get("expiry_date", "")))
 
         if include_inactive:
-            # Even with include_inactive=True, an explicit historical as_of_date must never leak future docs
             if has_explicit_as_of:
                 if eff is not None and eff > ref_date:
                     return False
                 if ref_date < today and status == "UPCOMING":
                     return False
+            elif max_version_diff_year is not None:
+                # Version-diff queries (e.g. "2024 to 2026") must not leak future UPCOMING schedules beyond requested years
+                if status == "UPCOMING" and eff is not None and eff.year > max_version_diff_year:
+                    return False
             return True
 
         if not is_historical_or_future:
-            if status != "ACTIVE":
+            # Roll forward UPCOMING policies automatically once their effective_date <= today
+            if status not in {"ACTIVE", "UPCOMING"}:
                 return False
             if eff is not None and eff > today:
                 return False
@@ -946,6 +996,14 @@ class BankingRAGRetriever:
             except Exception as exc:
                 logger.warning("CrossEncoder reranking skipped due to runtime error: %s", exc)
 
+        rerank_probs: dict[str, float] = {
+            cid: 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit)) / 2.2))
+            for cid, logit in rerank_logits.items()
+        }
+        # Cap un-reranked tail candidates (rank 9+) strictly on the same calibrated scale so they can
+        # NEVER leapfrog negative-logit reranked top-8 candidates or disable the CrossEncoder gate
+        tail_ce_prob = min(0.15, min(rerank_probs.values())) if rerank_probs else 0.0
+
         results: list[RetrievedChunk] = []
         for cid, base_score, d_sim, b_norm in prelim:
             meta = self._cached_metas[cid]
@@ -953,9 +1011,8 @@ class BankingRAGRetriever:
             doc_id = str(meta["document_id"])
             prod_name = str(meta["product_name"])
             logit = rerank_logits.get(cid)
-            if logit is not None:
-                # Temperature-scaled sigmoid keeps well-calibrated [0, 1] confidence while preserving rerank order
-                ce_prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit)) / 2.2))
+            if rerank_logits:
+                ce_prob = rerank_probs[cid] if cid in rerank_probs else tail_ce_prob
                 final_score = min(1.0, 0.72 * base_score + 0.28 * ce_prob)
             else:
                 final_score = base_score
@@ -966,6 +1023,7 @@ class BankingRAGRetriever:
                     chunk_id=cid,
                     text=text,
                     score=final_score,
+                    hybrid_score=base_score,
                     dense_score=d_sim,
                     bm25_score=b_norm,
                     rerank_score=logit,
@@ -1061,6 +1119,12 @@ class BankingRAGRetriever:
 
         cat_filter = category.strip().lower() if category else None
         chroma_where = {"product_category": cat_filter} if cat_filter else None
+        mentioned_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", query)]
+        max_version_diff_year = (
+            (max(mentioned_years) if mentioned_years else today.year)
+            if is_version_diff
+            else None
+        )
 
         # Partition corpus chunk IDs cleanly honoring category + temporal effective window
         eligible_ids: set[str] = set()
@@ -1078,22 +1142,24 @@ class BankingRAGRetriever:
                 include_inactive=include_inactive or is_version_diff,
                 is_historical_or_future=is_historical_or_future,
                 has_explicit_as_of=explicit_date is not None,
+                max_version_diff_year=max_version_diff_year,
             ):
                 eligible_ids.add(cid)
 
-        # For future point-in-time queries, prefer UPCOMING versions over older ACTIVE versions of the same product
-        if is_historical_or_future and ref_date > today:
-            upcoming_products = {
+        # When ref_date >= today (including wall-clock roll-forward when today >= UPCOMING effective_date),
+        # prefer newly effective UPCOMING versions over older ACTIVE versions of the same product
+        if ref_date >= today and not (include_inactive or is_version_diff):
+            rolled_products = {
                 str(self._cached_metas[cid].get("product_name", ""))
                 for cid in eligible_ids
                 if str(self._cached_metas[cid].get("validity_status", "")).upper() == "UPCOMING"
             }
-            if upcoming_products:
+            if rolled_products:
                 eligible_ids = {
                     cid
                     for cid in eligible_ids
                     if not (
-                        str(self._cached_metas[cid].get("product_name", "")) in upcoming_products
+                        str(self._cached_metas[cid].get("product_name", "")) in rolled_products
                         and str(self._cached_metas[cid].get("validity_status", "")).upper() != "UPCOMING"
                     )
                 }
@@ -1189,16 +1255,23 @@ class BankingRAGRetriever:
         superseded_chunks = [c for c in inactive_candidates if c.validity_status == "SUPERSEDED"]
         upcoming_chunks = [c for c in inactive_candidates if c.validity_status == "UPCOMING"]
 
-        # 1. Explicit pre-tagged CONFLICTING sources check (must outscore EXPIRED candidates too)
+        # 1. Explicit pre-tagged CONFLICTING sources check (enforced on any ref_date where conflict docs are effective)
+        active_baseline = best_active.hybrid_score if best_active is not None else 0.0
+        effective_conflicts = [
+            c
+            for c in conflict_chunks
+            if (_parse_iso_date(c.effective_date) is None or _parse_iso_date(c.effective_date) <= ref_date)
+        ]
         if (
-            not is_historical_or_future
-            and conflict_chunks
-            and conflict_chunks[0].score >= self.INACTIVE_MATCH_THRESHOLD
-            and (not expired_chunks or conflict_chunks[0].score >= expired_chunks[0].score)
-            and (best_active is None or conflict_chunks[0].score > best_active.score + 0.03)
+            not is_version_diff
+            and effective_conflicts
+            and effective_conflicts[0].score >= self.INACTIVE_MATCH_THRESHOLD
+            and effective_conflicts[0].dense_score >= 0.42
+            and (not expired_chunks or effective_conflicts[0].score >= expired_chunks[0].score)
+            and (best_active is None or effective_conflicts[0].score > active_baseline + 0.03)
         ):
-            conflict_group = conflict_chunks[0].conflict_group
-            group_chunks = [c for c in conflict_chunks if c.conflict_group == conflict_group] or conflict_chunks[:2]
+            conflict_group = effective_conflicts[0].conflict_group
+            group_chunks = [c for c in effective_conflicts if c.conflict_group == conflict_group] or effective_conflicts[:2]
             return RetrievalResult(
                 query=query,
                 chunks=[],
@@ -1235,23 +1308,29 @@ class BankingRAGRetriever:
                     as_of_date=ref_date_str,
                 )
 
-        # 3. Expired-only check (only when asking about current policy, not historical lookup)
+        # 3. Expired-only check (apples-to-apples hybrid score + dense floor; enforced whenever ref_date > expiry_date)
+        already_expired = [
+            c
+            for c in expired_chunks
+            if (_parse_iso_date(c.expiry_date) is None or ref_date > _parse_iso_date(c.expiry_date))
+        ]
         if (
-            not is_historical_or_future
-            and expired_chunks
-            and expired_chunks[0].score >= self.INACTIVE_MATCH_THRESHOLD
-            and (best_active is None or expired_chunks[0].score > best_active.score + 0.04)
+            not is_version_diff
+            and already_expired
+            and already_expired[0].score >= self.INACTIVE_MATCH_THRESHOLD
+            and already_expired[0].dense_score >= 0.50
+            and (best_active is None or already_expired[0].score > active_baseline + 0.04)
         ):
             return RetrievalResult(
                 query=query,
                 chunks=[],
-                obsolete_chunks=expired_chunks[:2],
+                obsolete_chunks=already_expired[:2],
                 abstain=True,
                 abstain_reason="OBSOLETE_SOURCE_ONLY",
                 superseded_notice=(
-                    f"Only an EXPIRED document ({expired_chunks[0].document_id} v{expired_chunks[0].version}, "
-                    f"effective {expired_chunks[0].effective_date}"
-                    f"{', expired ' + expired_chunks[0].expiry_date if expired_chunks[0].expiry_date else ''}) "
+                    f"Only an EXPIRED document ({already_expired[0].document_id} v{already_expired[0].version}, "
+                    f"effective {already_expired[0].effective_date}"
+                    f"{', expired ' + already_expired[0].expiry_date if already_expired[0].expiry_date else ''}) "
                     "matches this query; no active policy exists."
                 ),
                 conflict_detected=False,
@@ -1308,11 +1387,13 @@ class BankingRAGRetriever:
             obsolete_fallback = (
                 [best_inactive]
                 if (
-                    not is_historical_or_future
+                    not is_version_diff
                     and ungrounded_entity is None
                     and best_inactive is not None
                     and best_inactive.validity_status == "EXPIRED"
+                    and best_inactive.dense_score >= 0.50
                     and best_inactive.score >= self.INACTIVE_MATCH_THRESHOLD
+                    and (_parse_iso_date(best_inactive.expiry_date) is None or ref_date > _parse_iso_date(best_inactive.expiry_date))
                 )
                 else []
             )
@@ -1356,10 +1437,11 @@ class BankingRAGRetriever:
 
         if is_historical_or_future and ref_date < today:
             top_hist = selected[0]
+            end_verb = "expired" if top_hist.validity_status == "EXPIRED" else "superseded"
             notice_parts.append(
                 f"Historical point-in-time policy as of {ref_date_str}: "
                 f"{top_hist.document_id} v{top_hist.version} (effective {top_hist.effective_date}"
-                f"{', superseded ' + top_hist.expiry_date if top_hist.expiry_date else ''})."
+                f"{', ' + end_verb + ' ' + top_hist.expiry_date if top_hist.expiry_date else ''})."
             )
         elif is_historical_or_future and ref_date > today:
             top_fut = selected[0]
@@ -1382,10 +1464,16 @@ class BankingRAGRetriever:
                     f"(effective {replacement.effective_date}) supersedes obsolete "
                     f"{old.document_id} v{old.version} (effective {old.effective_date})."
                 )
-            # Independent check so UPCOMING policy notices (e.g. POL-WIRE-003) are never masked by SUPERSEDED!
+            # Only surface UPCOMING notices for policies whose effective_date is STILL strictly in the future (> today)
             if upcoming_chunks:
                 top_prod = selected[0].product_name
-                matching_upcoming = [u for u in upcoming_chunks if u.product_name == top_prod and u.score >= 0.40]
+                matching_upcoming = [
+                    u
+                    for u in upcoming_chunks
+                    if u.product_name == top_prod
+                    and u.score >= 0.40
+                    and (_parse_iso_date(u.effective_date) is not None and _parse_iso_date(u.effective_date) > today)
+                ]
                 if matching_upcoming:
                     u = matching_upcoming[0]
                     notice_parts.append(

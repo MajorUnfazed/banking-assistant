@@ -259,14 +259,16 @@ def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metad
     assert "POL-FAKE-999" not in empty_check.text
 
     # 2. Metadata mismatch (wrong version/date on real doc ID) + ungrounded dollar figure caught
+    #    AND "**Verified Sources:**" MUST NOT be stamped onto a hallucinated numeric claim!
     retrieved = [
         {
             "document_id": "POL-WIRE-002",
             "version": "2.0",
             "effective_date": "2026-07-01",
             "section": "Domestic Wire Transfers",
+            "page": None,
             "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
-            "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers.",
+            "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers; cut-off 4:00 PM.",
         }
     ]
     spoof = verify_citations(
@@ -277,6 +279,33 @@ def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metad
     assert "CITATION_METADATA_MISMATCH" in spoof.flags
     assert "UNVERIFIED_NUMERIC_CLAIM" in spoof.flags
     assert "$999" in spoof.unverified_claims
+    assert "**Verified Sources:**" not in spoof.text
+
+    # 2b. Cross-unit numeric bypass ($20 -> 20%, 4:00 PM -> 4%) and $0 hallucination caught
+    cross_unit = verify_citations(
+        "The fee is $0.00 and APR is 20% and rate is 4% [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in cross_unit.flags
+    assert {"$0", "%20", "%4"}.issubset(set(cross_unit.unverified_claims))
+
+    # 2c. Fake section, fake page (p.99 on pageless doc), and missing version/date rejected
+    fake_sec = verify_citations(
+        "The fee is $20.00 [POL-WIRE-002 | v2.0 | Invented Section | p.99 | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "CITATION_METADATA_MISMATCH" in fake_sec.flags
+    assert "POL-WIRE-002" in fake_sec.hallucinated_doc_ids
+
+    missing_meta = verify_citations(
+        "The fee is $20.00 [POL-WIRE-002 | garbage].",
+        retrieved,
+        abstained=False,
+    )
+    assert "CITATION_METADATA_MISMATCH" in missing_meta.flags
+    assert "POL-WIRE-002" in missing_meta.hallucinated_doc_ids
 
     # 3. Voluntary abstention does NOT append **Verified Sources:**
     vol_ans = "Horizon Sandbox Bank does not offer auto insurance policies."

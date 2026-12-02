@@ -181,11 +181,34 @@ async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.M
         assert is_stale is False
         assert cache_hit is False
 
-        # Non-ECB pegged currency (AED) must NEVER be falsely attributed to live ECB
+        # Non-ECB pegged currency (AED) must NEVER be falsely attributed to live ECB (including AED/AED identity)
         _aed_rate, _aed_raw, _aed_ts, aed_source, aed_stale, _ = await fx_server._lookup_rate("USD", "AED")
         assert "ECB" not in aed_source and "Frankfurter" not in aed_source
         assert "Pegged" in aed_source or "Reference" in aed_source
         assert aed_stale is False
+
+        _id_rate, _id_raw, _id_ts, aed_id_source, aed_id_stale, _ = await fx_server._lookup_rate("AED", "AED")
+        assert _id_rate == Decimal("1.000000")
+        assert "ECB" not in aed_id_source and "Frankfurter" not in aed_id_source
+        assert aed_id_stale is False
+
+    # Corrupt upstream payload (zero/negative rate) must fall back cleanly instead of DivisionByZero
+    fx_server.clear_fx_cache()
+    bad_resp = MagicMock()
+    bad_resp.raise_for_status = MagicMock()
+    bad_resp.json.return_value = {"base": "USD", "rates": {"EUR": 0, "GBP": -0.5}}
+    mock_client.get = AsyncMock(return_value=bad_resp)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        safe_rate, _r, _t, safe_src, safe_stale, _ = await fx_server._lookup_rate("EUR", "USD")
+        assert safe_rate > Decimal("0")
+        assert "Offline Fallback" in safe_src
+        assert safe_stale is True
+
+    # Re-populate warm live cache before testing warm-cache stale fallback
+    fx_server.clear_fx_cache()
+    mock_client.get = AsyncMock(return_value=fake_resp)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        await fx_server._lookup_rate("USD", "EUR")
 
     # Warm-cache network failure after TTL expires: falls back to cached live rate marked STALE
     fx_server._RATE_CACHE.clear()

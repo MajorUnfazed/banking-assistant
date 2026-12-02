@@ -41,7 +41,7 @@ from backend.schemas import (
     MeResponse,
 )
 from rag.ingest import get_sentence_transformer
-from rag.retriever import BankingRAGRetriever
+from rag.retriever import BankingRAGRetriever, get_cross_encoder
 from shared.config import settings
 from shared.fx_state import get_fx_runtime_flags, set_fx_runtime_flags
 from shared.security import (
@@ -88,7 +88,11 @@ def create_app(
         await mcp_mgr.start()
         warmup_task: asyncio.Task[Any] | None = None
         if not force_deterministic:
-            warmup_task = asyncio.create_task(asyncio.to_thread(get_sentence_transformer))
+            def _warmup_models() -> None:
+                get_sentence_transformer()
+                get_cross_encoder()
+
+            warmup_task = asyncio.create_task(asyncio.to_thread(_warmup_models))
         logger.info("Banking Assistant FastAPI backend started (RAG chunks=%d)", rag_retriever.chunk_count())
         try:
             yield

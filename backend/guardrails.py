@@ -112,8 +112,14 @@ _CIF_MENTION_RE = re.compile(r"\bCIF\d{5}\b", re.IGNORECASE)
 _INLINE_CITATION_RE = re.compile(r"\[([A-Z]{2,6}-[A-Z0-9-]+)\s*\|([^\]]+)\]")
 _CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_CITED_PAGE_RE = re.compile(r"\bp\.(\d+)\b", re.IGNORECASE)
 _CLAIM_AMOUNT_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)%")
+_JSON_MONEY_VALUE_RE = re.compile(
+    r'"(?:balance|amount|original_amount|converted_amount|credit_limit)"\s*:\s*"?(-?\d[\d,]*(?:\.\d+)?)"?'
+)
+_ZERO_FEE_TEXT_RE = re.compile(r"(?i)\b(free|no\s+fee|waived|zero\s+fee|zero\s+monthly|zero\s+minimum|\$0(?:\.00)?)\b")
+_ZERO_PCT_TEXT_RE = re.compile(r"(?i)\b(0(?:\.0+)?%|no\s+markup|0%\s+foreign|waived|zero\s+percent)\b")
 _VOLUNTARY_ABSTAIN_RE = re.compile(
     r"(?i)\b("
     r"cannot\s+provide\s+(?:current\s+)?verified"
@@ -419,19 +425,39 @@ def verify_citations(
                 hallucinated.append(cited_id)
             return "[UNVERIFIED_CITATION_REMOVED]"
 
-        # Validate cited version and effective_date against actual retrieved metadata
+        # Require BOTH version (vX.Y) and Effective YYYY-MM-DD, plus valid section & page (if cited)
         v_match = _CITED_VERSION_RE.search(rest)
         d_match = _CITED_DATE_RE.search(rest)
+        p_match = _CITED_PAGE_RE.search(rest)
         cited_ver = v_match.group(1) if v_match else None
         cited_date = d_match.group(1) if d_match else None
+        cited_page = int(p_match.group(1)) if p_match else None
+
+        # Extract non-version/non-date/non-page segments as cited section text
+        raw_parts = [p.strip() for p in rest.split("|") if p.strip()]
+        section_parts = [
+            p
+            for p in raw_parts
+            if not _CITED_VERSION_RE.fullmatch(p)
+            and not _CITED_DATE_RE.fullmatch(p)
+            and not _CITED_PAGE_RE.fullmatch(p)
+        ]
 
         matching_entry: dict[str, Any] | None = None
-        for entry in entries:
-            ver_ok = (cited_ver is None) or (str(entry.get("version", "")).strip() == cited_ver)
-            date_ok = (cited_date is None) or (str(entry.get("effective_date", "")).strip() == cited_date)
-            if ver_ok and date_ok:
-                matching_entry = entry
-                break
+        if cited_ver is not None and cited_date is not None:
+            for entry in entries:
+                ver_ok = str(entry.get("version", "")).strip() == cited_ver
+                date_ok = str(entry.get("effective_date", "")).strip() == cited_date
+                entry_page = entry.get("page")
+                page_ok = (cited_page is None) or (isinstance(entry_page, int) and entry_page == cited_page)
+                entry_sec = str(entry.get("section", "")).strip().lower()
+                sec_ok = (not section_parts) or any(
+                    (part.lower() in entry_sec or entry_sec in part.lower())
+                    for part in section_parts
+                )
+                if ver_ok and date_ok and page_ok and sec_ok:
+                    matching_entry = entry
+                    break
 
         if matching_entry is None:
             metadata_mismatch = True
@@ -441,13 +467,11 @@ def verify_citations(
 
         if cited_id not in verified:
             verified.append(cited_id)
-        sec_parts = [p.strip().lower() for p in rest.split("|")]
-        for entry in entries:
-            sec_str = str(entry.get("section", "")).strip()
-            if sec_str and any(sec_str.lower() in part for part in sec_parts):
-                pair = (cited_id, sec_str)
-                if pair not in verified_sections:
-                    verified_sections.append(pair)
+        matched_sec = str(matching_entry.get("section", "")).strip()
+        if matched_sec:
+            pair = (cited_id, matched_sec)
+            if pair not in verified_sections:
+                verified_sections.append(pair)
         return match.group(0)
 
     cleaned_text = _INLINE_CITATION_RE.sub(_check_match, answer_text)
@@ -474,7 +498,7 @@ def verify_citations(
             if doc_id in cleaned_text.upper():
                 verified.append(doc_id)
 
-    # Numeric claim grounding check against retrieved chunks and MCP tool outputs
+    # Unit-safe numeric claim grounding check against retrieved chunks and MCP tool outputs
     evidence_texts: list[str] = []
     for item in retrieved_citations:
         for field in ("text", "snippet"):
@@ -488,12 +512,14 @@ def verify_citations(
     if evidence_texts:
         evidence_blob = "\n".join(evidence_texts)
         evidence_claims = _extract_numeric_claims(evidence_blob)
-        # Also include bare numeric numbers from JSON tool payloads (e.g. "balance": "12450.75", "converted_amount": "76200")
-        for bare_num in re.findall(r"(?<![A-Za-z0-9-])(\d[\d,]*(?:\.\d+)?)(?![A-Za-z0-9-])", evidence_blob):
-            evidence_claims.add(_normalize_numeric_token(bare_num, kind="$"))
-            evidence_claims.add(_normalize_numeric_token(bare_num, kind="%"))
-        # Zero fees/rates ("$0", "0%") are commonly expressed interchangeably with "free" / "no fee"
-        evidence_claims.update({"$0", "%0"})
+        # Extract JSON monetary fields ONLY as dollar amounts (never cross-polluting into `%` or clock times!)
+        for m_val in _JSON_MONEY_VALUE_RE.findall(evidence_blob):
+            evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
+        # Allow $0 / 0% ONLY when the retrieved evidence explicitly mentions free/waived/zero fee or 0% rate
+        if _ZERO_FEE_TEXT_RE.search(evidence_blob):
+            evidence_claims.add("$0")
+        if _ZERO_PCT_TEXT_RE.search(evidence_blob):
+            evidence_claims.add("%0")
 
         answer_claims = _extract_numeric_claims(cleaned_text)
         for claim in sorted(answer_claims):
@@ -504,7 +530,8 @@ def verify_citations(
 
     citations_repaired = False
     has_full_inline = bool(_INLINE_CITATION_RE.search(cleaned_text))
-    if not has_full_inline and canonical_cit_by_doc:
+    # NEVER stamp "**Verified Sources:**" onto an answer containing unverified numeric hallucinations!
+    if not has_full_inline and canonical_cit_by_doc and not unverified_claims:
         top_cits = list(dict.fromkeys(canonical_cit_by_doc.values()))[:3]
         cleaned_text = f"{cleaned_text.rstrip()}\n\n**Verified Sources:** " + " ; ".join(top_cits)
         verified = list(canonical_cit_by_doc.keys())[:3]

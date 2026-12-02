@@ -196,13 +196,25 @@ async def _fetch_live_usd_rates(
         for code, val in raw_rates.items():
             code_u = str(code).upper()
             if code_u in USD_BASE_RATES:
-                merged[code_u] = Decimal(str(val))
+                try:
+                    dec_val = Decimal(str(val))
+                except InvalidOperation as exc:
+                    raise ValueError(f"Non-numeric live FX rate for {code_u}: {val!r}") from exc
+                if not dec_val.is_finite() or dec_val <= Decimal("0"):
+                    raise ValueError(f"Invalid non-positive live FX rate for {code_u}: {val!r}")
+                merged[code_u] = dec_val
                 live_syms.add(code_u)
+        if len(live_syms) <= 1:
+            raise ValueError("Live FX payload contained zero valid positive currency rates")
 
         _LIVE_TABLE_CACHE = (merged, live_syms, now)
         return merged, live_syms, now, FX_LIVE_SOURCE, False
     except Exception as exc:
-        logger.warning("Live FX provider unavailable (%s); falling back gracefully.", exc)
+        logger.warning(
+            "Live FX provider unavailable (%s: %s); falling back gracefully.",
+            type(exc).__name__,
+            exc,
+        )
         if _LIVE_TABLE_CACHE is not None:
             cached_table, cached_live_syms, cached_ts = _LIVE_TABLE_CACHE
             return cached_table, cached_live_syms, cached_ts, FX_LIVE_STALE_SOURCE, True
@@ -220,10 +232,14 @@ async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, dateti
     now = datetime.now(UTC)
 
     # Short-circuit identity pair (e.g. USD/USD) without unnecessary external HTTP calls
+    # Never attribute non-ECB pegged AED to live ECB
     if base == target:
         identity = Decimal("1.000000")
         live_enabled = env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
-        source = FX_LIVE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
+        if base == "AED":
+            source = FX_PEGGED_REFERENCE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
+        else:
+            source = FX_LIVE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
         if simulate_stale:
             stale_ts = now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
             return identity, identity, stale_ts, source, True, False

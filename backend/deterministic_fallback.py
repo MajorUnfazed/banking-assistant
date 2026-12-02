@@ -1,5 +1,6 @@
 """Deterministic fallback orchestrator supporting real MCP tools, composite multi-tool chains, and RAG."""
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -8,17 +9,19 @@ from backend.guardrails import sanitize_retrieved_text
 from backend.mcp_client import MCPToolResult
 from rag.retriever import RetrievalResult
 
-_CURRENCY_CODES = r"(USD|EUR|GBP|INR|JPY|CAD|AUD|SGD|CHF|AED|XYZ|BTC|ZZZ)"
+_KNOWN_CURRENCIES = r"(USD|EUR|GBP|INR|JPY|CAD|AUD|SGD|CHF|AED|XYZ|BTC|ZZZ)"
+_ANY_ISO_CODE = r"([A-Za-z]{3})"
+_NON_CURRENCY_3 = frozenset({"THE", "FOR", "AND", "NOT", "CAN", "HOW", "ARE", "YOU", "OUR", "ALL", "ANY", "NEW", "OLD", "FEE", "APR", "APY", "ATM", "POS", "KYC", "NRI", "NRE", "NRO", "MAB", "LTV", "EMI"})
 _CONVERT_RE = re.compile(
-    rf"(?i)(?:convert|change|exchange|how\s+much\s+is)\s+\$?(-?[\d,]+(?:\.\d+)?)\s*{_CURRENCY_CODES}\s+(?:to|into|in)\s+{_CURRENCY_CODES}"
+    rf"(?i)(?:convert|change|exchange|how\s+much\s+is)\s+\$?(-?[\d,]+(?:\.\d+)?)\s*{_ANY_ISO_CODE}\s+(?:to|into|in)\s+{_ANY_ISO_CODE}\b"
 )
 _CONVERT_BALANCE_RE = re.compile(
-    rf"(?i)convert\s+my\s+.*?(?:balance|account|savings|checking|current).*?\b(?:to|into|in)\s+{_CURRENCY_CODES}\b"
+    rf"(?i)convert\s+my\s+.*?(?:balance|account|savings|checking|current|ACC-[A-Z0-9]+).*?\b(?:to|into|in)\s+{_ANY_ISO_CODE}\b"
 )
 _RATE_RE = re.compile(
-    rf"(?i)(?:exchange\s+rate|fx\s+rate|rate)\s+(?:for|from|between)?\s*{_CURRENCY_CODES}\s*(?:to|/|and|-)\s*{_CURRENCY_CODES}"
+    rf"(?i)(?:exchange\s+rate|fx\s+rate|rate)\s+(?:for|from|between)?\s*{_ANY_ISO_CODE}\s*(?:to|/|and|-)\s*{_ANY_ISO_CODE}\b"
 )
-_PAIR_ONLY_RE = re.compile(rf"(?i)\b{_CURRENCY_CODES}\s*(?:to|/)\s*{_CURRENCY_CODES}\b")
+_PAIR_ONLY_RE = re.compile(rf"(?i)\b{_KNOWN_CURRENCIES}\s*(?:to|/)\s*{_KNOWN_CURRENCIES}\b")
 _ACCOUNT_ID_RE = re.compile(r"\b(ACC-[A-Z0-9]+)\b", re.IGNORECASE)
 _TXN_ID_RE = re.compile(r"\b(TXN-\d+)\b", re.IGNORECASE)
 _TXN_LIMIT_RE = re.compile(r"(?i)(?:\blast|\brecent|\btop|\blimit(?:\s+of)?)\s+(\d{1,3})\b")
@@ -147,18 +150,23 @@ async def run_deterministic_fallback(
     msg = user_message.strip()
     msg_lower = msg.lower()
 
-    # 0. Composite Multi-Tool Workflow: "Convert my [checking/savings] balance to EUR [and tell me policy...]"
+    # 0. Composite Multi-Tool Workflow: "Convert my [checking/savings/ACC-A2] balance to EUR [and tell me policy...]"
     comp_conv = _CONVERT_BALANCE_RE.search(msg)
-    if comp_conv:
+    if comp_conv and comp_conv.group(1).upper() not in _NON_CURRENCY_3:
         target_ccy = comp_conv.group(1).upper()
-        bal_res, _ = await run_mcp_fn("get_account_balance", {}, cif_number, correlation_id, tool_events)
+        explicit_comp_acct = _ACCOUNT_ID_RE.search(msg)
+        bal_args = {"account_id": explicit_comp_acct.group(1).upper()} if explicit_comp_acct else {}
+        bal_res, _ = await run_mcp_fn("get_account_balance", bal_args, cif_number, correlation_id, tool_events)
         sections: list[str] = []
         if not bal_res.ok or not bal_res.data:
             sections.append(format_account_error(bal_res, "account balance"))
         else:
             accts = bal_res.data.get("accounts") or []
             chosen = None
-            if "checking" in msg_lower or "current" in msg_lower:
+            if explicit_comp_acct:
+                want_id = explicit_comp_acct.group(1).upper()
+                chosen = next((a for a in accts if a["account_id"].upper() == want_id), None)
+            elif "checking" in msg_lower or "current" in msg_lower:
                 chosen = next((a for a in accts if a["account_type"] == "CURRENT"), None)
             elif "savings" in msg_lower:
                 chosen = next((a for a in accts if "SAVINGS" in a["account_type"]), None)
@@ -193,18 +201,23 @@ async def run_deterministic_fallback(
                 else:
                     sections.append(f"**Currency Conversion:** Unavailable ({fx_res.error_code}).")
 
-        # Also answer companion policy clause if asked ("and tell me wire fee / policy / fee...")
+        # Also answer companion policy clause if asked, offloading RAG off the asyncio event loop
         if any(kw in msg_lower for kw in ("policy", "fee", "wire", "limit", "rate", "dispute", "charge")):
-            rag_res, _ = run_rag_fn(
+            comp_obsolete: list[dict[str, Any]] = []
+            rag_res, _ = await asyncio.to_thread(
+                run_rag_fn,
                 msg,
                 None,
                 citations,
                 tool_events,
                 flags,
                 customer_context=customer_context,
+                obsolete_citations_out=comp_obsolete,
             )
             if not rag_res.abstain:
                 sections.append(_render_rag_sections(rag_res, max_chunks=3))
+            else:
+                sections.append(f"**Policy Inquiry:** {format_abstained_answer(rag_res)}")
         return "\n\n".join(sections), citations, tool_events, False, flags
 
     # 1. FX Supported Currencies
@@ -221,9 +234,13 @@ async def run_deterministic_fallback(
                 flags,
             )
 
-    # 2. FX Currency Conversion (explicit numeric amount)
+    # 2. FX Currency Conversion (explicit numeric amount — supports any 3-letter ISO code for clean INVALID_CURRENCY errors)
     conv_match = _CONVERT_RE.search(msg)
-    if conv_match:
+    if (
+        conv_match
+        and conv_match.group(2).upper() not in _NON_CURRENCY_3
+        and conv_match.group(3).upper() not in _NON_CURRENCY_3
+    ):
         amount_str = conv_match.group(1).replace(",", "")
         from_ccy = conv_match.group(2).upper()
         to_ccy = conv_match.group(3).upper()
@@ -276,7 +293,11 @@ async def run_deterministic_fallback(
         if any(k in msg_lower for k in ("rate", "fx", "currency", "exchange", "convert"))
         else None
     )
-    if rate_match:
+    if (
+        rate_match
+        and rate_match.group(1).upper() not in _NON_CURRENCY_3
+        and rate_match.group(2).upper() not in _NON_CURRENCY_3
+    ):
         base_ccy = rate_match.group(1).upper()
         target_ccy = rate_match.group(2).upper()
         res, _ = await run_mcp_fn(
@@ -475,8 +496,9 @@ async def run_deterministic_fallback(
         lines.append(f"\n_As of `{res.data.get('as_of', '')}` | Source: {res.data.get('source', 'Core Ledger')}_")
         return "\n".join(lines), citations, tool_events, False, flags
 
-    # 8. Public Policy & Product RAG
-    rag_res, _ = run_rag_fn(
+    # 8. Public Policy & Product RAG (offloaded off asyncio event loop)
+    rag_res, _ = await asyncio.to_thread(
+        run_rag_fn,
         msg,
         None,
         citations,

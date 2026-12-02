@@ -230,11 +230,18 @@ def test_audit_logger_writes_masked_jsonl_with_intact_correlation_id(tmp_path: P
     assert parsed["payload"]["auth_token"] == "[REDACTED_SECRET]"
 
 
-def test_settings_rejects_placeholder_secrets_and_ensure_env_generates_valid_keys(tmp_path: Path) -> None:
+def test_settings_rejects_placeholder_secrets_and_ensure_env_generates_valid_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with pytest.raises(ValueError):
         Settings(_env_file=None, jwt_secret="replace-with-random-hex-secret", card_encryption_key=Fernet.generate_key().decode())
     with pytest.raises(ValueError):
         Settings(_env_file=None, jwt_secret="a" * 64, card_encryption_key="replace-with-fernet-key")
+
+    # Clear process env overrides so Settings genuinely validates the `.env` written by `ensure_env()`
+    for env_key in ("JWT_SECRET", "MCP_JWT_SECRET", "ADMIN_API_KEY", "CARD_ENCRYPTION_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
 
     # Simulate fresh clone `.env.example` -> `ensure_env()` produces valid cryptographic keys incl. ADMIN_API_KEY
     (tmp_path / ".env.example").write_text(

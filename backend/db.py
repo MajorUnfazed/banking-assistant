@@ -100,7 +100,7 @@ def get_customer_accounts(cif_number: str, db_path: Path | None = None) -> list[
             """
             SELECT account_id, account_number, account_type, currency, balance, status
             FROM accounts
-            WHERE cif_number = ?
+            WHERE cif_number = ? AND status != 'CLOSED'
             ORDER BY account_id ASC
             """,
             (cif_number,),

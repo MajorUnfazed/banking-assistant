@@ -324,6 +324,9 @@ def test_pdf_faq_brochure_and_segment_pdfs_ingested_with_real_page_numbers() -> 
         "How much does a money order cost at Horizon Bank?",
         "Can I open a business credit card for my LLC?",
         "Does Horizon offer a HELOC?",
+        "Does Horizon offer a 401k plan?",
+        "What is the notary fee at Horizon branches?",
+        "Can I get a car lease through Horizon?",
         "What was the Premier credit card annual fee in February 2024?",
     ],
 )
@@ -332,20 +335,40 @@ def test_held_out_unseen_out_of_corpus_queries_abstain_without_overfitting(novel
     retriever = BankingRAGRetriever()
     res = retriever.retrieve(novel_ooc_query)
     assert res.abstain is True, f"Expected OOC abstention for {novel_ooc_query!r}, got {[c.document_id for c in res.chunks]}"
+    assert res.abstain_reason == "INSUFFICIENT_EVIDENCE"
     assert res.chunks == []
 
 
-def test_temporal_edge_cases_and_malformed_as_of_date() -> None:
-    """Verify as_of_date==today keeps conflict checks, before-date parsing, include_inactive bounds, and invalid date rejection."""
+def test_benign_paraphrased_in_corpus_queries_do_not_falsely_abstain() -> None:
+    """Verify general paraphrases (age 70, NRIs, replacing lost card, women education discount, France travel) pass."""
+    retriever = BankingRAGRetriever()
+    cases = [
+        ("What is the fee for replacing a lost card?", "FAQ-RETAIL-001"),
+        ("What is the cost of wiring money internationally?", "POL-WIRE-002"),
+        ("What is the FD rate for NRIs?", "POL-SEG-001"),
+        ("Do I need to notify Horizon before travelling to France?", "FAQ-RETAIL-001"),
+        ("Can my 70 year old dad get higher FD rates?", "PROD-ACCT-SNR-001"),
+        ("Do you offer discounts for women on education loans?", "PROD-LOAN-EDU-001"),
+        ("I have not touched my account in years, will it be closed?", "FAQ-RETAIL-001"),
+    ]
+    for q, expected_doc in cases:
+        res = retriever.retrieve(q)
+        assert not res.abstain, f"False abstention on benign paraphrase: {q!r} ({res.abstain_reason}, {res.superseded_notice})"
+        assert any(c.document_id == expected_doc for c in res.chunks[:4])
+
+
+def test_temporal_edge_cases_and_malformed_as_of_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify roll-forward, historical conflicts/expiry, version-diff year caps, before-date parsing, and invalid dates."""
     retriever = BankingRAGRetriever()
 
-    # 1. Explicit as_of_date matching current reference date MUST preserve active conflict abstention
-    conflict_today = retriever.retrieve(
-        "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?",
-        as_of_date="2026-12-02",
-    )
-    assert conflict_today.abstain is True
-    assert conflict_today.abstain_reason == "CONFLICTING_SOURCES"
+    # 1. Explicit as_of_date matching current reference date AND historical 2026-06-01 MUST preserve conflict abstention
+    for check_date in ("2026-12-02", "2026-06-01"):
+        conflict_res = retriever.retrieve(
+            "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?",
+            as_of_date=check_date,
+        )
+        assert conflict_res.abstain is True
+        assert conflict_res.abstain_reason == "CONFLICTING_SOURCES"
 
     # 2. Malformed as_of_date raises ValueError instead of silently falling back to today
     with pytest.raises(ValueError, match="Invalid as_of_date"):
@@ -367,6 +390,21 @@ def test_temporal_edge_cases_and_malformed_as_of_date() -> None:
     assert all(c.document_id == "POL-WIRE-001" for c in hist_inc.chunks)
     assert "POL-WIRE-002" not in {c.document_id for c in hist_inc.chunks}
     assert "POL-WIRE-003" not in {c.document_id for c in hist_inc.chunks}
+
+    # 5. Version-diff "2024 to 2026" returns v1.0 & v2.0 without leaking future 2027 UPCOMING POL-WIRE-003
+    diff_24_26 = retriever.retrieve("How did the wire transfer fee change from 2024 to 2026?")
+    assert not diff_24_26.abstain
+    diff_ids = {c.document_id for c in diff_24_26.chunks}
+    assert {"POL-WIRE-001", "POL-WIRE-002"}.issubset(diff_ids)
+    assert "POL-WIRE-003" not in diff_ids
+
+    # 6. Wall-clock roll-forward: when RAG_REFERENCE_DATE >= 2027-01-01, POL-WIRE-003 automatically becomes active
+    monkeypatch.setenv("RAG_REFERENCE_DATE", "2027-02-01")
+    rolled = retriever.retrieve("What is the current outgoing domestic wire transfer fee?")
+    assert not rolled.abstain
+    assert rolled.chunks[0].document_id == "POL-WIRE-003"
+    assert "$22.00" in rolled.chunks[0].text
+    assert rolled.superseded_notice is None or "not yet active" not in rolled.superseded_notice
 
 
 def test_retriever_cache_invalidates_on_in_place_update_and_delete(tmp_path: Path) -> None:

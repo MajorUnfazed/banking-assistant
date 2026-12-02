@@ -43,7 +43,7 @@ mcp = FastMCP(
 class AccountBalanceItem(BaseModel):
     account_id: str = Field(description="Internal sandbox account identifier (e.g. ACC-A1).")
     masked_account_number: str = Field(description="Masked account number (ACCT-****-XXXX).")
-    account_type: str = Field(description="Account type (SAVINGS, CURRENT, FIXED_DEPOSIT).")
+    account_type: str = Field(description="Account type (SAVINGS, CURRENT, NRE_SAVINGS, FIXED_DEPOSIT).")
     currency: str = Field(description="3-letter ISO-4217 account currency code.")
     balance: str = Field(description="Decimal balance formatted to 2 decimal places.")
     status: str = Field(description="Account status (ACTIVE or FROZEN).")
@@ -84,7 +84,7 @@ class CustomerCardItem(BaseModel):
     card_last4: str = Field(description="Last 4 digits of card number.")
     masked_card_number: str = Field(description="PCI-masked card number (****-****-****-XXXX).")
     credit_limit: str | None = Field(description="Credit limit for CREDIT cards, or null for DEBIT cards.")
-    status: str = Field(description="Card status (ACTIVE, FROZEN, or CLOSED).")
+    status: str = Field(description="Card status (ACTIVE, FROZEN, BLOCKED, or CLOSED).")
 
 
 class CustomerCardsOutput(BaseModel):

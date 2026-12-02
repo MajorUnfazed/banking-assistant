@@ -33,8 +33,13 @@ BANKING_SYNONYMS: dict[str, tuple[str, ...]] = {
     "premature": ("early", "withdrawal", "penalty"),
     "elderly": ("senior", "citizen"),
     "retired": ("senior", "citizen"),
-    "65": ("senior", "citizen"),
-    "60": ("senior", "citizen"),
+    "women": ("female", "concession"),
+    "female": ("women", "concession"),
+    "nris": ("nri", "non", "resident"),
+    "abroad": ("international", "foreign", "travel", "overseas"),
+    "travelling": ("travel", "international", "abroad"),
+    "traveling": ("travel", "international", "abroad"),
+    "touched": ("dormant", "inactive", "dormancy"),
     "car": ("auto", "vehicle"),
     "vehicle": ("auto", "car"),
     "mortgage": ("home", "loan"),
@@ -55,7 +60,7 @@ BANKING_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _NO_PLURAL_STRIP_4 = frozenset({"this", "does", "news", "visa", "bias", "axis", "plus", "less", "pass", "loss", "mass", "boss"})
-_SHORT_PLURAL_MAP: dict[str, str] = {"cds": "cd", "fds": "fd"}
+_SHORT_PLURAL_MAP: dict[str, str] = {"cds": "cd", "fds": "fd", "nris": "nri", "atms": "atm"}
 
 
 def stem_token(token: str) -> str:
