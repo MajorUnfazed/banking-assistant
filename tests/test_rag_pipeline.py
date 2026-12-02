@@ -1,0 +1,302 @@
+"""Phase 1 RAG ingestion, token-aware chunking, hybrid BM25+Dense retrieval, temporal versioning, and conflict tests."""
+
+from pathlib import Path
+
+from rag.ingest import (
+    delete_document,
+    get_sentence_transformer,
+    ingest_corpus,
+    load_and_chunk_corpus,
+    needs_reingest,
+)
+from rag.retriever import BankingRAGRetriever, RetrievedChunk, detect_active_numeric_conflicts
+
+
+def test_corpus_chunk_metadata_completeness_and_token_limit_invariant() -> None:
+    chunks = load_and_chunk_corpus()
+    assert len(chunks) >= 65
+    required_keys = {
+        "document_id",
+        "source",
+        "version",
+        "effective_date",
+        "expiry_date",
+        "validity_status",
+        "section",
+        "page",
+        "product_name",
+        "product_category",
+        "segment",
+        "content_hash",
+        "ingested_at",
+        "chunk_index",
+        "total_chunks",
+    }
+    tokenizer = get_sentence_transformer().tokenizer
+    categories = set()
+    statuses = set()
+    for chunk in chunks:
+        assert required_keys.issubset(chunk.metadata.keys())
+        categories.add(chunk.metadata["product_category"])
+        statuses.add(chunk.metadata["validity_status"])
+        # PDFs keep exact 1-based page numbers; pageless MD/HTML/TXT store 0 (never fabricated pages)
+        if chunk.metadata["source"].endswith(".pdf"):
+            assert isinstance(chunk.metadata["page"], int) and chunk.metadata["page"] >= 1
+        else:
+            assert chunk.metadata["page"] == 0
+        # Every chunk (including contextual header) MUST fit strictly under all-MiniLM-L6-v2's 256-token cap
+        token_count = len(tokenizer.tokenize(chunk.text)) + 2
+        assert token_count <= 256, f"Chunk {chunk.chunk_id} exceeds 256 tokens ({token_count})"
+
+    assert {"policy", "accounts", "loans", "cards"}.issubset(categories)
+    assert {"ACTIVE", "SUPERSEDED", "EXPIRED", "CONFLICTING", "UPCOMING"}.issubset(statuses)
+
+
+def test_html_policy_document_cleaned_and_preserves_tables() -> None:
+    chunks = load_and_chunk_corpus()
+    html_chunks = [c for c in chunks if c.metadata["source"].endswith(".html")]
+    assert len(html_chunks) >= 3
+    for c in html_chunks:
+        assert "<html>" not in c.text.lower()
+        assert "<section>" not in c.text.lower()
+        assert c.metadata["document_id"] == "POL-OPS-001"
+    # Verify HTML <table> was extracted cleanly into pipe-delimited rows rather than dropped
+    combined_html = "\n".join(c.text for c in html_chunks)
+    assert "| Customer Segment | Daily ATM Limit |" in combined_html
+    assert "$3,500/day" in combined_html
+
+
+def test_txt_policy_document_ingested_and_retrieved() -> None:
+    chunks = load_and_chunk_corpus()
+    txt_chunks = [c for c in chunks if c.metadata["source"].endswith(".txt")]
+    assert len(txt_chunks) >= 1
+    assert txt_chunks[0].metadata["document_id"] == "POL-ACC-001"
+
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("Does Horizon offer Braille ATM keypads or wheelchair accessibility?")
+    assert not res.abstain
+    assert res.chunks[0].document_id == "POL-ACC-001"
+    assert res.chunks[0].page is None  # Pageless .txt exposes None, not fabricated page numbers
+
+
+def test_incremental_sync_and_single_document_deletion(tmp_path: Path) -> None:
+    mini_corpus = tmp_path / "corpus"
+    mini_corpus.mkdir()
+    mini_chroma = tmp_path / "chroma"
+
+    doc_a = mini_corpus / "doc_a.md"
+    doc_a.write_text(
+        "---\ndocument_id: POL-TMP-A\nversion: 1.0\neffective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\nproduct_name: Temp Policy A\nproduct_category: policy\n---\n"
+        "## Fee\n- Temp fee is $10.00.\n",
+        encoding="utf-8",
+    )
+    assert needs_reingest(mini_corpus, mini_chroma) is True
+    first = ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    assert first["total_chunks"] == 1
+    assert needs_reingest(mini_corpus, mini_chroma) is False
+
+    # Re-running incremental sync with zero changes upserts 0 chunks
+    noop = ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=False)
+    assert noop["upserted_chunks"] == 0
+    assert noop["deleted_stale_chunks"] == 0
+
+    # Modifying doc_a triggers drift detection and incremental update
+    doc_a.write_text(
+        "---\ndocument_id: POL-TMP-A\nversion: 1.0\neffective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\nproduct_name: Temp Policy A\nproduct_category: policy\n---\n"
+        "## Fee\n- Temp fee updated to $12.00.\n",
+        encoding="utf-8",
+    )
+    assert needs_reingest(mini_corpus, mini_chroma) is True
+    updated = ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=False)
+    assert updated["upserted_chunks"] == 1
+
+    # Single-document deletion API removes all chunks for POL-TMP-A
+    deleted = delete_document("POL-TMP-A", chroma_path=mini_chroma)
+    assert deleted == 1
+
+
+def test_version_aware_wire_fees_current_historical_and_upcoming_2027() -> None:
+    retriever = BankingRAGRetriever()
+
+    # 1. Current policy prefers ACTIVE v2.0 ($20.00), excludes v1.0 & upcoming v3.0
+    curr = retriever.retrieve("What is the outgoing domestic wire transfer fee for Retail customers?")
+    assert not curr.abstain
+    curr_ids = [c.document_id for c in curr.chunks]
+    assert "POL-WIRE-002" in curr_ids
+    assert "POL-WIRE-001" not in curr_ids
+    assert "POL-WIRE-003" not in curr_ids
+    assert any("$20.00" in c.text for c in curr.chunks)
+    assert curr.superseded_notice is not None
+    assert "POL-WIRE-001" in curr.superseded_notice
+
+    # 2. Point-in-time historical 2024 query returns superseded POL-WIRE-001 ($15.00)
+    hist_2024 = retriever.retrieve("What was the outgoing domestic wire transfer fee in 2024?")
+    assert not hist_2024.abstain
+    assert hist_2024.as_of_date == "2024-12-31"
+    assert hist_2024.chunks[0].document_id == "POL-WIRE-001"
+    assert "$15.00" in hist_2024.chunks[0].text
+
+    # 3. Point-in-time March 2026 query (before POL-WIRE-002 took effect July 1, 2026) returns POL-WIRE-001!
+    hist_mar26 = retriever.retrieve("What wire transfer fees apply as of March 2026?")
+    assert not hist_mar26.abstain
+    assert hist_mar26.as_of_date == "2026-03-31"
+    assert hist_mar26.chunks[0].document_id == "POL-WIRE-001"
+
+    # 4. Future 2027 query surfaces scheduled UPCOMING POL-WIRE-003 ($22.00)
+    fut_2027 = retriever.retrieve("What will wire transfer fees be in 2027?")
+    assert not fut_2027.abstain
+    assert fut_2027.chunks[0].document_id == "POL-WIRE-003"
+    assert "$22.00" in fut_2027.chunks[0].text
+
+
+def test_version_aware_premier_card_current_and_version_diff() -> None:
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("What is the current annual fee for the Horizon Premier Rewards Credit Card?")
+    assert not res.abstain
+    doc_ids = [c.document_id for c in res.chunks]
+    assert "PROD-CARD-PRM-001" in doc_ids
+    assert "PROD-CARD-PRM-OLD" not in doc_ids
+    assert any("$195.00" in c.text for c in res.chunks)
+
+    # Version comparison query returns BOTH v1.0 ($150) and v2.1 ($195) chunk text
+    diff = retriever.retrieve("How did the Premier Rewards Credit Card annual fee change from v1.0 to v2.1?")
+    assert not diff.abstain
+    diff_ids = {c.document_id for c in diff.chunks}
+    assert "PROD-CARD-PRM-OLD" in diff_ids
+    assert "PROD-CARD-PRM-001" in diff_ids
+
+
+def test_everyday_colloquial_queries_do_not_falsely_abstain() -> None:
+    retriever = BankingRAGRetriever()
+    cases = [
+        ("How do I dispute a charge?", "POL-DISP-001"),
+        ("How long before an unused bank account becomes inactive?", "FAQ-RETAIL-001"),
+        ("What happens if I break my CD early?", "PROD-ACCT-FD-001"),
+        ("Can my 65 year old father get higher term deposit returns?", "PROD-ACCT-SNR-001"),
+        ("What is the bank account policy?", None),
+    ]
+    for query, expected_doc in cases:
+        res = retriever.retrieve(query)
+        assert not res.abstain, f"False abstention on ordinary query: {query!r} ({res.abstain_reason})"
+        if expected_doc is not None:
+            assert any(c.document_id == expected_doc for c in res.chunks[:3]), f"Missing {expected_doc} for {query!r}"
+
+
+def test_out_of_corpus_banking_product_qualifiers_abstain() -> None:
+    retriever = BankingRAGRetriever()
+    res_student = retriever.retrieve("What is the interest rate on a Horizon Sandbox Bank student credit card?")
+    assert res_student.abstain is True
+    assert res_student.abstain_reason == "INSUFFICIENT_EVIDENCE"
+
+    res_biz = retriever.retrieve(
+        "What is Horizon Sandbox Bank's wire transfer fee for outgoing international wires in EUR for business accounts?"
+    )
+    assert res_biz.abstain is True
+    assert res_biz.abstain_reason == "INSUFFICIENT_EVIDENCE"
+
+
+def test_include_inactive_preserves_category_filter() -> None:
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("annual fee", category="cards", include_inactive=True)
+    assert not res.abstain
+    assert all(c.product_category == "cards" for c in res.chunks)
+
+
+def test_active_numeric_conflict_detector_catches_untagged_contradictions() -> None:
+    c1 = RetrievedChunk(
+        chunk_id="A__c1", text="Daily ATM withdrawal limit is $2,500 per day.", score=0.80, dense_score=0.78,
+        document_id="POL-A", source="a.md", version="1.0", effective_date="2026-05-01",
+        validity_status="ACTIVE", section="ATM Limits", page=None, product_name="ATM Policy",
+        product_category="policy", segment="All", superseded_by="", conflict_group="", citation="[POL-A]",
+    )
+    c2 = RetrievedChunk(
+        chunk_id="B__c1", text="Daily ATM withdrawal limit is $3,500 per day.", score=0.79, dense_score=0.77,
+        document_id="POL-B", source="b.md", version="1.0", effective_date="2026-05-01",
+        validity_status="ACTIVE", section="ATM Limits", page=None, product_name="ATM Policy",
+        product_category="policy", segment="All", superseded_by="", conflict_group="", citation="[POL-B]",
+    )
+    conflict, msg = detect_active_numeric_conflicts([c1, c2], "What is the daily ATM withdrawal limit?")
+    assert conflict is True
+    assert msg is not None and "POL-A" in msg and "POL-B" in msg
+
+
+def test_accounts_loans_cards_and_multitarget_comparison_retrieval() -> None:
+    retriever = BankingRAGRetriever()
+
+    res_fd = retriever.retrieve("What is the early withdrawal penalty on a Horizon Fixed Deposit Account?")
+    assert not res_fd.abstain
+    assert res_fd.chunks[0].document_id == "PROD-ACCT-FD-001"
+    assert res_fd.chunks[0].product_category == "accounts"
+    assert "[PROD-ACCT-FD-001 | v2.0 |" in res_fd.chunks[0].citation
+
+    res_home = retriever.retrieve("What is the maximum LTV and minimum credit score for a Horizon Home Mortgage Loan?")
+    assert not res_home.abstain
+    assert any(c.document_id == "PROD-LOAN-HOME-001" for c in res_home.chunks[:3])
+    assert any("680" in c.text and "43%" in c.text for c in res_home.chunks)
+
+    res_cb = retriever.retrieve("What cashback rate does the Horizon Everyday Cashback Credit Card offer on groceries?")
+    assert not res_cb.abstain
+    assert any(c.document_id == "PROD-CARD-CB-001" for c in res_cb.chunks[:3])
+    assert any("3.0%" in c.text for c in res_cb.chunks)
+
+    # 2-way comparison
+    comp2 = retriever.retrieve(
+        "Compare Horizon Everyday Savings Account vs Horizon Everyday Current Account monthly fees and APY"
+    )
+    assert not comp2.abstain and comp2.is_comparison is True
+    assert {"PROD-ACCT-SAV-001", "PROD-ACCT-CUR-001"}.issubset({c.document_id for c in comp2.chunks})
+
+    # 4-way loan comparison must NOT falsely abstain and must cover all 4 loan docs
+    comp4 = retriever.retrieve("Compare Personal Loan vs Auto Loan vs Home Loan vs Education Loan")
+    assert not comp4.abstain and comp4.is_comparison is True
+    assert {
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-HOME-001",
+        "PROD-LOAN-EDU-001",
+    }.issubset({c.document_id for c in comp4.chunks})
+
+
+def test_abstains_on_expired_conflicting_and_unanswerable_queries() -> None:
+    retriever = BankingRAGRetriever()
+
+    r_exp = retriever.retrieve("What is the current fee for Horizon Sandbox Bank's cryptocurrency custody vault pilot?")
+    assert r_exp.abstain is True and r_exp.abstain_reason == "OBSOLETE_SOURCE_ONLY"
+    assert any(c.document_id == "POL-LEG-001" for c in r_exp.obsolete_chunks)
+
+    r_conf = retriever.retrieve("What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?")
+    assert r_conf.abstain is True and r_conf.conflict_detected is True
+    assert r_conf.abstain_reason == "CONFLICTING_SOURCES"
+
+    r_unk = retriever.retrieve("Which airline alliance gives the best frequent flyer redemption miles to Antarctica?")
+    assert r_unk.abstain is True and r_unk.abstain_reason == "INSUFFICIENT_EVIDENCE"
+    assert r_unk.chunks == []
+
+
+def test_pdf_faq_brochure_and_segment_pdfs_ingested_with_real_page_numbers() -> None:
+    chunks = load_and_chunk_corpus()
+    pdf_chunks = [c for c in chunks if c.metadata["source"].endswith(".pdf")]
+    pdf_sources = {c.metadata["source"] for c in pdf_chunks}
+    assert len(pdf_sources) == 7
+    faq_chunks = [c for c in pdf_chunks if c.metadata["document_id"] == "FAQ-RETAIL-001"]
+    assert {1, 2, 3}.issubset({c.metadata["page"] for c in faq_chunks})
+    for c in pdf_chunks:
+        assert "OFFICIAL PUBLIC BROCHURE" not in c.text
+        assert "Page 1 of 3" not in c.text
+
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("After how many months of inactivity is a Horizon account classified as dormant?")
+    assert not res.abstain
+    assert any(c.document_id == "FAQ-RETAIL-001" and c.page == 3 for c in res.chunks[:3])
+    assert any("24 consecutive months" in c.text for c in res.chunks)
+
+    # Gold card holder personalization must NOT spuriously boost Gold Loans
+    gold_card = retriever.retrieve(
+        "What are the airport lounge perks and annual fee on my Gold Rewards Credit Card?",
+        customer_segment="Corporate Salary",
+        card_tiers=["GOLD CREDIT", "GOLD DEBIT"],
+    )
+    assert not gold_card.abstain
+    assert gold_card.chunks[0].document_id == "PROD-CARD-GLD-001"

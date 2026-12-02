@@ -1,0 +1,13 @@
+document_id: POL-ACC-001
+version: 1.0
+effective_date: 2026-06-01
+validity_status: ACTIVE
+product_name: Branch Accessibility and Assisted Banking Notice
+product_category: policy
+segment: All
+
+Branch Accessibility and Assisted Banking Services
+Horizon Sandbox Bank provides wheelchair-accessible branch entrances, tactile Braille ATM keypads with audio jack guidance, large-print monthly statements upon request at $0.00 fee, and priority queue assistance for Senior Citizen customers and customers with mobility or visual impairments.
+
+Telephone Sign-Language & Relay Support
+Customers may access 24/7 TDD/TTY relay banking and schedule complimentary video sign-language interpreter appointments at any retail branch with 24 hours advance notice.

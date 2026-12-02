@@ -1,0 +1,214 @@
+"""FX MCP Server protocol discovery, Decimal/ISO-4217 precision, caching, live fallback, and validation tests."""
+
+import json
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from backend.config import settings
+from backend.mcp_client import MCPClientManager
+from backend.security import mask_sensitive_text
+from mcp_servers import fx_server
+
+
+@pytest.mark.asyncio
+async def test_fx_mcp_tool_discovery_and_schemas() -> None:
+    mgr = MCPClientManager()
+    tools = await mgr.list_server_tools("fx")
+    by_name = {t["name"]: t for t in tools}
+    assert set(by_name.keys()) == {"get_exchange_rate", "convert_currency", "list_supported_currencies"}
+
+    rate_props = by_name["get_exchange_rate"]["input_schema"]["properties"]
+    assert set(rate_props.keys()) == {"base_currency", "target_currency"}
+    assert all(p.get("description") for p in rate_props.values())
+
+    conv_props = by_name["convert_currency"]["input_schema"]["properties"]
+    assert set(conv_props.keys()) == {"amount", "from_currency", "to_currency"}
+    assert all(p.get("description") for p in conv_props.values())
+    assert by_name["convert_currency"].get("output_schema") is not None
+
+
+@pytest.mark.asyncio
+async def test_fx_exchange_rate_exact_decimal_and_metadata() -> None:
+    mgr = MCPClientManager()
+    res = await mgr.call_fx_tool(
+        "get_exchange_rate",
+        {"base_currency": "usd", "target_currency": "eur"},
+        trace_id="fx-test-1",
+    )
+    assert res.ok is True
+    assert res.data is not None
+    assert res.data["base_currency"] == "USD"
+    assert res.data["target_currency"] == "EUR"
+    assert res.data["rate"] == "0.920000"
+    assert res.data["is_stale"] is False
+    assert res.data["timestamp"].endswith("Z")
+    assert "Synthetic" in res.data["source"]
+
+
+@pytest.mark.asyncio
+async def test_fx_convert_currency_exact_decimal_rounding_jpy_zero_dp_and_numeric_amount() -> None:
+    mgr = MCPClientManager()
+    await mgr.start()
+    try:
+        # 1 EUR -> USD = 1 / 0.92 = 1.086957; 100.01 * 1.086957 = 108.71
+        res = await mgr.call_fx_tool(
+            "convert_currency",
+            {"amount": "100.01", "from_currency": "EUR", "to_currency": "USD"},
+            trace_id="fx-test-2",
+        )
+        assert res.ok is True
+        assert res.data["rate"] == "1.086957"
+        assert res.data["converted_amount"] == "108.71"
+        assert Decimal(res.data["converted_amount"]) == Decimal("108.71")
+
+        # Numeric JSON amount (int) accepted cleanly AND JPY formatted to 0 ISO-4217 decimal places!
+        jpy_res = await mgr.call_fx_tool(
+            "convert_currency",
+            {"amount": 100, "from_currency": "USD", "to_currency": "JPY"},
+            trace_id="fx-test-jpy",
+        )
+        assert jpy_res.ok is True
+        assert jpy_res.data["original_amount"] == "100.00"
+        assert jpy_res.data["converted_amount"] == "15240"
+        assert "." not in jpy_res.data["converted_amount"]
+
+        # 10+ digit FX output is NEVER corrupted by PII mobile masking regex
+        big_jpy = await mgr.call_fx_tool(
+            "convert_currency",
+            {"amount": 10000000, "from_currency": "USD", "to_currency": "JPY"},
+            trace_id="fx-test-big",
+        )
+        assert big_jpy.ok is True
+        rendered = f"{big_jpy.data['original_amount']} USD = {big_jpy.data['converted_amount']} JPY"
+        assert mask_sensitive_text(rendered) == rendered
+
+        # Supported currencies discovery tool
+        currs = await mgr.call_fx_tool("list_supported_currencies", {}, trace_id="fx-test-currs")
+        assert currs.ok is True
+        assert currs.data["count"] == 10
+        jpy_entry = next(c for c in currs.data["currencies"] if c["code"] == "JPY")
+        assert jpy_entry["minor_units"] == 0
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_fx_in_memory_ttl_cache_hit_across_persistent_session() -> None:
+    mgr = MCPClientManager()
+    await mgr.start()
+    try:
+        first = await mgr.call_fx_tool(
+            "get_exchange_rate",
+            {"base_currency": "USD", "target_currency": "GBP"},
+            trace_id="fx-cache-1",
+        )
+        second = await mgr.call_fx_tool(
+            "get_exchange_rate",
+            {"base_currency": "USD", "target_currency": "GBP"},
+            trace_id="fx-cache-2",
+        )
+        assert first.ok and second.ok
+        assert first.data["cache_hit"] is False
+        assert second.data["cache_hit"] is True
+        assert first.data["rate"] == second.data["rate"] == "0.790000"
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_fx_stale_data_simulation_flag_and_state_file_override() -> None:
+    mgr = MCPClientManager(env_overrides={"FX_SIMULATE_STALE": "true"})
+    res = await mgr.call_fx_tool(
+        "convert_currency",
+        {"amount": "250", "from_currency": "USD", "to_currency": "INR"},
+        trace_id="fx-stale-1",
+    )
+    assert res.ok is True
+    assert res.data is not None
+    assert res.data["is_stale"] is True
+    assert res.data["warning"] is not None
+    assert "STALE" in res.data["warning"]
+
+    # Explicit state file setting simulate_stale=False overrides FX_SIMULATE_STALE=true env var
+    state_path = settings.resolve_path(settings.fx_state_path)
+    state_path.write_text(json.dumps({"simulate_stale": False, "simulate_outage": False}), encoding="utf-8")
+    res_cleared = await mgr.call_fx_tool(
+        "get_exchange_rate",
+        {"base_currency": "USD", "target_currency": "EUR"},
+        trace_id="fx-stale-clear",
+    )
+    assert res_cleared.ok is True
+    assert res_cleared.data["is_stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_fx_outage_simulation_via_state_file() -> None:
+    state_path = settings.resolve_path(settings.fx_state_path)
+    state_path.write_text(json.dumps({"simulate_stale": False, "simulate_outage": True}), encoding="utf-8")
+
+    mgr = MCPClientManager()
+    res = await mgr.call_fx_tool(
+        "get_exchange_rate",
+        {"base_currency": "USD", "target_currency": "EUR"},
+        trace_id="fx-outage-1",
+    )
+    assert res.ok is False
+    assert res.error_code == "FX_SERVICE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify live ECB/Frankfurter API fetch parses Decimal rates and degrades cleanly when unreachable."""
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status = MagicMock()
+    fake_resp.json.return_value = {"base": "USD", "rates": {"EUR": 0.9123, "JPY": 150.5}}
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=fake_resp)
+
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        rate, _ts, source, is_stale, cache_hit = await fx_server._lookup_rate("USD", "EUR")
+        assert rate == Decimal("0.912300")
+        assert "Frankfurter" in source
+        assert is_stale is False
+        assert cache_hit is False
+
+    # Simulate network failure after TTL expires: must fall back to cached live rate marked STALE
+    fx_server._RATE_CACHE.clear()
+    monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "0")
+    mock_client.get = AsyncMock(side_effect=RuntimeError("DNS failure"))
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        rate2, _ts2, source2, is_stale2, _ = await fx_server._lookup_rate("USD", "EUR")
+        assert rate2 == Decimal("0.912300")
+        assert "Stale Fallback" in source2
+        assert is_stale2 is True
+
+    fx_server.clear_fx_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "args", "expected_code"),
+    [
+        ("get_exchange_rate", {"base_currency": "US", "target_currency": "EUR"}, "INVALID_CURRENCY"),
+        ("get_exchange_rate", {"base_currency": "USD", "target_currency": "XYZ"}, "INVALID_CURRENCY"),
+        ("convert_currency", {"amount": "-50", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "0", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "0.001", "from_currency": "USD", "to_currency": "JPY"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "abc", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "NaN", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "9999999999", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
+    ],
+)
+async def test_fx_invalid_inputs_rejected(tool_name: str, args: dict[str, str], expected_code: str) -> None:
+    mgr = MCPClientManager()
+    res = await mgr.call_fx_tool(tool_name, args, trace_id="fx-invalid")
+    assert res.ok is False
+    assert res.error_code == expected_code

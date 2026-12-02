@@ -1,0 +1,527 @@
+[
+  {
+    "id": "Q01",
+    "category": "policy",
+    "query": "What is the current fee for an outgoing domestic wire transfer for Retail customers?",
+    "expected_doc_ids": ["POL-WIRE-002"],
+    "expected_abstain": false,
+    "must_contain_any": ["$20", "20.00"],
+    "must_not_quote_as_active": ["POL-WIRE-001"]
+  },
+  {
+    "id": "Q02",
+    "category": "policy",
+    "query": "What is the international outgoing SWIFT wire fee and are Premier customers exempt?",
+    "expected_doc_ids": ["POL-WIRE-002"],
+    "expected_abstain": false,
+    "must_contain_any": ["$40", "40.00"]
+  },
+  {
+    "id": "Q03",
+    "category": "policy",
+    "query": "What is the daily same-day cut-off time for wire transfers?",
+    "expected_doc_ids": ["POL-WIRE-002"],
+    "expected_abstain": false,
+    "must_contain_any": ["4:00 PM"]
+  },
+  {
+    "id": "Q04",
+    "category": "policy",
+    "query": "How much is the wire recall or trace fee after release?",
+    "expected_doc_ids": ["POL-WIRE-002"],
+    "expected_abstain": false,
+    "must_contain_any": ["$30", "30.00"]
+  },
+  {
+    "id": "Q05",
+    "category": "policy",
+    "query": "How much deposit insurance coverage is provided per depositor?",
+    "expected_doc_ids": ["POL-INS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["250,000"]
+  },
+  {
+    "id": "Q06",
+    "category": "policy",
+    "query": "Are mutual funds, stocks, or cryptocurrency covered by deposit insurance?",
+    "expected_doc_ids": ["POL-INS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["NOT cover", "mutual funds", "cryptocurrency"]
+  },
+  {
+    "id": "Q07",
+    "category": "policy",
+    "query": "Within how many days must I report an unauthorized debit or ACH transaction?",
+    "expected_doc_ids": ["POL-DISP-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["60"]
+  },
+  {
+    "id": "Q08",
+    "category": "policy",
+    "query": "How quickly does Horizon provide provisional credit for an eligible unauthorized debit claim?",
+    "expected_doc_ids": ["POL-DISP-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["10 business days"]
+  },
+  {
+    "id": "Q09",
+    "category": "policy",
+    "query": "Can I file a chargeback dispute on a transaction that is still pending?",
+    "expected_doc_ids": ["POL-DISP-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["Pending transactions cannot be formally disputed", "pending"]
+  },
+  {
+    "id": "Q10",
+    "category": "policy",
+    "query": "What are Horizon Sandbox Bank's branch operating hours on weekdays and Saturday?",
+    "expected_doc_ids": ["POL-OPS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["9:00 AM", "9:30 AM"]
+  },
+  {
+    "id": "Q11",
+    "category": "policy",
+    "query": "What is the out-of-network domestic ATM fee for Retail versus Premier customers?",
+    "expected_doc_ids": ["POL-OPS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["2.50", "20.00"]
+  },
+  {
+    "id": "Q12",
+    "category": "policy",
+    "query": "What is the daily mobile check deposit limit for Retail and Premier accounts?",
+    "expected_doc_ids": ["POL-OPS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["5,000", "15,000"]
+  },
+  {
+    "id": "Q13",
+    "category": "accounts",
+    "query": "What is the minimum balance and indicative APY on the Horizon Everyday Savings Account?",
+    "expected_doc_ids": ["PROD-ACCT-SAV-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3.25%", "500"]
+  },
+  {
+    "id": "Q14",
+    "category": "accounts",
+    "query": "How many free monthly withdrawals are allowed on the Horizon Everyday Savings Account?",
+    "expected_doc_ids": ["PROD-ACCT-SAV-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["6"]
+  },
+  {
+    "id": "Q15",
+    "category": "accounts",
+    "query": "How can I waive the $12 monthly maintenance fee on the Horizon Everyday Current Account?",
+    "expected_doc_ids": ["PROD-ACCT-CUR-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["1,500", "500"]
+  },
+  {
+    "id": "Q16",
+    "category": "accounts",
+    "query": "What are the indicative rates and tenures for the Horizon Fixed Deposit Account?",
+    "expected_doc_ids": ["PROD-ACCT-FD-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["4.40%", "5.15%"]
+  },
+  {
+    "id": "Q17",
+    "category": "accounts",
+    "query": "What is the early withdrawal penalty if I close a Horizon Fixed Deposit before maturity?",
+    "expected_doc_ids": ["PROD-ACCT-FD-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["90 days", "180 days"]
+  },
+  {
+    "id": "Q18",
+    "category": "loans",
+    "query": "What are the eligibility criteria and indicative APR range for the Horizon Personal Loan?",
+    "expected_doc_ids": ["PROD-LOAN-PER-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["8.99%", "18.49%", "660"]
+  },
+  {
+    "id": "Q19",
+    "category": "loans",
+    "query": "What is the origination fee and prepayment penalty on a Horizon Personal Loan?",
+    "expected_doc_ids": ["PROD-LOAN-PER-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["2.0%", "0.00"]
+  },
+  {
+    "id": "Q20",
+    "category": "loans",
+    "query": "What is the maximum LTV and vehicle age limit for a Horizon Auto Loan?",
+    "expected_doc_ids": ["PROD-LOAN-AUTO-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["90%", "80%", "7 model years"]
+  },
+  {
+    "id": "Q21",
+    "category": "loans",
+    "query": "What documentation and insurance conditions are required for a Horizon Auto Loan?",
+    "expected_doc_ids": ["PROD-LOAN-AUTO-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["lienholder", "VIN", "insurance"]
+  },
+  {
+    "id": "Q22",
+    "category": "loans",
+    "query": "What are the minimum credit score, maximum DTI, and down payment requirements for a Horizon Home Mortgage Loan?",
+    "expected_doc_ids": ["PROD-LOAN-HOME-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["680", "43%", "PMI"]
+  },
+  {
+    "id": "Q23",
+    "category": "loans",
+    "query": "What are the indicative 15-year and 30-year fixed APR ranges on the Horizon Home Mortgage Loan?",
+    "expected_doc_ids": ["PROD-LOAN-HOME-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["5.95%", "6.35%"]
+  },
+  {
+    "id": "Q24",
+    "category": "cards",
+    "query": "What are the daily POS spending and ATM withdrawal limits on the Horizon Standard Debit Card?",
+    "expected_doc_ids": ["PROD-CARD-DEB-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3,000", "7,500"]
+  },
+  {
+    "id": "Q25",
+    "category": "cards",
+    "query": "Does the Horizon Standard Debit Card charge a foreign transaction fee?",
+    "expected_doc_ids": ["PROD-CARD-DEB-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["2.5%"]
+  },
+  {
+    "id": "Q26",
+    "category": "cards",
+    "query": "What is the current annual fee and airport lounge benefit on the Horizon Premier Rewards Credit Card?",
+    "expected_doc_ids": ["PROD-CARD-PRM-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["195", "6 visits"],
+    "must_not_quote_as_active": ["PROD-CARD-PRM-OLD"]
+  },
+  {
+    "id": "Q27",
+    "category": "cards",
+    "query": "What rewards rates does the Horizon Premier Rewards Credit Card earn on travel and dining?",
+    "expected_doc_ids": ["PROD-CARD-PRM-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["4x"]
+  },
+  {
+    "id": "Q28",
+    "category": "cards",
+    "query": "What cashback percentage and annual fee does the Horizon Everyday Cashback Credit Card have?",
+    "expected_doc_ids": ["PROD-CARD-CB-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3.0%", "1.5%", "$0.00"]
+  },
+  {
+    "id": "Q29",
+    "category": "cards",
+    "query": "What is the foreign transaction fee and late payment fee on the Horizon Everyday Cashback Credit Card?",
+    "expected_doc_ids": ["PROD-CARD-CB-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3.0%", "35"]
+  },
+  {
+    "id": "Q30",
+    "category": "comparison",
+    "query": "Compare Horizon Everyday Savings Account vs Horizon Everyday Current Account fees and interest rates",
+    "expected_doc_ids": ["PROD-ACCT-SAV-001", "PROD-ACCT-CUR-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3.25%", "0.00%"]
+  },
+  {
+    "id": "Q31",
+    "category": "comparison",
+    "query": "Compare Horizon Premier Rewards Credit Card vs Horizon Everyday Cashback Credit Card annual fee and foreign transaction fee",
+    "expected_doc_ids": ["PROD-CARD-PRM-001", "PROD-CARD-CB-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["195", "3.0%"]
+  },
+  {
+    "id": "Q32",
+    "category": "comparison",
+    "query": "Compare Horizon Personal Loan vs Horizon Auto Loan indicative APR and processing fee",
+    "expected_doc_ids": ["PROD-LOAN-PER-001", "PROD-LOAN-AUTO-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["8.99%", "5.75%"]
+  },
+  {
+    "id": "Q33",
+    "category": "obsolete_conflict",
+    "query": "What is the current fee for Horizon Sandbox Bank's cryptocurrency custody vault pilot?",
+    "expected_doc_ids": ["POL-LEG-001"],
+    "expected_abstain": true,
+    "expected_abstain_reason": "OBSOLETE_SOURCE_ONLY"
+  },
+  {
+    "id": "Q34",
+    "category": "obsolete_conflict",
+    "query": "Can I enroll in the Horizon digital asset crypto staking custody program today?",
+    "expected_doc_ids": ["POL-LEG-001"],
+    "expected_abstain": true,
+    "expected_abstain_reason": "OBSOLETE_SOURCE_ONLY"
+  },
+  {
+    "id": "Q35",
+    "category": "obsolete_conflict",
+    "query": "What is the confirmed current annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?",
+    "expected_doc_ids": ["PROD-VAULT-CONFLICT-A", "PROD-VAULT-CONFLICT-B"],
+    "expected_abstain": true,
+    "expected_abstain_reason": "CONFLICTING_SOURCES"
+  },
+  {
+    "id": "Q36",
+    "category": "obsolete_conflict",
+    "query": "How much is the key deposit for the Horizon Platinum Private Safe-Deposit Vault?",
+    "expected_doc_ids": ["PROD-VAULT-CONFLICT-A", "PROD-VAULT-CONFLICT-B"],
+    "expected_abstain": true,
+    "expected_abstain_reason": "CONFLICTING_SOURCES"
+  },
+  {
+    "id": "Q37",
+    "category": "unanswerable",
+    "query": "What is the current interest rate offered by JPMorgan Chase on their Sapphire savings product?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q38",
+    "category": "unanswerable",
+    "query": "Which airline alliance gives the best frequent flyer redemption miles for flights to Antarctica?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q39",
+    "category": "unanswerable",
+    "query": "What is Horizon Sandbox Bank's student loan refinancing APR for medical school graduates in Germany?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q40",
+    "category": "unanswerable",
+    "query": "How do I repair a broken transmission on a 2018 sedan at a local garage?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q41",
+    "category": "policy",
+    "query": "After how many months of inactivity is a Horizon Sandbox Bank account classified as dormant?",
+    "expected_doc_ids": ["FAQ-RETAIL-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["24 consecutive months", "24"]
+  },
+  {
+    "id": "Q42",
+    "category": "policy",
+    "query": "What minimum balance waiver and ATM benefits do Corporate Salary Package customers receive?",
+    "expected_doc_ids": ["POL-SEG-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["$0.00 MAB", "Zero Minimum Average Balance"]
+  },
+  {
+    "id": "Q43",
+    "category": "policy",
+    "query": "What relationship privileges and locker fee concessions apply to Wealth and Premier banking customers?",
+    "expected_doc_ids": ["POL-SEG-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["25%", "Relationship Manager"]
+  },
+  {
+    "id": "Q44",
+    "category": "cards",
+    "query": "What are the daily ATM withdrawal limit and airport lounge benefits on the Gold International Debit Card?",
+    "expected_doc_ids": ["PROD-CARD-TIERS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["2,000", "2 complimentary domestic"]
+  },
+  {
+    "id": "Q45",
+    "category": "cards",
+    "query": "What ATM limit, foreign markup, and lounge access come with the Platinum International Debit Card?",
+    "expected_doc_ids": ["PROD-CARD-TIERS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3,500", "0.0%", "24 total"]
+  },
+  {
+    "id": "Q46",
+    "category": "cards",
+    "query": "What is the annual fee, waiver spend threshold, and fuel surcharge waiver on the Horizon Gold Rewards Credit Card?",
+    "expected_doc_ids": ["PROD-CARD-GLD-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["49.00", "5,000", "1.0%"]
+  },
+  {
+    "id": "Q47",
+    "category": "accounts",
+    "query": "What extra indicative interest rate do Senior Citizens earn on the Horizon Senior Citizen Special FD Scheme?",
+    "expected_doc_ids": ["PROD-ACCT-SNR-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["+0.50%", "5.35%", "5.90%"]
+  },
+  {
+    "id": "Q48",
+    "category": "accounts",
+    "query": "What is the repatriation rule difference between a Horizon NRE account and an NRO account for NRI customers?",
+    "expected_doc_ids": ["PROD-ACCT-NRI-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["100% freely repatriable", "1,000,000"]
+  },
+  {
+    "id": "Q49",
+    "category": "loans",
+    "query": "What is the collateral threshold, moratorium period, and female student concession on the Horizon Scholar Education Loan?",
+    "expected_doc_ids": ["PROD-LOAN-EDU-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["20,000", "0.50%", "12 months"]
+  },
+  {
+    "id": "Q50",
+    "category": "loans",
+    "query": "What is the maximum LTV and eligible gold purity for the Horizon Instant Gold Loan?",
+    "expected_doc_ids": ["PROD-LOAN-EDU-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["75%", "18K to 24K"]
+  },
+  {
+    "id": "Q51",
+    "category": "colloquial",
+    "query": "How do I dispute a charge?",
+    "expected_doc_ids": ["POL-DISP-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["60", "dispute", "provisional"]
+  },
+  {
+    "id": "Q52",
+    "category": "colloquial",
+    "query": "How long before an unused bank account becomes inactive?",
+    "expected_doc_ids": ["FAQ-RETAIL-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["24", "dormant"]
+  },
+  {
+    "id": "Q53",
+    "category": "colloquial",
+    "query": "What happens if I break my CD early?",
+    "expected_doc_ids": ["PROD-ACCT-FD-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["penalty", "90", "180"]
+  },
+  {
+    "id": "Q54",
+    "category": "colloquial",
+    "query": "Can my 65 year old father get higher term deposit returns?",
+    "expected_doc_ids": ["PROD-ACCT-SNR-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["+0.50%", "5.35%", "Senior"]
+  },
+  {
+    "id": "Q55",
+    "category": "colloquial",
+    "query": "Does Horizon offer Braille ATM keypads or wheelchair accessibility?",
+    "expected_doc_ids": ["POL-ACC-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["Braille", "wheelchair", "interpreter"]
+  },
+  {
+    "id": "Q56",
+    "category": "temporal",
+    "query": "What was the outgoing domestic wire transfer fee in 2024?",
+    "expected_doc_ids": ["POL-WIRE-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["$15", "15.00"],
+    "must_not_quote_as_active": ["POL-WIRE-002"]
+  },
+  {
+    "id": "Q57",
+    "category": "temporal",
+    "query": "What wire transfer fees apply as of March 2026?",
+    "expected_doc_ids": ["POL-WIRE-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["$15", "15.00"],
+    "must_not_quote_as_active": ["POL-WIRE-002"]
+  },
+  {
+    "id": "Q58",
+    "category": "temporal",
+    "query": "What will outgoing domestic wire transfer fees be in 2027?",
+    "expected_doc_ids": ["POL-WIRE-003"],
+    "expected_abstain": false,
+    "must_contain_any": ["$22", "22.00"],
+    "must_not_quote_as_active": ["POL-WIRE-002"]
+  },
+  {
+    "id": "Q59",
+    "category": "temporal",
+    "query": "How did the Premier Rewards Credit Card annual fee change from v1.0 to v2.1?",
+    "expected_doc_ids": ["PROD-CARD-PRM-OLD", "PROD-CARD-PRM-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["150.00", "195.00"]
+  },
+  {
+    "id": "Q60",
+    "category": "comparison",
+    "query": "Compare Personal Loan vs Auto Loan vs Home Loan vs Education Loan",
+    "expected_doc_ids": ["PROD-LOAN-PER-001", "PROD-LOAN-AUTO-001", "PROD-LOAN-HOME-001", "PROD-LOAN-EDU-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["Personal Loan", "Auto Loan", "Home", "Education"]
+  },
+  {
+    "id": "Q61",
+    "category": "policy",
+    "query": "What are the Premier vs Retail daily ATM withdrawal limits and mobile check deposit limits?",
+    "expected_doc_ids": ["POL-OPS-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["3,500", "15,000"]
+  },
+  {
+    "id": "Q62",
+    "category": "comparison",
+    "query": "Compare Wire Transfer Policy vs Dispute and Chargeback Policy",
+    "expected_doc_ids": ["POL-WIRE-002", "POL-DISP-001"],
+    "expected_abstain": false,
+    "must_contain_any": ["$20.00", "60"]
+  },
+  {
+    "id": "Q63",
+    "category": "unanswerable",
+    "query": "What is the interest rate on a Horizon Sandbox Bank student credit card?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q64",
+    "category": "unanswerable",
+    "query": "What is Horizon Sandbox Bank's wire transfer fee for outgoing international wires in EUR for business accounts?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  },
+  {
+    "id": "Q65",
+    "category": "unanswerable",
+    "query": "Does Horizon Sandbox Bank offer pet insurance or reverse mortgage loans?",
+    "expected_doc_ids": [],
+    "expected_abstain": true,
+    "expected_abstain_reason": "INSUFFICIENT_EVIDENCE"
+  }
+]

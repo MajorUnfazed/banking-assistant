@@ -1,0 +1,143 @@
+"""Centralized validated configuration shared across backend, RAG, and MCP servers."""
+
+import hashlib
+import hmac
+import os
+from pathlib import Path
+from typing import Literal
+
+from cryptography.fernet import Fernet
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "replace-with",
+    "changeme",
+    "your-secret",
+    "example-secret",
+)
+
+
+def _is_placeholder(value: str) -> bool:
+    lowered = value.strip().lower()
+    return any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES)
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from `.env` and environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_path: str = "data/banking_sandbox.db"
+    chroma_path: str = "data/chroma_db"
+    corpus_dir: str = "data/corpus"
+    audit_log_path: str = "logs/audit.jsonl"
+    mcp_audit_log_path: str = "logs/mcp_audit.jsonl"
+    fx_state_path: str = "data/fx_runtime_state.json"
+    embedding_model: str = "all-MiniLM-L6-v2"
+
+    jwt_secret: str
+    mcp_jwt_secret: str | None = None
+    card_encryption_key: str
+    admin_api_key: str | None = None
+    jwt_expire_minutes: int = Field(default=60, ge=1, le=1440)
+    mcp_jwt_expire_minutes: int = Field(default=2, ge=1, le=15)
+
+    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    llm_api_key: str = ""
+    llm_model: str = "gemini-3.5-flash-lite"
+    llm_reasoning_effort: str | None = "medium"
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
+
+    llm_fallback_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    llm_fallback_api_key: str = ""
+    llm_fallback_model: str = "gemma-4-31b-it"
+
+    fx_live_api_enabled: bool = True
+    fx_api_url: str = "https://api.frankfurter.dev/v1/latest"
+    fx_api_timeout_seconds: float = Field(default=3.0, gt=0.0)
+    fx_cache_ttl_seconds: int = Field(default=300, ge=1)
+    fx_simulate_stale: bool = False
+    fx_simulate_outage: bool = False
+
+    mcp_call_timeout_seconds: float = Field(default=15.0, gt=0.0)
+
+    rag_active_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    rag_dense_floor: float = Field(default=0.36, ge=0.0, le=1.0)
+    rag_chunk_floor: float = Field(default=0.35, ge=0.0, le=1.0)
+    rag_inactive_threshold: float = Field(default=0.44, ge=0.0, le=1.0)
+
+    pii_policy: Literal["warn", "redact", "block"] = "redact"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def validate_jwt_secret(cls, value: str) -> str:
+        """Reject empty, placeholder, or short (<32 char) JWT signing keys."""
+        cleaned = value.strip()
+        if len(cleaned) < 32 or _is_placeholder(cleaned):
+            raise ValueError(
+                "JWT_SECRET must be at least 32 characters and not a placeholder value. "
+                "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+            )
+        return cleaned
+
+    @field_validator("mcp_jwt_secret")
+    @classmethod
+    def validate_mcp_jwt_secret(cls, value: str | None) -> str | None:
+        """Allow empty/unset MCP_JWT_SECRET (derived via HMAC), else enforce >=32 chars."""
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if len(cleaned) < 32 or _is_placeholder(cleaned):
+            raise ValueError("MCP_JWT_SECRET must be at least 32 characters and not a placeholder value.")
+        return cleaned
+
+    @field_validator("card_encryption_key")
+    @classmethod
+    def validate_card_encryption_key(cls, value: str) -> str:
+        """Reject placeholder keys and validate Fernet key syntax."""
+        cleaned = value.strip()
+        if not cleaned or _is_placeholder(cleaned):
+            raise ValueError(
+                "CARD_ENCRYPTION_KEY must be a valid Fernet key, not a placeholder. "
+                "Generate one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
+            )
+        try:
+            Fernet(cleaned.encode("utf-8"))
+        except Exception as exc:
+            raise ValueError("CARD_ENCRYPTION_KEY is not a valid URL-safe base64 Fernet key.") from exc
+        return cleaned
+
+    def get_mcp_jwt_secret(self) -> str:
+        """Return dedicated MCP signing secret, or domain-separated HMAC key derived from jwt_secret."""
+        if self.mcp_jwt_secret:
+            return self.mcp_jwt_secret
+        return hmac.new(
+            self.jwt_secret.encode("utf-8"),
+            b"horizon-account-mcp-jwt-signing-key-v1",
+            hashlib.sha256,
+        ).hexdigest()
+
+    def resolve_path(self, raw_path: str) -> Path:
+        """Resolve a relative path against PROJECT_ROOT or return an absolute Path as-is."""
+        path = Path(raw_path)
+        return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+
+    def get_database_path(self) -> Path:
+        """Return effective SQLite database path honoring dynamic DATABASE_PATH env overrides."""
+        override = os.environ.get("DATABASE_PATH")
+        return self.resolve_path(override or self.database_path)
+
+    def get_cors_origins_list(self) -> list[str]:
+        """Parse comma-separated CORS origins into a clean list."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+settings = Settings()

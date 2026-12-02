@@ -1,0 +1,428 @@
+"""Hardened FastMCP 4 FX Rate & Currency Conversion Server (Live ECB/Frankfurter + Cache + Synthetic Fallback)."""
+
+import os
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Annotated
+
+import httpx
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import BaseModel, Field
+
+from shared.config import settings
+from shared.fx_state import get_fx_runtime_flags
+from shared.security import correlation_id_var, get_logger, log_mcp_audit_event
+
+logger = get_logger("fx_mcp")
+
+mcp = FastMCP(
+    name="fx-mcp-server",
+    instructions=(
+        "FX rate and currency conversion MCP server using exact Decimal arithmetic and ISO-4217 "
+        "minor-unit formatting. Fetches live ECB rates via Frankfurter API with in-memory TTL "
+        "caching and automatic fallback to reference synthetic rates when offline."
+    ),
+    mask_error_details=True,
+    strict_input_validation=True,
+)
+
+FX_SYNTHETIC_SOURCE = "Horizon Sandbox FX Desk (Synthetic)"
+FX_LIVE_SOURCE = "European Central Bank via Frankfurter API (Live)"
+FX_LIVE_STALE_SOURCE = "European Central Bank via Frankfurter API (Cached Stale Fallback)"
+
+# Reference synthetic rates quoted as units per 1.000000 USD (also used for pegged AED / offline fallback)
+USD_BASE_RATES: dict[str, Decimal] = {
+    "USD": Decimal("1.000000"),
+    "EUR": Decimal("0.920000"),
+    "GBP": Decimal("0.790000"),
+    "INR": Decimal("84.250000"),
+    "JPY": Decimal("152.400000"),
+    "CAD": Decimal("1.385000"),
+    "AUD": Decimal("1.530000"),
+    "SGD": Decimal("1.340000"),
+    "CHF": Decimal("0.882000"),
+    "AED": Decimal("3.672500"),
+}
+
+# ISO-4217 minor-unit decimal places per supported currency
+CURRENCY_MINOR_UNITS: dict[str, int] = {
+    "USD": 2,
+    "EUR": 2,
+    "GBP": 2,
+    "INR": 2,
+    "JPY": 0,
+    "CAD": 2,
+    "AUD": 2,
+    "SGD": 2,
+    "CHF": 2,
+    "AED": 2,
+}
+
+_ISO_4217_RE = re.compile(r"^[A-Z]{3}$")
+_RATE_QUANT = Decimal("0.000001")
+
+# In-memory TTL cache: (base, target) -> (rate_6dp, fetched_at_utc, source_label)
+_RATE_CACHE: dict[tuple[str, str], tuple[Decimal, datetime, str]] = {}
+# Cached live USD base table: (rates_dict, fetched_at_utc)
+_LIVE_TABLE_CACHE: tuple[dict[str, Decimal], datetime] | None = None
+
+
+class ExchangeRateOutput(BaseModel):
+    base_currency: str = Field(description="3-letter ISO-4217 base currency code.")
+    target_currency: str = Field(description="3-letter ISO-4217 target currency code.")
+    rate: str = Field(description="Exchange rate formatted to 6 decimal places using Decimal ROUND_HALF_UP.")
+    timestamp: str = Field(description="UTC ISO-8601 timestamp when the rate was obtained.")
+    source: str = Field(description="Authoritative rate provider or synthetic fallback label.")
+    is_stale: bool = Field(description="True when the rate is stale or served from an expired cache fallback.")
+    cache_hit: bool = Field(description="True when served from the in-memory TTL pair cache.")
+    warning: str | None = Field(default=None, description="Optional staleness or fallback advisory notice.")
+
+
+class CurrencyConversionOutput(BaseModel):
+    original_amount: str = Field(description="Source amount formatted to source currency ISO-4217 minor units.")
+    from_currency: str = Field(description="3-letter ISO-4217 source currency code.")
+    to_currency: str = Field(description="3-letter ISO-4217 destination currency code.")
+    rate: str = Field(description="Applied exchange rate formatted to 6 decimal places.")
+    converted_amount: str = Field(description="Converted amount formatted to target currency ISO-4217 minor units.")
+    timestamp: str = Field(description="UTC ISO-8601 timestamp when the rate was obtained.")
+    source: str = Field(description="Authoritative rate provider or synthetic fallback label.")
+    is_stale: bool = Field(description="True when calculated using a stale rate.")
+    cache_hit: bool = Field(description="True when served from the in-memory TTL pair cache.")
+    warning: str | None = Field(default=None, description="Optional staleness or fallback advisory notice.")
+
+
+class SupportedCurrencyItem(BaseModel):
+    code: str
+    minor_units: int
+
+
+class SupportedCurrenciesOutput(BaseModel):
+    currencies: list[SupportedCurrencyItem]
+    count: int
+    source: str
+
+
+def clear_fx_cache() -> None:
+    """Clear in-memory pair and live-feed FX caches."""
+    global _LIVE_TABLE_CACHE
+    _RATE_CACHE.clear()
+    _LIVE_TABLE_CACHE = None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _get_ttl_seconds() -> int:
+    raw = os.environ.get("FX_CACHE_TTL_SECONDS")
+    if raw is not None:
+        try:
+            val = int(raw.strip())
+            if val >= 0:
+                return val
+        except ValueError:
+            logger.warning("Invalid FX_CACHE_TTL_SECONDS=%r; falling back to default %d", raw, settings.fx_cache_ttl_seconds)
+    return settings.fx_cache_ttl_seconds
+
+
+def _extract_trace_id(ctx: Context | None) -> str:
+    meta = ctx.request_context.meta if ctx is not None and ctx.request_context is not None else None
+    if isinstance(meta, dict):
+        return str(meta.get("trace_id", "-"))
+    return "-"
+
+
+def _validate_currency(code: str, field_name: str) -> str:
+    if not isinstance(code, str):
+        raise ToolError(f"INVALID_CURRENCY: {field_name} must be a 3-letter ISO-4217 string.")
+    normalized = code.strip().upper()
+    if not _ISO_4217_RE.match(normalized):
+        raise ToolError(f"INVALID_CURRENCY: '{code}' is not a valid 3-letter ISO-4217 code.")
+    if normalized not in USD_BASE_RATES:
+        supported = ", ".join(sorted(USD_BASE_RATES.keys()))
+        raise ToolError(
+            f"UNSUPPORTED_CURRENCY: '{normalized}' is not supported. Supported currencies: {supported}."
+        )
+    return normalized
+
+
+def _quant_for_currency(code: str) -> tuple[Decimal, int]:
+    decimals = CURRENCY_MINOR_UNITS.get(code, 2)
+    quant = Decimal("1") if decimals == 0 else Decimal(f"0.{'0' * (decimals - 1)}1")
+    return quant, decimals
+
+
+async def _fetch_live_usd_rates(now: datetime, ttl_seconds: int) -> tuple[dict[str, Decimal], datetime, str, bool]:
+    """Fetch live USD base rates from Frankfurter/ECB API with TTL cache and graceful fallback.
+
+    Returns `(rates_map, timestamp_utc, source_label, is_stale_from_live_error)`.
+    """
+    global _LIVE_TABLE_CACHE
+
+    live_enabled = _env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
+    if not live_enabled:
+        return dict(USD_BASE_RATES), now, FX_SYNTHETIC_SOURCE, False
+
+    if _LIVE_TABLE_CACHE is not None and ttl_seconds > 0:
+        cached_table, cached_ts = _LIVE_TABLE_CACHE
+        if (now - cached_ts).total_seconds() < ttl_seconds:
+            return cached_table, cached_ts, FX_LIVE_SOURCE, False
+
+    api_url = os.environ.get("FX_API_URL", settings.fx_api_url)
+    try:
+        timeout = float(os.environ.get("FX_API_TIMEOUT_SECONDS", str(settings.fx_api_timeout_seconds)))
+    except ValueError:
+        timeout = settings.fx_api_timeout_seconds
+
+    symbols = ",".join(c for c in sorted(USD_BASE_RATES.keys()) if c not in {"USD", "AED"})
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(api_url, params={"base": "USD", "symbols": symbols})
+            resp.raise_for_status()
+            payload = resp.json()
+
+        raw_rates = payload.get("rates")
+        if not isinstance(raw_rates, dict) or not raw_rates:
+            raise ValueError("Live FX payload missing 'rates' object")
+
+        merged: dict[str, Decimal] = dict(USD_BASE_RATES)
+        merged["USD"] = Decimal("1.000000")
+        for code, val in raw_rates.items():
+            code_u = str(code).upper()
+            if code_u in USD_BASE_RATES:
+                merged[code_u] = Decimal(str(val))
+
+        _LIVE_TABLE_CACHE = (merged, now)
+        return merged, now, FX_LIVE_SOURCE, False
+    except Exception as exc:
+        logger.warning("Live FX provider unavailable (%s); falling back gracefully.", exc)
+        if _LIVE_TABLE_CACHE is not None:
+            cached_table, cached_ts = _LIVE_TABLE_CACHE
+            return cached_table, cached_ts, FX_LIVE_STALE_SOURCE, True
+        return dict(USD_BASE_RATES), now, f"{FX_SYNTHETIC_SOURCE} (Offline Fallback)", False
+
+
+async def _lookup_rate(base: str, target: str) -> tuple[Decimal, datetime, str, bool, bool]:
+    """Return `(rate_6dp, timestamp_utc, source, is_stale, cache_hit)`."""
+    simulate_stale, simulate_outage = get_fx_runtime_flags()
+    if simulate_outage:
+        raise ToolError("FX_SERVICE_UNAVAILABLE: FX rate provider outage is currently active.")
+
+    ttl_seconds = _get_ttl_seconds()
+    now = datetime.now(UTC)
+    key = (base, target)
+
+    cached = _RATE_CACHE.get(key)
+    if cached is not None:
+        cached_rate, cached_ts, cached_source = cached
+        age = (now - cached_ts).total_seconds()
+        if age <= ttl_seconds and not simulate_stale:
+            return cached_rate, cached_ts, cached_source, False, True
+        if simulate_stale:
+            stale_ts = cached_ts if age > ttl_seconds else now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
+            return cached_rate, stale_ts, cached_source, True, True
+
+    rates_table, fetched_ts, source, live_stale = await _fetch_live_usd_rates(now, ttl_seconds)
+    raw_ratio = rates_table[target] / rates_table[base]
+    rate = raw_ratio.quantize(_RATE_QUANT, rounding=ROUND_HALF_UP)
+
+    if simulate_stale:
+        ts = now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
+        return rate, ts, source, True, False
+
+    if not live_stale:
+        _RATE_CACHE[key] = (rate, fetched_ts, source)
+    return rate, fetched_ts, source, live_stale, False
+
+
+@mcp.tool
+async def get_exchange_rate(
+    ctx: Context,
+    base_currency: Annotated[
+        str,
+        Field(description="3-letter ISO-4217 base currency code (e.g., USD, EUR, GBP, INR, JPY)."),
+    ],
+    target_currency: Annotated[
+        str,
+        Field(description="3-letter ISO-4217 target currency code (e.g., EUR, USD, JPY)."),
+    ],
+) -> ExchangeRateOutput:
+    """Get exchange rate between two ISO-4217 currencies with source, UTC timestamp, and staleness metadata."""
+    started = time.perf_counter()
+    trace_id = _extract_trace_id(ctx)
+    token = correlation_id_var.set(trace_id)
+    try:
+        base = _validate_currency(base_currency, "base_currency")
+        target = _validate_currency(target_currency, "target_currency")
+        rate, ts, source, is_stale, cache_hit = await _lookup_rate(base, target)
+        warning = (
+            "Exchange rate feed is currently marked STALE. Confirm live market rates before executing transfers."
+            if is_stale
+            else None
+        )
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        log_mcp_audit_event(
+            server="fx",
+            tool_name="get_exchange_rate",
+            trace_id=trace_id,
+            cif_number=None,
+            status="stale" if is_stale else "ok",
+            latency_ms=latency_ms,
+            metadata={"pair": f"{base}/{target}", "cache_hit": cache_hit, "source": source},
+        )
+        return ExchangeRateOutput(
+            base_currency=base,
+            target_currency=target,
+            rate=f"{rate:.6f}",
+            timestamp=ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            source=source,
+            is_stale=is_stale,
+            cache_hit=cache_hit,
+            warning=warning,
+        )
+    except ToolError as exc:
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        code = str(exc).split(":", 1)[0].strip()
+        log_mcp_audit_event(
+            server="fx",
+            tool_name="get_exchange_rate",
+            trace_id=trace_id,
+            cif_number=None,
+            status="error",
+            latency_ms=latency_ms,
+            error_code=code,
+            metadata={"base_currency": str(base_currency), "target_currency": str(target_currency)},
+        )
+        raise
+    finally:
+        correlation_id_var.reset(token)
+
+
+@mcp.tool
+async def convert_currency(
+    ctx: Context,
+    amount: Annotated[
+        str | int | float,
+        Field(description="Positive monetary amount (> 0 and <= 1,000,000,000) as a decimal string or number."),
+    ],
+    from_currency: Annotated[
+        str,
+        Field(description="3-letter ISO-4217 source currency code (e.g., USD)."),
+    ],
+    to_currency: Annotated[
+        str,
+        Field(description="3-letter ISO-4217 destination currency code (e.g., EUR, JPY)."),
+    ],
+) -> CurrencyConversionOutput:
+    """Convert a positive monetary amount between two ISO-4217 currencies using exact Decimal arithmetic."""
+    started = time.perf_counter()
+    trace_id = _extract_trace_id(ctx)
+    token = correlation_id_var.set(trace_id)
+    try:
+        if isinstance(amount, bool):
+            raise ToolError("INVALID_AMOUNT: boolean values are not valid monetary amounts.")
+        src = _validate_currency(from_currency, "from_currency")
+        dst = _validate_currency(to_currency, "to_currency")
+
+        raw_amount = str(amount).strip().replace(",", "")
+        try:
+            dec_amount = Decimal(raw_amount)
+        except InvalidOperation as exc:
+            raise ToolError(f"INVALID_AMOUNT: '{amount}' is not a valid decimal number.") from exc
+
+        if not dec_amount.is_finite() or dec_amount <= Decimal("0"):
+            raise ToolError("INVALID_AMOUNT: amount must be a finite value greater than 0.")
+        if dec_amount > Decimal("1000000000"):
+            raise ToolError("INVALID_AMOUNT: amount exceeds single conversion limit (1,000,000,000).")
+
+        src_quant, src_dp = _quant_for_currency(src)
+        dst_quant, dst_dp = _quant_for_currency(dst)
+        original_q = dec_amount.quantize(src_quant, rounding=ROUND_HALF_UP)
+        if original_q <= Decimal("0"):
+            raise ToolError(
+                f"INVALID_AMOUNT: amount '{amount}' is below the minimum minor unit ({src_quant}) for {src}."
+            )
+
+        rate, ts, source, is_stale, cache_hit = await _lookup_rate(src, dst)
+        converted_q = (original_q * rate).quantize(dst_quant, rounding=ROUND_HALF_UP)
+        warning = (
+            "Conversion calculated using a STALE exchange rate. Confirm live rates before transacting."
+            if is_stale
+            else None
+        )
+
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        log_mcp_audit_event(
+            server="fx",
+            tool_name="convert_currency",
+            trace_id=trace_id,
+            cif_number=None,
+            status="stale" if is_stale else "ok",
+            latency_ms=latency_ms,
+            metadata={"pair": f"{src}/{dst}", "cache_hit": cache_hit, "source": source},
+        )
+        return CurrencyConversionOutput(
+            original_amount=f"{original_q:.{src_dp}f}",
+            from_currency=src,
+            to_currency=dst,
+            rate=f"{rate:.6f}",
+            converted_amount=f"{converted_q:.{dst_dp}f}",
+            timestamp=ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            source=source,
+            is_stale=is_stale,
+            cache_hit=cache_hit,
+            warning=warning,
+        )
+    except ToolError as exc:
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        code = str(exc).split(":", 1)[0].strip()
+        log_mcp_audit_event(
+            server="fx",
+            tool_name="convert_currency",
+            trace_id=trace_id,
+            cif_number=None,
+            status="error",
+            latency_ms=latency_ms,
+            error_code=code,
+            metadata={"from_currency": str(from_currency), "to_currency": str(to_currency)},
+        )
+        raise
+    finally:
+        correlation_id_var.reset(token)
+
+
+@mcp.tool
+def list_supported_currencies(ctx: Context) -> SupportedCurrenciesOutput:
+    """List all supported ISO-4217 currency codes and their decimal minor-unit precision."""
+    started = time.perf_counter()
+    trace_id = _extract_trace_id(ctx)
+    token = correlation_id_var.set(trace_id)
+    try:
+        items = [
+            SupportedCurrencyItem(code=code, minor_units=CURRENCY_MINOR_UNITS.get(code, 2))
+            for code in sorted(USD_BASE_RATES.keys())
+        ]
+        live_enabled = _env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
+        source = FX_LIVE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
+        log_mcp_audit_event(
+            server="fx",
+            tool_name="list_supported_currencies",
+            trace_id=trace_id,
+            cif_number=None,
+            status="ok",
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            metadata={"count": len(items)},
+        )
+        return SupportedCurrenciesOutput(currencies=items, count=len(items), source=source)
+    finally:
+        correlation_id_var.reset(token)
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio", show_banner=False)

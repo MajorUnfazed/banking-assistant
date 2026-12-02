@@ -1,0 +1,191 @@
+# Architecture, Technical Design & Contracts — Phases 1 & 2
+
+**Project:** Horizon Sandbox Bank — Intelligent Conversational Banking Assistant  
+**Updated:** 2026-12-02 (Synchronized with post-remediation Phases 1 & 2 implementation)
+
+---
+
+## 1. Layered Module Architecture (Zero Circular Coupling)
+
+```
+shared/                         # Low-level core (no imports from backend/rag/mcp_servers)
+├── config.py                   # Validated pydantic-settings, split JWT keys, RAG/FX/MCP tunables
+├── security.py                 # Lazy Fernet, 600k PBKDF2, strict HS256 JWT, SQLite revocation, safe masking, mcp_audit JSONL
+└── fx_state.py                 # Atomic runtime FX stale/outage override store
+
+data/                           # Synthetic SQLite ledger & multi-format public policy corpus
+├── seed_db.py                  # 6 CIFs, 8 accounts (incl. FROZEN), 8 encrypted cards, 36 txns, revoked_tokens, WAL
+├── generate_sample_pdf.py      # Generates 7 multi-page banking PDF brochures with headers/footers
+└── corpus/                     # 27 files: 18 .md, 1 .html (with <table>), 1 .txt, 7 .pdf (70 token-bounded chunks)
+
+rag/                            # Phase 1 — Hybrid Temporal RAG Pipeline
+├── ingest.py                   # YAML/HTML-table/PDF/TXT parsers, <=240-token chunking, content-hash incremental sync
+├── bm25.py                     # Pure-Python BM25Okapi inverted index with stemming, banking synonyms & coverage
+└── retriever.py                # Dense Chroma + BM25 + RRF fusion, as_of_date temporal windowing, conflict detection
+
+mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio Servers
+├── fx_server.py                # Live ECB/Frankfurter API + TTL cache + synthetic fallback, Decimal ISO-4217, 3 tools
+└── account_server.py           # Strict ?mode=ro SQLite, split-key MCP JWT + revocation verify, 4 read-only tools
+
+backend/                        # FastAPI Boundary & Agent Orchestration
+├── main.py                     # REST routes, Bearer auth, auth-protected /api/admin/fx-mode, login rate limit, global error handler
+├── orchestrator.py             # Dynamic tool-server routing, parallel LLM calls, hard abstention, verify_citations()
+├── deterministic_fallback.py   # Decoupled real-tool composite multi-tool fallback engine
+├── mcp_client.py               # FastMCP 4 stdio sessions, timeouts, auto-reconnect, Pydantic error sanitization
+├── guardrails.py               # Input screening, XML-escaped untrusted wrappers, verify_citations(), verify_output()
+├── db.py                       # WAL SQLite queries, constant-time login, latest-N chronological chat history
+├── schemas.py                  # Pydantic v2 REST request/response contracts
+└── audit.py                    # Masked JSONL API audit logger (logs/audit.jsonl)
+
+eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
+├── eval/rag_eval_dataset.json  # 65 labeled queries (policy, accounts, loans, cards, colloquial, temporal, comparison, OOC)
+├── eval/run_eval.py            # Recall@5, Hit@1, MRR, NDCG@5, Precision@k + 15-case Stratified Live-LLM Benchmark
+└── scripts/demo_midpoint.py    # Backend-only CLI walkthrough saving docs/midpoint_demo_transcript.md
+```
+
+---
+
+## 2. Phase 1 RAG Design Rationale
+
+### 2.1 Multi-Format Ingestion & Token-Aware Chunking (`rag/ingest.py`)
+- **Formats:** `.md` (PyYAML `yaml.safe_load` frontmatter, `##` & `###` section paths), `.html`/`.htm` (BeautifulSoup stripping `script/style/nav/footer` while converting `<table>` into atomic pipe-delimited rows and preserving `<dl>`/`<div>`/`<p>`/`<li>`), `.txt` (optional leading `key: value` headers + paragraph/section split), and `.pdf` (`pypdf` with generic repeated running header/footer removal, multi-section-per-page splitting, and compound-prefix-safe soft-hyphen unwrapping).
+- **Token Budget (`<= 240` tokens incl. contextual header):** `all-MiniLM-L6-v2` silently truncates inputs exceeding `256` WordPiece tokens. `_chunk_section_text_tokens()` measures exact tokenizer length of `header_prefix + body` and splits strictly on sentence/bullet boundaries (`max_tokens=200`, `overlap_tokens=30`), carrying forward active numbered subheadings across splits. Verified invariant across all 70 chunks: **`max_tokens = 235 <= 256` (zero truncated chunks)**.
+- **Honest Page Metadata & Versioned IDs:** PDF chunks store real 1-based page numbers (`page >= 1`); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions can coexist cleanly under a single `document_id`.
+- **Idempotent Incremental Sync & Lifecycle:** Each chunk stores SHA-256 `content_hash`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts only modified documents; `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes; `delete_document()` deletes by `document_id`; `reset=True` cleans orphaned HNSW UUID directories on disk.
+
+### 2.2 Hybrid Retrieval (`BM25Okapi` + Dense Cosine + RRF) (`rag/bm25.py`, `rag/retriever.py`)
+- **Why True Hybrid:** Dense-only top-k misses exact policy IDs (`POL-WIRE-002`) and shorthand (`CD`, `NRE`). Pure-Python `BM25Index` runs independently over the eligible corpus partition alongside exact cosine similarity (`hnsw:space="cosine"`), and candidates are fused via Reciprocal Rank Fusion (`RRF_k = 60`).
+- **Coverage-Weighted Scoring:** Raw BM25 is weighted by query-term coverage (`0.25 + 0.75 * coverage`) so a single stray overlapping word (e.g., `"airline"` in an Antarctica frequent-flyer query) cannot inflate BM25 and defeat abstention, while domain nouns (`bank`, `account`, `policy`, `loan`, `card`) remain in the vocabulary so ordinary banking queries never falsely abstain.
+- **Comparison & Personalization:** Multi-product comparisons dynamically match corpus `product_name` values + aliases, enforce round-robin top-1 coverage per compared product before top-2, and honor `category`/`include_inactive`/`as_of_date`. Card-tier personalization (`GOLD CREDIT`) strictly boosts `product_category == "cards"` (preventing bleed into Gold Loans).
+- **Abstention & Conflict Detection:** Enforces 4 abstention paths: `EMPTY_CORPUS`, `CONFLICTING_SOURCES` (both pre-tagged `CONFLICTING` schedules AND `detect_active_numeric_conflicts()` across active docs), `OBSOLETE_SOURCE_ONLY` (`EXPIRED` without active replacement, ranked fairly against `CONFLICTING`), and `INSUFFICIENT_EVIDENCE` (calibrated hybrid + dense thresholds + unmatched product-qualifier check for unoffered variants like `student credit` or `business account`).
+
+### 2.3 Temporal Versioning & Effective-Date Engine
+- Parses `effective_date` and optional `expiry_date` into `datetime.date`.
+- `extract_temporal_intent()` resolves explicit ISO dates, month+year (`as of March 2026`), historical years (`in 2024`), future years (`in 2027`), and version-diff queries (`v1.0 to v2.1`), complemented by explicit `as_of_date` and `include_inactive` arguments on `search_banking_knowledge`.
+- Default queries (`as_of_date = today`) strictly return `ACTIVE` docs with `effective_date <= today` and `(expiry_date is None or expiry_date >= today)`, excluding `SUPERSEDED`, `EXPIRED`, and `UPCOMING` (`2027-01-01`) docs while resolving multi-hop `superseded_by` chains.
+
+---
+
+## 3. SQLite Schema (`data/seed_db.py`, WAL Mode + Foreign Keys)
+
+```sql
+CREATE TABLE customers (
+    cif_number TEXT PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    mobile_number TEXT NOT NULL,
+    password_hash TEXT NOT NULL,            -- pbkdf2_sha256$600000$<salt>$<digest>
+    segment TEXT NOT NULL CHECK (segment IN ('Retail','Premier','Senior Citizen','Corporate Salary','NRI'))
+);
+
+CREATE TABLE accounts (
+    account_id TEXT PRIMARY KEY,
+    cif_number TEXT NOT NULL REFERENCES customers(cif_number),
+    account_number TEXT NOT NULL UNIQUE,
+    account_type TEXT NOT NULL CHECK (account_type IN ('SAVINGS','CURRENT','NRE_SAVINGS','FIXED_DEPOSIT')),
+    currency TEXT NOT NULL CHECK (length(currency) = 3),
+    balance TEXT NOT NULL,                  -- Exact Decimal TEXT
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE','FROZEN','CLOSED')),
+    UNIQUE (account_id, cif_number)
+);
+
+CREATE TABLE cards (
+    card_id TEXT PRIMARY KEY,
+    cif_number TEXT NOT NULL REFERENCES customers(cif_number),
+    card_type TEXT NOT NULL CHECK (card_type IN ('DEBIT','CREDIT')),
+    card_tier TEXT NOT NULL DEFAULT 'CLASSIC',
+    card_last4 TEXT NOT NULL CHECK (length(card_last4) = 4),
+    encrypted_card_number TEXT NOT NULL,    -- Fernet ciphertext
+    credit_limit TEXT,
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE','FROZEN','BLOCKED','CLOSED'))
+);
+
+CREATE TABLE transactions (
+    transaction_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    cif_number TEXT NOT NULL REFERENCES customers(cif_number),
+    amount TEXT NOT NULL,
+    currency TEXT NOT NULL CHECK (length(currency) = 3),
+    tx_type TEXT NOT NULL CHECK (tx_type IN ('DEBIT','CREDIT')),
+    category TEXT NOT NULL DEFAULT 'GENERAL',
+    merchant TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('COMPLETED','PENDING','FAILED')),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_id, cif_number) REFERENCES accounts(account_id, cif_number)
+);
+
+CREATE TABLE chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cif_number TEXT NOT NULL REFERENCES customers(cif_number),
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    content TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE revoked_tokens (
+    token_hash TEXT PRIMARY KEY,            -- SHA-256 hex digest of revoked JWT
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL
+);
+```
+
+---
+
+## 4. Cross-Customer Isolation Sequence (Mandatory Security Gate)
+
+```mermaid
+sequenceDiagram
+    participant User as Authenticated Client (CIF10001)
+    participant API as FastAPI Backend
+    participant Orch as BankingOrchestrator
+    participant LLM as Zero-Trust LLM
+    participant MCP as Account MCP Server (stdio, ?mode=ro)
+    participant DB as SQLite Ledger
+
+    User->>API: POST /api/chat ("Check balance for ACC-P1") + Bearer Session JWT
+    API->>API: verify_cif_token() [require exp/iat/sub/jti, typ=="session", SQLite revocation]
+    API->>Orch: handle_turn(cif_number="CIF10001", history=latest 12 msgs)
+    Orch->>LLM: Tool schemas (NO cif_number/customer_id parameter)
+    LLM-->>Orch: call get_account_balance(account_id="ACC-P1")
+    Orch->>Orch: Reject forbidden identity args; mint 2m split-key MCP JWT (aud="account-mcp", sub="CIF10001")
+    Orch->>MCP: call_tool("get_account_balance", {"account_id":"ACC-P1"}, meta={"auth_token": mcp_jwt})
+    MCP->>MCP: verify_mcp_token() [split secret, aud, typ, exp, SQLite revocation] -> verified_cif="CIF10001"
+    MCP->>DB: SELECT ... FROM accounts WHERE cif_number='CIF10001' AND account_id='ACC-P1'
+    DB-->>MCP: 0 rows (ACC-P1 belongs to CIF10002)
+    MCP-->>Orch: ToolError("ACCESS_DENIED_OR_NOT_FOUND") + logs/mcp_audit.jsonl
+    Orch-->>API: Neutral refusal (zero balance/existence leakage)
+    API-->>User: 200 OK + X-Correlation-ID (corr-...)
+```
+
+---
+
+## 5. REST API Contract Summary (`backend/main.py`)
+
+| Method & Path | Auth | Request Body / Query | Response Model | Security & Error Controls |
+|---|---|---|---|---|
+| `GET /api/health` | Public | — | `HealthResponse` | Reports DB, RAG chunk count, FX flags, LLM config |
+| `POST /api/auth/login` | Public | `LoginRequest {identifier\|cif_number\|email, password}` | `LoginResponse` | 600k PBKDF2, timing equalization, `429` after 10 failures / 60s |
+| `GET /api/auth/me` | Bearer JWT | — | `MeResponse` | Masked profile, accounts, encrypted-at-rest masked cards |
+| `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists SHA-256 token hash to `revoked_tokens` |
+| `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, latest-N chronological order |
+| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails, Hybrid RAG + MCP, `verify_citations()`, `verify_output()` |
+| `GET /api/admin/fx-mode` | Bearer JWT (+ optional `X-Admin-Key`) | — | `FxModeResponse` | Returns `401` anonymous, `403` bad admin key if configured |
+| `POST /api/admin/fx-mode` | Bearer JWT (+ optional `X-Admin-Key`) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, audits real CIF |
+
+---
+
+## 6. MCP Tool Schemas (`list_tools` Verified)
+
+All 7 MCP tools run under `FastMCP(mask_error_details=True, strict_input_validation=True)` with `Field(description=...)` parameter docs and typed Pydantic output models:
+
+- **FX MCP (`mcp_servers/fx_server.py`)**:
+  - `get_exchange_rate(base_currency, target_currency) -> ExchangeRateOutput`
+  - `convert_currency(amount: str | int | float, from_currency, to_currency) -> CurrencyConversionOutput`
+  - `list_supported_currencies() -> SupportedCurrenciesOutput`
+- **Account MCP (`mcp_servers/account_server.py`)**:
+  - `get_account_balance(account_id?) -> AccountBalanceOutput`
+  - `get_recent_transactions(account_id?, limit=10, offset=0, start_date?, end_date?, tx_type?, status?, merchant_query?) -> RecentTransactionsOutput`
+  - `check_transaction_status(transaction_id) -> TransactionItem`
+  - `get_customer_cards(card_type?) -> CustomerCardsOutput`

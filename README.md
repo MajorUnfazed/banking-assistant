@@ -1,0 +1,181 @@
+# Horizon Sandbox Bank — Intelligent Conversational Banking Assistant (Hybrid RAG + FastMCP 4)
+
+> **Educational Sandbox Prototype Only:** Operates over synthetic customer accounts, synthetic test cards (`4000-0000-0000-xxxx`), synthetic banking policies/products, and public read-only ECB exchange rates (with synthetic offline fallback). Zero real customer data, live card numbers, or money-movement operations.
+
+---
+
+## Key Capabilities
+
+- **Zero-Trust Cross-Customer Isolation (Mandatory Security Gate: `PASS`):**
+  - Users authenticate with CIF number or email + PBKDF2-HMAC-SHA256 (`600,000` iterations, constant-time missing-user timing equalization, login brute-force `429` rate limit) to receive a signed HS256 session JWT (`typ="session"`, required claims `exp/iat/sub/jti`).
+  - Account MCP tools **never expose `cif_number` or `customer_id`** in their LLM-visible `input_schema` (`strict_input_validation=True`, `additionalProperties: false`).
+  - The trusted FastAPI orchestrator mints a short-lived (2-minute) HS256 MCP JWT using a **dedicated / domain-separated signing key** (`aud="account-mcp"`, `typ="mcp_access"`, `sub=cif_number`) and passes it out-of-band via FastMCP 4 `meta={"auth_token", "trace_id"}`.
+  - The Account MCP server opens SQLite strictly in **read-only URI mode** (`?mode=ro` + `PRAGMA query_only = ON`), independently verifies the MCP JWT + **SQLite-persisted cross-process token revocation**, enforces `WHERE t.cif_number = ? AND a.cif_number = ?` on every SQL query, masks internal DB errors (`mask_error_details=True`), and returns a uniform `ACCESS_DENIED_OR_NOT_FOUND` anti-oracle error.
+- **Encryption at Rest & Clean Structured Auditability:**
+  - Synthetic card PANs are Fernet-encrypted (`CARD_ENCRYPTION_KEY`) before SQLite storage (only `card_last4` stored in plaintext).
+  - Centralized `shared/` layer (`shared/config.py`, `shared/security.py`, `shared/fx_state.py`) enforces startup secret validation (rejects placeholder or `<32`-char keys), masks PII/PCI without corrupting `correlation_id`/`session_id` or 10+ digit FX amounts, and writes clean structured JSONL trails to `logs/audit.jsonl` (API) and `logs/mcp_audit.jsonl` (MCP tool calls).
+- **Phase 1 — Hybrid & Temporally Version-Aware Local RAG (`rag/`):**
+  - **27 multi-format corpus documents (`70` token-bounded chunks):** 18 Markdown (`.md`), 1 HTML (`.html` with preserved `<table>` schedules), 1 Plain Text (`.txt`), and **7 multi-page PDFs** (`.pdf`) covering Public Policies, FAQs, Customer Segments, Accounts, Loans, and Cards — plus `SUPERSEDED`, `EXPIRED`, `UPCOMING` (`2027-01-01`), and `CONFLICTING` documents.
+  - **Token-Aware Chunking (`<= 240` tokens incl. contextual header):** Verified strictly under `all-MiniLM-L6-v2`'s `256`-token ceiling (`max=235` tokens, zero silent truncation), sentence/bullet boundary overlap preserving numbered subheadings, atomic table preservation, real 1-based page numbers for PDFs (`null` for pageless MD/HTML/TXT), SHA-256 `content_hash` incremental sync (`needs_reingest()`, `delete_document()`), and clean HNSW reset without orphaned segment dirs.
+  - **True Hybrid Retrieval (`BM25Okapi` + Dense Cosine + RRF):** Independent dense Chroma search + pure-Python `BM25Index` (stemming + banking synonym expansion + query-term coverage weighting) fused via Reciprocal Rank Fusion (`RRF_k = 60`), dynamic multi-product comparison coverage, per-chunk tail-noise pruning, active numeric conflict detection, and real `datetime.date` point-in-time `as_of_date` resolution (`2024`, `March 2026`, current `2026`, scheduled `2027`, and `v1.0 -> v2.1` version diffs).
+  - **Programmatic Grounding & Hard Abstention:** Live LLM turns enforce a hard abstention short-circuit when RAG abstains (preventing parametric hallucination) and run `verify_citations()` to strip fabricated `[DOC_ID | ...]` tags and guarantee verified inline citations.
+- **Phase 2 — Two Hardened FastMCP 4 `stdio` Tool Servers (`mcp_servers/`):**
+  1. `mcp_servers/fx_server.py` (3 typed tools): Live **ECB / Frankfurter API** rates (`httpx`, 3s timeout) with in-memory TTL cache, stale-while-error fallback, synthetic offline fallback, exact `Decimal` (`ROUND_HALF_UP`), ISO-4217 minor units (`JPY: 0dp`, others `2dp`), numeric/string `amount`, and `list_supported_currencies`.
+  2. `mcp_servers/account_server.py` (4 typed read-only tools): `get_account_balance` (`ACTIVE`/`FROZEN`), filtered & paginated `get_recent_transactions` (`start_date`, `end_date`, `tx_type`, `status`, `merchant_query`, `offset`, `limit`), `check_transaction_status`, and masked `get_customer_cards`.
+- **Resilient OpenAI-Compatible Orchestrator (`backend/orchestrator.py` + `backend/deterministic_fallback.py`):**
+  - Dynamic `tool_name -> server` routing populated from MCP `list_tools()`, concurrent parallel tool execution via `asyncio.gather()`, persistent `AsyncOpenAI` connection pooling with clean shutdown, primary→fallback LLM failover (`gemini-3.5-flash-lite` → `gemma-4-31b-it`), Gemini `thought_signature` preservation, explicit malformed-JSON recovery, per-call MCP timeouts + auto-reconnect, latest-N chronological multi-turn history (`ORDER BY id DESC LIMIT ?`), and a decoupled composite multi-tool deterministic fallback.
+
+---
+
+## Architecture & Trust Boundaries
+
+```mermaid
+flowchart TB
+    CLI["CLI Midpoint Demo\nscripts/demo_midpoint.py"]
+    UI["React + Vite Portal\nfrontend/ (Phase 4, Optional)"]
+    SHARED["shared/\nValidated Config · Lazy Fernet · 600k PBKDF2\nSplit JWT + SQLite Revocation · FX State"]
+    API["FastAPI Backend (backend/main.py)\nSession JWT · Login Rate Limit · Auth /api/admin/fx-mode\nGlobal Error Handler · Masked audit.jsonl"]
+    ORCH["Agent Orchestrator (backend/orchestrator.py)\nDiscovered Tool Routing · Parallel Calls\nHard Abstention · Programmatic verify_citations()"]
+    LLM["Primary / Fallback / Local LLM (Zero Trust)"]
+    RAG["Hybrid Temporal RAG (rag/)\nChroma Cosine + BM25Okapi + RRF\nas_of_date Filtering · Conflict Detection"]
+    FX["FastMCP 4 stdio: fx_server.py\nLive ECB/Frankfurter + Cache + Fallback\nDecimal ISO-4217 · 3 Typed Tools"]
+    ACCT["FastMCP 4 stdio: account_server.py\nStrict ?mode=ro SQLite · Verifies Split-Key MCP JWT\nCross-Process Revocation · 4 Typed Tools"]
+    DB["SQLite WAL: data/banking_sandbox.db\n6 CIFs · 8 Accts (incl. FROZEN) · 8 Encrypted Cards\n36 Txns · Latest-N Chat History · revoked_tokens"]
+
+    CLI -->|"Bearer Session JWT"| API
+    UI -->|"Bearer Session JWT"| API
+    API --> ORCH
+    ORCH -->|"Dynamic Schemas (NO cif_number)\nXML-Escaped Untrusted Data"| LLM
+    ORCH -->|"Hybrid + Temporal Search"| RAG
+    ORCH -->|"stdio + timeout + reconnect"| FX
+    ORCH -->|"stdio + meta.auth_token (2m Split-Key JWT)"| ACCT
+    ACCT -->|"read-only URI"| DB
+    API --> DB
+    API -.-> SHARED
+    RAG -.-> SHARED
+    FX -.-> SHARED
+    ACCT -.-> SHARED
+```
+
+For complete architecture rationale, SQLite DDL, REST contracts, MCP JSON schemas, and threat model, see [docs/phase0_design.md](docs/phase0_design.md).
+
+---
+
+## Quick Start (<= 15 Minutes)
+
+### Prerequisites
+- Python **3.11+** (tested on Python 3.14.3)
+- *(Optional, only for Phase 4 React UI)* Node.js **20+** & `npm`
+
+### 1. Install Dependencies
+```powershell
+cd banking-assistant
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### 2. Automatic Fresh-Clone Bootstrap & Launch
+`run_local.py` automatically creates `.env` from `.env.example` on first run with freshly generated random 64-char hex `JWT_SECRET`, `MCP_JWT_SECRET`, and a valid Fernet `CARD_ENCRYPTION_KEY`, seeds SQLite if absent, and syncs ChromaDB whenever corpus hashes change:
+
+```powershell
+# Backend-only mode (Phases 1 & 2 — zero Node.js/npm required!)
+python run_local.py --backend-only
+
+# Or run the standalone CLI Midpoint Walkthrough directly (no UI required):
+python scripts/demo_midpoint.py
+
+# Or launch full stack (FastAPI backend + Phase 4 React UI):
+python run_local.py        # Windows PowerShell: .\start.ps1 | Linux/macOS: ./start.sh
+```
+- **Backend API & OpenAPI Docs:** `http://127.0.0.1:8000` (`/api/health`, `/docs`)
+- **Frontend UI (when not `--backend-only`):** `http://127.0.0.1:5173`
+
+*(To enable Live LLM mode instead of deterministic fallback, set `LLM_API_KEY` and `LLM_FALLBACK_API_KEY` in `.env`, or uncomment the local Ollama profile in `.env.example`.)*
+
+---
+
+## Synthetic Sandbox Demo Accounts
+
+All 6 demo accounts share password **`demo123`** (36 transactions seeded across 90 days):
+
+| CIF Number | Name | Email | Segment | Seeded Accounts (Masked) | Tiered Cards (Encrypted at Rest) |
+|---|---|---|---|---|---|
+| `CIF10001` | Aarav Menon | `aarav@sandbox.bank` | Retail | `ACC-A1` (`ACCT-****-8842`, SAVINGS, `$5,420.75`, `ACTIVE`), `ACC-A2` (`ACCT-****-9910`, CURRENT, `$1,820.00`, `ACTIVE`) | `CRD-101` (`CASHBACK CREDIT`, `•••• 4242`) |
+| `CIF10002` | Priya Nair | `priya@sandbox.bank` | Premier | `ACC-P1` (`ACCT-****-4419`, SAVINGS, `$19,850.40`, `ACTIVE`), `ACC-P2` (`ACCT-****-4499`, CURRENT, `$1,250.00`, `FROZEN`) | `CRD-201` (`PREMIER CREDIT`, `•••• 8811`), `CRD-202` (`PLATINUM DEBIT`, `•••• 7721`) |
+| `CIF10003` | Rohan Verma | `rohan@sandbox.bank` | Retail | `ACC-R1` (`ACCT-****-7731`, CURRENT, `€3,100.25`, `ACTIVE`) | `CRD-301` (`CLASSIC DEBIT`, `•••• 3109`) |
+| `CIF10004` | Meera Iyer | `meera@sandbox.bank` | Senior Citizen | `ACC-S1` (`ACCT-****-6120`, SAVINGS, `$42,500.00`, `ACTIVE`) | `CRD-401` (`GOLD DEBIT`, `•••• 6120`) |
+| `CIF10005` | Vikram Rao | `vikram@sandbox.bank` | Corporate Salary | `ACC-V1` (`ACCT-****-3390`, CURRENT, `$8,940.50`, `ACTIVE`) | `CRD-501` (`GOLD CREDIT`, `•••• 5509`), `CRD-502` (`GOLD DEBIT`, `•••• 3390`) |
+| `CIF10006` | Ananya Kapoor | `ananya@sandbox.bank` | NRI | `ACC-N1` (`ACCT-****-9412`, NRE_SAVINGS, `$28,600.00`, `ACTIVE`) | `CRD-601` (`PLATINUM DEBIT`, `•••• 9412`) |
+
+---
+
+## MCP Tool Reference (FastMCP 4 `stdio`, Typed Input & Output Schemas)
+
+### FX MCP Server (`mcp_servers/fx_server.py`)
+- `get_exchange_rate(base_currency: str, target_currency: str) -> ExchangeRateOutput` — Fetches live ECB/Frankfurter rate (with TTL cache + stale/synthetic fallback), 6dp `Decimal`, UTC `timestamp`, `source`, `is_stale`, `cache_hit`, and optional `warning`.
+- `convert_currency(amount: str | int | float, from_currency: str, to_currency: str) -> CurrencyConversionOutput` — Exact `Decimal` (`ROUND_HALF_UP`) respecting ISO-4217 minor units (`JPY: 0dp`, others `2dp`). Rejects sub-minor-unit/negative/non-finite/oversized amounts.
+- `list_supported_currencies() -> SupportedCurrenciesOutput` — Lists all 10 supported ISO-4217 codes and their decimal minor units.
+
+### Account MCP Server (`mcp_servers/account_server.py`)
+> Zero LLM-exposed identity fields (`cif_number` / `customer_id` absent from every `input_schema`). Identity is verified strictly server-side from `ctx.request_context.meta["auth_token"]` (split-key HS256 MCP JWT + persisted SQLite revocation check). SQLite opened strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`).
+
+- `get_account_balance(account_id: str | None = None) -> AccountBalanceOutput` — Returns masked `ACTIVE`/`FROZEN` accounts for verified CIF (case-insensitive `account_id`); rejects unowned/missing accounts with uniform `ACCESS_DENIED_OR_NOT_FOUND`.
+- `get_recent_transactions(account_id?, limit=10, offset=0, start_date?, end_date?, tx_type?, status?, merchant_query?) -> RecentTransactionsOutput` — Strict `1 <= limit <= 50` (rejects booleans via `strict_input_validation=True`), pagination + multi-field filtering scoped strictly to verified CIF.
+- `check_transaction_status(transaction_id: str) -> TransactionItem` — Case-insensitive lookup strictly for verified CIF; otherwise `ACCESS_DENIED_OR_NOT_FOUND`.
+- `get_customer_cards(card_type: "DEBIT" | "CREDIT" | None = None) -> CustomerCardsOutput` — Masked card summaries (`****-****-****-XXXX`, tier, credit limit, status) scoped strictly to verified CIF.
+
+---
+
+## Verification & Measured Benchmarks
+
+Run all automated verification suites locally:
+```powershell
+ruff check shared backend rag mcp_servers data eval scripts tests run_local.py
+pytest -v
+python -m eval.run_eval --live-llm
+python scripts/demo_midpoint.py --save-transcript docs/midpoint_demo_transcript.md
+cd frontend && npm run build
+```
+
+### Latest Verified Results ([eval/results/latest_eval.json](eval/results/latest_eval.json) & [eval/results/latest_eval_report.md](eval/results/latest_eval_report.md))
+
+| Evaluation Gate | Measured Result | Target | Status |
+|---|---:|---:|:---:|
+| Ruff Static Lint (`shared`, `backend`, `rag`, `mcp_servers`, `data`, `eval`, `scripts`, `tests`) | **0 errors** | 0 errors | PASS |
+| Isolated `pytest` Suite (7 modules incl. LLM loop, temporal RAG, live FX mock, SQLite error masking, auth-negative tests) | **78 / 78 passed** | 100% pass | PASS |
+| Hybrid RAG Recall@5 (54 answerable queries across 65-query dataset, `all()` expected docs) | **100.00%** | >= 90.00% | PASS |
+| Hybrid RAG Hit@1 / MRR / NDCG@5 | **100.00% / 1.0000 / 1.0000** | >= 85% / 0.85 / 0.85 | PASS |
+| Hybrid RAG Chunk-Level Precision@k | **83.98%** | Reported | INFO |
+| Grounding & Citation Rate (`all()` expected docs, deterministic suite) | **100.00%** | >= 95.00% | PASS |
+| Abstention Accuracy (11 expired / conflicting / OOC banking trap queries) | **100.00%** | >= 90.00% | PASS |
+| Warm Hybrid Retrieval Latency (p50 / p95; cold embedder warmup `9,326.7 ms`) | **20.3 ms / 38.9 ms** | <= 500 ms | PASS |
+| Mandatory Cross-Customer MCP Isolation Gate | **100% PASS** | 100% | PASS |
+| MCP Tool-Selection Accuracy (16 labeled cases) | **100.00%** | >= 95.00% | PASS |
+| **Stratified Live-LLM Benchmark (`primary:gemini-3.5-flash-lite`, 15 cases)** | **15 / 15 (100.00%)** | >= 90.00% | PASS |
+| Live-LLM Verified Citation Rate / Abstention / Tool-Chaining Accuracy | **100% / 100% / 100%** | >= 95% / 100% / 90% | PASS |
+| Live-LLM End-to-End Latency (p50 / p95) | **2,714.8 ms / 3,702.1 ms** | <= 5,000 ms | PASS |
+| React + TypeScript Frontend Production Build (`tsc --noEmit && vite build`) | **0 errors** | 0 errors | PASS |
+
+---
+
+## Midpoint Walkthrough Evidence
+
+- **Standalone CLI Walkthrough Script:** `python scripts/demo_midpoint.py` (requires zero frontend/Node.js setup)
+- **Saved Live-LLM Walkthrough Transcript:** [docs/midpoint_demo_transcript.md](docs/midpoint_demo_transcript.md) (includes live `list_tools` schemas, `401` anonymous admin protection, 2024 vs 2026 vs 2027 temporal versioning, live ECB JPY 0dp conversion, multi-turn Account MCP + cards + composite Account→FX→RAG chaining, cross-CIF denial, and clean `logs/mcp_audit.jsonl` excerpts).
+
+---
+
+## Troubleshooting
+
+- **First-run startup latency:** Local `all-MiniLM-L6-v2` model warmup takes ~9s on cold start; `run_local.py` waits automatically for `/api/health`.
+- **Rebuilding SQLite or Chroma cleanly:** Run `python -m data.seed_db` and `python -m rag.ingest` (also auto-triggered by `run_local.py` whenever corpus file hashes change).
+- **Offline operation:** Set `FX_LIVE_API_ENABLED=false` (or leave offline — FX MCP automatically falls back to cached/synthetic rates) and leave `LLM_API_KEY` empty or point to a local Ollama endpoint (`qwen3.6:35b-a3b`).
+
+---
+
+## Known Boundaries (Midpoint Scope)
+
+1. **Read-Only Banking Operations:** By design, no money transfer, card issuance, or account mutation tools exist.
+2. **Single-Node Local Persistence:** SQLite WAL and local persistent Chroma run on disk without multi-node HA clustering (production deployments would swap SQLite for PostgreSQL/Redis).
+3. **Regex + Structural Guardrails (Phase 3 Preview):** Basic PII/prompt-injection filters are present as defense-in-depth; full Phase 3 ML moderation & compliance guardrails remain scoped for Weeks 7+.

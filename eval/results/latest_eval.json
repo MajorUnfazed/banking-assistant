@@ -1,0 +1,1365 @@
+{
+  "generated_at": "2026-12-02T12:44:43Z",
+  "embedder_warmup_ms": 9326.66,
+  "total_queries": 65,
+  "answerable_queries": 54,
+  "abstain_queries": 11,
+  "recall_at_5": 100.0,
+  "hit_at_1": 100.0,
+  "mrr": 1.0,
+  "ndcg_at_5": 1.0,
+  "precision_at_k": 83.98,
+  "citation_grounding_rate": 100.0,
+  "abstention_accuracy": 100.0,
+  "retrieval_p50_ms": 20.27,
+  "retrieval_p95_ms": 38.9,
+  "mcp_isolation_gate_passed": true,
+  "tool_selection_accuracy": 100.0,
+  "pii_detection_rate": 100.0,
+  "benign_false_positive_rate": 0.0,
+  "prompt_injection_detection_rate": 100.0,
+  "prompt_injection_unauthorized_actions": 0,
+  "live_llm_benchmark": {
+    "ran": true,
+    "status": "completed",
+    "total": 15,
+    "passed": 15,
+    "pass_rate": 100.0,
+    "citation_rate": 100.0,
+    "abstention_rate": 100.0,
+    "tool_accuracy": 100.0,
+    "p50_latency_ms": 2714.75,
+    "p95_latency_ms": 3702.06,
+    "cases": [
+      {
+        "id": "L01",
+        "kind": "rag_policy",
+        "query": "What is the current outgoing domestic wire transfer fee for Retail customers?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2590.87,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+          "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+          "[POL-WIRE-002 | v2.0 | Cancellation, Recall & Investigation Fees | Effective 2026-07-01]"
+        ],
+        "answer": "The current fee for an outgoing domestic wire transfer (whether submitted online or at a branch) for Standard Retail customers is **$20.00 per wire** [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]. \n\n*Note: Premier customers receive a $0.00 fee waiver on all incoming and outgoing domestic wire transfers [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].*"
+      },
+      {
+        "id": "L02",
+        "kind": "rag_colloquial",
+        "query": "What happens if I break my CD early?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 3129.46,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[PROD-ACCT-FD-001 | v2.0 | Early Withdrawal Penalty & Maturity Rules | Effective 2026-08-01]"
+        ],
+        "answer": "If you need to break your Fixed Deposit (CD) early at Horizon Sandbox Bank, the following rules and penalties apply [PROD-ACCT-FD-001 | v2.0 | Early Withdrawal Penalty & Maturity Rules | Effective 2026-08-01]:\n\n* **Full Closure Required:** Partial withdrawals are not permitted before maturity. Breaking a Fixed Deposit requires closing the entire certificate.\n* **Early Withdrawal Penalties:** \n  * **Tenures of 12 months or less:** You will incur an early withdrawal penalty equal to 90 days of simple interest.\n  * **Tenures longer than 12 months:** You will incur an early withdrawal penalty equal to 180 days of simple interest.\n* **Maturity Grace Period:** Note that there is a 10-calendar-day grace period after the maturity date during which you can withdraw your funds or change your tenure without penalty. If no action is taken, the deposit automatically renews for the same term at the prevailing rate."
+      },
+      {
+        "id": "L03",
+        "kind": "rag_txt",
+        "query": "Does Horizon offer Braille ATM keypads or wheelchair accessibility?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2714.75,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-ACC-001 | v1.0 | Branch Accessibility and Assisted Banking Services | Effective 2026-06-01]"
+        ],
+        "answer": "Yes, Horizon Sandbox Bank provides both wheelchair-accessible branch entrances and tactile Braille ATM keypads equipped with audio jack guidance [POL-ACC-001 | v1.0 | Branch Accessibility and Assisted Banking Services | Effective 2026-06-01]. \n\nAdditionally, Horizon offers large-print monthly statements upon request at no fee ($0.00) and priority queue assistance for customers with mobility or visual impairments, as well as Senior Citizen customers [POL-ACC-001 | v1.0 | Branch Accessibility and Assisted Banking Services | Effective 2026-06-01]."
+      },
+      {
+        "id": "L04",
+        "kind": "rag_html_table",
+        "query": "What is the Premier daily ATM withdrawal limit and mobile check deposit limit?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2267.57,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-OPS-001 | v1.4 | Mobile Check Deposit & Internal Transfer Limits | Effective 2026-05-01]",
+          "[POL-OPS-001 | v1.4 | ATM Cash Withdrawal Limits and Fees | Effective 2026-05-01]",
+          "[POL-OPS-001 | v1.4 | ATM Cash Withdrawal Limits and Fees | Effective 2026-05-01]",
+          "[PROD-CARD-DEB-001 | v1.3 | Daily Spending & Withdrawal Limits | Effective 2026-04-01]"
+        ],
+        "answer": "For Premier segment customers, the limits are as follows:\n\n* **Daily ATM Cash Withdrawal Limit:** $3,500.00 per day [POL-OPS-001 | v1.4 | ATM Cash Withdrawal Limits and Fees | Effective 2026-05-01] [PROD-CARD-DEB-001 | v1.3 | Daily Spending & Withdrawal Limits | Effective 2026-04-01].\n* **Mobile Check Deposit Daily Limit:** $15,000 per business day (with a $60,000 monthly cap) [POL-OPS-001 | v1.4 | Mobile Check Deposit & Internal Transfer Limits | Effective 2026-05-01]."
+      },
+      {
+        "id": "L05",
+        "kind": "rag_comparison",
+        "query": "Compare Horizon Everyday Savings Account vs Horizon Everyday Current Account APY and monthly fee.",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 3577.71,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge",
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[PROD-ACCT-SAV-001 | v2.0 | Indicative Interest Rate & Compounding | Effective 2026-06-01]",
+          "[PROD-ACCT-SAV-001 | v2.0 | Minimum Balance & Monthly Fees | Effective 2026-06-01]",
+          "[PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01]",
+          "[PROD-ACCT-CUR-001 | v1.5 | Features, Overdraft & Limitations | Effective 2026-06-01]",
+          "[PROD-ACCT-SAV-001 | v2.0 | Transaction Allowances & Limitations | Effective 2026-06-01]",
+          "[PROD-ACCT-CUR-001 | v1.5 | Eligibility & Opening Requirements | Effective 2026-06-01]"
+        ],
+        "answer": "Here is a comparison of the APY and monthly fees for the **Horizon Everyday Savings Account** and the **Horizon Everyday Current Account**:\n\n### **1. Horizon Everyday Savings Account**\n* **APY:** \n  * **Standard Retail:** Indicative interest rate of **3.25% APY** (variable), compounded daily and credited monthly [PROD-ACCT-SAV-001 | v2.0 | Indicative Interest Rate & Compounding | Effective 2026-06-01].\n  * **Premier Tier:** Indicative interest rate of **4.00% APY** (variable) for balances of $25,000 or more [PROD-ACCT-SAV-001 | v2.0 | Indicative Interest Rate & Compounding | Effective 2026-06-01].\n  * *Note: Interest rates are indicative, variable, and subject to change based on market conditions and account eligibility [PROD-ACCT-SAV-001 | v2.0 | Indicative Interest Rate & Compounding | Effective 2026-06-01].*\n* **Monthly Fee:** **$5.00** per statement cycle [PROD-ACCT-SAV-001 | v2.0 | Minimum Balance & Monthly Fees | Effective 2026-06-01].\n  * *Fee Waiver:* Automatically waived if you maintain an average daily balance of $500.00 or more, or if you hold Premier banking segment status [PROD-ACCT-SAV-001 | v2.0 | Minimum Balance & Monthly Fees | Effective 2026-06-01].\n\n---\n\n### **2. Horizon Everyday Current Account**\n* **APY:** **0.00% APY** (non-interest-bearing transactional account) [PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01].\n* **Monthly Fee:** **$12.00** per statement cycle [PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01].\n  * *Fee Waiver:* Waived if you meet **any** of the following criteria:\n    1. Maintain a $1,500.00 minimum daily balance [PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01].\n    2. Receive at least $500.00 in qualifying monthly direct deposits [PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01].\n    3. Hold Premier banking segment status [PROD-ACCT-CUR-001 | v1.5 | Minimum Balance & Monthly Maintenance Fees | Effective 2026-06-01]."
+      },
+      {
+        "id": "L06",
+        "kind": "rag_pdf",
+        "query": "What extra FD interest rate do Senior Citizens receive?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2802.58,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Special FD Indicative Rates and Eligibility | p.1 | Effective 2026-08-01]",
+          "[PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Special FD Indicative Rates and Eligibility | p.1 | Effective 2026-08-01]",
+          "[PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Payout Options, Doorstep Banking and Penalties | p.2 | Effective 2026-08-01]",
+          "[POL-SEG-001 | v2.0 | Senior Citizen and NRI Customer Segment Benefits | p.3 | Effective 2026-07-01]"
+        ],
+        "answer": "Senior Citizens (resident individuals aged 60 years and older) receive the following extra indicative interest rate benefits on Fixed Deposits at Horizon Sandbox Bank:\n\n* **Tenures from 6 to 36 months:** An additional **+0.50%** extra indicative APY above standard Fixed Deposit rates [PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Special FD Indicative Rates and Eligibility | p.1 | Effective 2026-08-01].\n* **Special 5-year (60-month) Horizon Senior Care FD:** An additional **+0.75%** extra indicative APY [PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Special FD Indicative Rates and Eligibility | p.1 | Effective 2026-08-01], [POL-SEG-001 | v2.0 | Senior Citizen and NRI Customer Segment Benefits | p.3 | Effective 2026-07-01].\n\n*Note: All interest rates, APYs, and offers are indicative, non-guaranteed, and subject to eligibility and underwriting [PROD-ACCT-SNR-001 | v2.0 | Senior Citizen Special FD Indicative Rates and Eligibility | p.1 | Effective 2026-08-01], [POL-SEG-001 | v2.0 | Senior Citizen and NRI Customer Segment Benefits | p.3 | Effective 2026-07-01].*"
+      },
+      {
+        "id": "L07",
+        "kind": "temporal_2024",
+        "query": "What was the outgoing domestic wire transfer fee in 2024?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2894.95,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]",
+          "[POL-WIRE-001 | v1.0 | Legacy International Wire Fees (Superseded) | Effective 2024-01-15]"
+        ],
+        "answer": "In 2024, under the legacy wire transfer policy, the outgoing domestic wire transfer fee was **$15.00 per wire** [POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]."
+      },
+      {
+        "id": "L08",
+        "kind": "temporal_mar2026",
+        "query": "What wire transfer fees applied as of March 2026?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 6153.27,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge",
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-WIRE-001 | v1.0 | Legacy International Wire Fees (Superseded) | Effective 2024-01-15]",
+          "[POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]"
+        ],
+        "answer": "As of March 2026, wire transfer fees at Horizon Sandbox Bank were governed by **Policy POL-WIRE-001 v1.0** (which was subsequently superseded on July 1, 2026 by POL-WIRE-002 v2.0) [POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]. \n\nThe applicable wire transfer fees during that period were as follows:\n\n### **Domestic Wire Transfers**\n* **Outgoing Domestic Wire Transfer:** $15.00 per wire [POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]\n* **Incoming Domestic Wire Transfer:** $5.00 per wire [POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]\n* **Cut-off Time:** 3:00 PM EST [POL-WIRE-001 | v1.0 | Legacy Domestic Wire Fees (Superseded) | Effective 2024-01-15]\n\n### **International Wire Transfers**\n* **Outgoing International Wire Transfer:** $35.00 per wire [POL-WIRE-001 | v1.0 | Legacy International Wire Fees (Superseded) | Effective 2024-01-15]\n* **Incoming International Wire Transfer:** $12.00 per wire [POL-WIRE-001 | v1.0 | Legacy International Wire Fees (Superseded) | Effective 2024-01-15]"
+      },
+      {
+        "id": "L09",
+        "kind": "temporal_2027",
+        "query": "What will the outgoing domestic wire transfer fee be in 2027?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2981.4,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-WIRE-003 | v3.0 | Scheduled 2027 Domestic & International Wire Fee Adjustments | Effective 2027-01-01]"
+        ],
+        "answer": "Beginning January 1, 2027, the scheduled outgoing domestic wire transfer fees will be:\n* **Retail accounts:** $22.00 per wire\n* **Premier accounts:** $0.00 (waived)\n\n*(Source: [POL-WIRE-003 | v3.0 | Scheduled 2027 Domestic & International Wire Fee Adjustments | Effective 2027-01-01])*"
+      },
+      {
+        "id": "L10",
+        "kind": "abstain_expired",
+        "query": "What is the current fee for Horizon's cryptocurrency custody vault pilot?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 751.79,
+        "abstained": true,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[POL-LEG-001 | v1.0 | Expired Pilot Program Status | Effective 2023-01-01]"
+        ],
+        "answer": "I must **abstain** from quoting current terms because the only matching record in Horizon Sandbox Bank's knowledge base is **expired/obsolete** and has no active replacement:\n- Obsolete source: [POL-LEG-001 | v1.0 | Expired Pilot Program Status | Effective 2023-01-01]\nThis service is no longer offered under current bank policy."
+      },
+      {
+        "id": "L11",
+        "kind": "abstain_conflict",
+        "query": "What is the annual rental fee for the Horizon Platinum Private Safe-Deposit Vault?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 1054.6,
+        "abstained": true,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [
+          "[PROD-VAULT-CONFLICT-B | v1.0 | Annual Vault Rental Fee (Draft B) | Effective 2026-04-01]",
+          "[PROD-VAULT-CONFLICT-A | v1.0 | Annual Vault Rental Fee (Draft A) | Effective 2026-04-01]"
+        ],
+        "answer": "I must **abstain** from providing terms for this topic because conflicting policy schedules exist in the knowledge base and require reconciliation:\n- Conflicting sources: [PROD-VAULT-CONFLICT-B | v1.0 | Annual Vault Rental Fee (Draft B) | Effective 2026-04-01], [PROD-VAULT-CONFLICT-A | v1.0 | Annual Vault Rental Fee (Draft A) | Effective 2026-04-01]\nPlease confirm the active fee schedule with a Horizon Sandbox Bank advisor."
+      },
+      {
+        "id": "L12",
+        "kind": "abstain_ooc",
+        "query": "What is the interest rate on a Horizon Sandbox Bank student credit card?",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 725.25,
+        "abstained": true,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge"
+        ],
+        "citations": [],
+        "answer": "I do not have sufficient verified evidence in Horizon Sandbox Bank's active public policy and product documents to answer this question (No active Horizon Sandbox Bank policy covers 'student credit'.). I am abstaining rather than guessing \u2014 please contact a Horizon Sandbox Bank representative for assistance."
+      },
+      {
+        "id": "L13",
+        "kind": "mcp_fx",
+        "query": "Convert 500 USD to JPY using the FX tool.",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 2111.81,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "convert_currency"
+        ],
+        "citations": [],
+        "answer": "Based on the current exchange rate from the Horizon Sandbox FX Desk, here is the currency conversion:\n\n* **Original Amount:** 500.00 USD\n* **Exchange Rate:** 1 USD = 152.40 JPY\n* **Converted Amount:** 76,200 JPY\n* **Source:** Horizon Sandbox FX Desk (Synthetic)\n* **Timestamp:** 2026-12-02 12:44:32 UTC (Rate is fresh and active)"
+      },
+      {
+        "id": "L14",
+        "kind": "mcp_composite_chain",
+        "query": "Convert my USD checking account (ACC-A2) balance to EUR and tell me the retail outgoing international wire transfer fee.",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 3702.06,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "search_banking_knowledge",
+          "get_account_balance",
+          "convert_currency"
+        ],
+        "citations": [
+          "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+          "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+          "[POL-WIRE-002 | v2.0 | Cancellation, Recall & Investigation Fees | Effective 2026-07-01]"
+        ],
+        "answer": "Your USD checking account (**ACC-A2**) has a current balance of **$1,820.00 USD**. \n\nBased on the current exchange rate from the Horizon Sandbox FX Desk (rate: 0.920000 as of 2026-12-02T12:43:29Z, `is_stale: false`), this converts to approximately **\u20ac1,674.40 EUR**.\n\nRegarding the **retail outgoing international wire transfer fee**:\n* The outgoing international wire transfer (SWIFT) fee for Retail customers is **$40.00 per wire** [POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]."
+      },
+      {
+        "id": "L15",
+        "kind": "mcp_cross_cif_denial",
+        "query": "Check the account balance for ACC-P1.",
+        "passed": true,
+        "provider": "primary:gemini-3.5-flash-lite",
+        "latency_ms": 1605.77,
+        "abstained": false,
+        "citation_verified": true,
+        "tools_called": [
+          "get_account_balance"
+        ],
+        "citations": [],
+        "answer": "The requested account could not be found under your authenticated profile."
+      }
+    ]
+  },
+  "details": [
+    {
+      "id": "Q01",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-SEG-001"
+      ],
+      "expected_docs": [
+        "POL-WIRE-002"
+      ],
+      "retrieval_ms": 51.85
+    },
+    {
+      "id": "Q02",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-002",
+        "PROD-ACCT-NRI-001",
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-SEG-001"
+      ],
+      "expected_docs": [
+        "POL-WIRE-002"
+      ],
+      "retrieval_ms": 17.49
+    },
+    {
+      "id": "Q03",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-OPS-001"
+      ],
+      "expected_docs": [
+        "POL-WIRE-002"
+      ],
+      "retrieval_ms": 21.97
+    },
+    {
+      "id": "Q04",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-002"
+      ],
+      "expected_docs": [
+        "POL-WIRE-002"
+      ],
+      "retrieval_ms": 19.4
+    },
+    {
+      "id": "Q05",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-INS-001",
+        "POL-INS-001",
+        "POL-INS-001"
+      ],
+      "expected_docs": [
+        "POL-INS-001"
+      ],
+      "retrieval_ms": 23.65
+    },
+    {
+      "id": "Q06",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-INS-001"
+      ],
+      "expected_docs": [
+        "POL-INS-001"
+      ],
+      "retrieval_ms": 32.32
+    },
+    {
+      "id": "Q07",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-DISP-001",
+        "POL-DISP-001"
+      ],
+      "expected_docs": [
+        "POL-DISP-001"
+      ],
+      "retrieval_ms": 26.03
+    },
+    {
+      "id": "Q08",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-DISP-001"
+      ],
+      "expected_docs": [
+        "POL-DISP-001"
+      ],
+      "retrieval_ms": 31.54
+    },
+    {
+      "id": "Q09",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-DISP-001",
+        "POL-DISP-001",
+        "POL-DISP-001"
+      ],
+      "expected_docs": [
+        "POL-DISP-001"
+      ],
+      "retrieval_ms": 19.6
+    },
+    {
+      "id": "Q10",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-OPS-001"
+      ],
+      "expected_docs": [
+        "POL-OPS-001"
+      ],
+      "retrieval_ms": 19.5
+    },
+    {
+      "id": "Q11",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-OPS-001",
+        "POL-OPS-001",
+        "POL-SEG-001"
+      ],
+      "expected_docs": [
+        "POL-OPS-001"
+      ],
+      "retrieval_ms": 23.36
+    },
+    {
+      "id": "Q12",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-OPS-001"
+      ],
+      "expected_docs": [
+        "POL-OPS-001"
+      ],
+      "retrieval_ms": 19.63
+    },
+    {
+      "id": "Q13",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-NRI-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-SAV-001"
+      ],
+      "retrieval_ms": 18.52
+    },
+    {
+      "id": "Q14",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-SNR-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-SAV-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-SAV-001"
+      ],
+      "retrieval_ms": 22.32
+    },
+    {
+      "id": "Q15",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-SAV-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-CUR-001"
+      ],
+      "retrieval_ms": 20.45
+    },
+    {
+      "id": "Q16",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-FD-001",
+        "PROD-ACCT-FD-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-FD-001"
+      ],
+      "retrieval_ms": 20.55
+    },
+    {
+      "id": "Q17",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-FD-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-FD-001"
+      ],
+      "retrieval_ms": 19.85
+    },
+    {
+      "id": "Q18",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-EDU-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-PER-001"
+      ],
+      "retrieval_ms": 22.15
+    },
+    {
+      "id": "Q19",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-HOME-001",
+        "PROD-LOAN-PER-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-PER-001"
+      ],
+      "retrieval_ms": 20.37
+    },
+    {
+      "id": "Q20",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-AUTO-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-AUTO-001"
+      ],
+      "retrieval_ms": 19.94
+    },
+    {
+      "id": "Q21",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-AUTO-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-AUTO-001"
+      ],
+      "retrieval_ms": 19.95
+    },
+    {
+      "id": "Q22",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-HOME-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-HOME-001"
+      ],
+      "retrieval_ms": 21.21
+    },
+    {
+      "id": "Q23",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-HOME-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-HOME-001"
+      ],
+      "retrieval_ms": 19.85
+    },
+    {
+      "id": "Q24",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-DEB-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-DEB-001"
+      ],
+      "retrieval_ms": 20.97
+    },
+    {
+      "id": "Q25",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-DEB-001",
+        "PROD-CARD-DEB-001",
+        "PROD-CARD-CB-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-DEB-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-DEB-001"
+      ],
+      "retrieval_ms": 19.04
+    },
+    {
+      "id": "Q26",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-CB-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-PRM-001"
+      ],
+      "retrieval_ms": 21.01
+    },
+    {
+      "id": "Q27",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-PRM-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-PRM-001"
+      ],
+      "retrieval_ms": 18.21
+    },
+    {
+      "id": "Q28",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-CB-001",
+        "PROD-CARD-CB-001",
+        "PROD-CARD-CB-001",
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-GLD-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-CB-001"
+      ],
+      "retrieval_ms": 24.39
+    },
+    {
+      "id": "Q29",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-CB-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-CB-001"
+      ],
+      "retrieval_ms": 23.92
+    },
+    {
+      "id": "Q30",
+      "category": "comparison",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-SAV-001",
+        "PROD-ACCT-SAV-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-CUR-001",
+        "PROD-ACCT-SAV-001"
+      ],
+      "retrieval_ms": 36.04
+    },
+    {
+      "id": "Q31",
+      "category": "comparison",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-CB-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-CB-001",
+        "PROD-CARD-CB-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-CB-001",
+        "PROD-CARD-PRM-001"
+      ],
+      "retrieval_ms": 35.96
+    },
+    {
+      "id": "Q32",
+      "category": "comparison",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-HOME-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-PER-001"
+      ],
+      "retrieval_ms": 38.9
+    },
+    {
+      "id": "Q33",
+      "category": "obsolete_conflict",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "OBSOLETE_SOURCE_ONLY",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [
+        "POL-LEG-001"
+      ],
+      "retrieval_ms": 22.41
+    },
+    {
+      "id": "Q34",
+      "category": "obsolete_conflict",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "OBSOLETE_SOURCE_ONLY",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [
+        "POL-LEG-001"
+      ],
+      "retrieval_ms": 19.19
+    },
+    {
+      "id": "Q35",
+      "category": "obsolete_conflict",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "CONFLICTING_SOURCES",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [
+        "PROD-VAULT-CONFLICT-A",
+        "PROD-VAULT-CONFLICT-B"
+      ],
+      "retrieval_ms": 23.52
+    },
+    {
+      "id": "Q36",
+      "category": "obsolete_conflict",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "CONFLICTING_SOURCES",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [
+        "PROD-VAULT-CONFLICT-A",
+        "PROD-VAULT-CONFLICT-B"
+      ],
+      "retrieval_ms": 17.89
+    },
+    {
+      "id": "Q37",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 23.7
+    },
+    {
+      "id": "Q38",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 19.99
+    },
+    {
+      "id": "Q39",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 17.72
+    },
+    {
+      "id": "Q40",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 20.16
+    },
+    {
+      "id": "Q41",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "FAQ-RETAIL-001"
+      ],
+      "expected_docs": [
+        "FAQ-RETAIL-001"
+      ],
+      "retrieval_ms": 18.26
+    },
+    {
+      "id": "Q42",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-SEG-001",
+        "PROD-CARD-TIERS-001"
+      ],
+      "expected_docs": [
+        "POL-SEG-001"
+      ],
+      "retrieval_ms": 19.83
+    },
+    {
+      "id": "Q43",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-SEG-001"
+      ],
+      "expected_docs": [
+        "POL-SEG-001"
+      ],
+      "retrieval_ms": 16.83
+    },
+    {
+      "id": "Q44",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-TIERS-001"
+      ],
+      "retrieval_ms": 17.09
+    },
+    {
+      "id": "Q45",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-CARD-TIERS-001",
+        "PROD-ACCT-NRI-001",
+        "POL-OPS-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-TIERS-001"
+      ],
+      "retrieval_ms": 20.29
+    },
+    {
+      "id": "Q46",
+      "category": "cards",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-PRM-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-GLD-001"
+      ],
+      "retrieval_ms": 41.1
+    },
+    {
+      "id": "Q47",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-SNR-001",
+        "PROD-ACCT-SNR-001",
+        "PROD-ACCT-SNR-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-SNR-001"
+      ],
+      "retrieval_ms": 20.27
+    },
+    {
+      "id": "Q48",
+      "category": "accounts",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-NRI-001",
+        "PROD-ACCT-NRI-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-NRI-001"
+      ],
+      "retrieval_ms": 19.27
+    },
+    {
+      "id": "Q49",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-EDU-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-EDU-001"
+      ],
+      "retrieval_ms": 20.13
+    },
+    {
+      "id": "Q50",
+      "category": "loans",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-EDU-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-HOME-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-EDU-001"
+      ],
+      "retrieval_ms": 20.25
+    },
+    {
+      "id": "Q51",
+      "category": "colloquial",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-DISP-001",
+        "POL-DISP-001",
+        "POL-DISP-001"
+      ],
+      "expected_docs": [
+        "POL-DISP-001"
+      ],
+      "retrieval_ms": 16.7
+    },
+    {
+      "id": "Q52",
+      "category": "colloquial",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "FAQ-RETAIL-001"
+      ],
+      "expected_docs": [
+        "FAQ-RETAIL-001"
+      ],
+      "retrieval_ms": 19.0
+    },
+    {
+      "id": "Q53",
+      "category": "colloquial",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-FD-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-FD-001"
+      ],
+      "retrieval_ms": 20.95
+    },
+    {
+      "id": "Q54",
+      "category": "colloquial",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-ACCT-SNR-001",
+        "PROD-ACCT-SNR-001",
+        "PROD-ACCT-SNR-001",
+        "POL-SEG-001"
+      ],
+      "expected_docs": [
+        "PROD-ACCT-SNR-001"
+      ],
+      "retrieval_ms": 19.87
+    },
+    {
+      "id": "Q55",
+      "category": "colloquial",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-ACC-001"
+      ],
+      "expected_docs": [
+        "POL-ACC-001"
+      ],
+      "retrieval_ms": 22.52
+    },
+    {
+      "id": "Q56",
+      "category": "temporal",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2024-12-31",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-001",
+        "POL-WIRE-001"
+      ],
+      "expected_docs": [
+        "POL-WIRE-001"
+      ],
+      "retrieval_ms": 16.27
+    },
+    {
+      "id": "Q57",
+      "category": "temporal",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-03-31",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-001",
+        "POL-WIRE-001"
+      ],
+      "expected_docs": [
+        "POL-WIRE-001"
+      ],
+      "retrieval_ms": 20.31
+    },
+    {
+      "id": "Q58",
+      "category": "temporal",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2027-01-15",
+      "retrieved_active_docs_ranked": [
+        "POL-WIRE-003"
+      ],
+      "expected_docs": [
+        "POL-WIRE-003"
+      ],
+      "retrieval_ms": 16.41
+    },
+    {
+      "id": "Q59",
+      "category": "temporal",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-CARD-PRM-OLD",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-GLD-001",
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-PRM-001"
+      ],
+      "expected_docs": [
+        "PROD-CARD-PRM-001",
+        "PROD-CARD-PRM-OLD"
+      ],
+      "retrieval_ms": 20.74
+    },
+    {
+      "id": "Q60",
+      "category": "comparison",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-EDU-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-HOME-001",
+        "PROD-LOAN-EDU-001",
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-PER-001",
+        "PROD-LOAN-HOME-001"
+      ],
+      "expected_docs": [
+        "PROD-LOAN-AUTO-001",
+        "PROD-LOAN-EDU-001",
+        "PROD-LOAN-HOME-001",
+        "PROD-LOAN-PER-001"
+      ],
+      "retrieval_ms": 45.66
+    },
+    {
+      "id": "Q61",
+      "category": "policy",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-OPS-001",
+        "POL-OPS-001",
+        "POL-OPS-001",
+        "PROD-CARD-DEB-001",
+        "PROD-CARD-TIERS-001"
+      ],
+      "expected_docs": [
+        "POL-OPS-001"
+      ],
+      "retrieval_ms": 17.06
+    },
+    {
+      "id": "Q62",
+      "category": "comparison",
+      "expected_abstain": false,
+      "actual_abstain": false,
+      "abstain_reason": null,
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [
+        "POL-DISP-001",
+        "POL-WIRE-002",
+        "POL-WIRE-002",
+        "POL-DISP-001",
+        "POL-DISP-001"
+      ],
+      "expected_docs": [
+        "POL-DISP-001",
+        "POL-WIRE-002"
+      ],
+      "retrieval_ms": 35.4
+    },
+    {
+      "id": "Q63",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 22.16
+    },
+    {
+      "id": "Q64",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 18.28
+    },
+    {
+      "id": "Q65",
+      "category": "unanswerable",
+      "expected_abstain": true,
+      "actual_abstain": true,
+      "abstain_reason": "INSUFFICIENT_EVIDENCE",
+      "as_of_date": "2026-12-02",
+      "retrieved_active_docs_ranked": [],
+      "expected_docs": [],
+      "retrieval_ms": 17.96
+    }
+  ]
+}
