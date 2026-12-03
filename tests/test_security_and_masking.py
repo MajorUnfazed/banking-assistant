@@ -18,12 +18,16 @@ from shared.config import Settings, settings
 from shared.security import (
     LEGACY_PBKDF2_ITERATIONS,
     MaskingFilter,
+    RevocationPersistenceError,
     clear_revoked_tokens_cache,
+    compute_email_blind_index,
     correlation_id_var,
     create_cif_token,
     create_mcp_token,
     decrypt_card_number,
+    decrypt_pii_field,
     encrypt_card_number,
+    encrypt_pii_field,
     hash_password,
     is_token_revoked,
     mask_sensitive_text,
@@ -273,3 +277,81 @@ def test_settings_rejects_placeholder_secrets_and_ensure_env_generates_valid_key
     assert loaded.admin_api_key is not None and len(loaded.admin_api_key) == 64
     assert loaded.jwt_secret != loaded.mcp_jwt_secret
     Fernet(loaded.card_encryption_key.encode("utf-8"))
+
+
+def test_mask_sensitive_text_redacts_emails() -> None:
+    raw = "Failed login for mentor@example.invalid and contact aarav@sandbox.bank immediately."
+    masked = mask_sensitive_text(raw)
+    assert "mentor@example.invalid" not in masked
+    assert "aarav@sandbox.bank" not in masked
+    assert masked.count("[REDACTED_EMAIL]") == 2
+
+
+def test_pii_field_encryption_and_blind_index() -> None:
+    email = "Aarav@Sandbox.Bank"
+    ct1 = encrypt_pii_field(email)
+    ct2 = encrypt_pii_field(email)
+    assert ct1.startswith("enc:v1:")
+    assert ct1 != ct2
+    assert decrypt_pii_field(ct1) == email
+    assert decrypt_pii_field(ct2) == email
+    assert decrypt_pii_field("legacy-plaintext-value") == "legacy-plaintext-value"
+    idx1 = compute_email_blind_index("  Aarav@Sandbox.Bank ")
+    idx2 = compute_email_blind_index("aarav@sandbox.bank")
+    assert idx1 == idx2 and len(idx1) == 64
+
+
+def test_revocation_fail_closed_on_missing_db_and_missing_table(tmp_path: Path) -> None:
+    token = create_cif_token("CIF10001")
+    missing_db = tmp_path / "does_not_exist.db"
+    clear_revoked_tokens_cache()
+    assert is_token_revoked(token, db_path=missing_db) is True
+
+    no_table_db = tmp_path / "no_revocation_table.db"
+    conn = sqlite3.connect(no_table_db)
+    conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    clear_revoked_tokens_cache()
+    assert is_token_revoked(token, db_path=no_table_db) is True
+
+    clear_revoked_tokens_cache()
+    with pytest.raises(RevocationPersistenceError):
+        revoke_token(token, db_path=missing_db)
+    assert is_token_revoked(token) is True
+
+
+def test_seeded_db_contains_no_plaintext_pii() -> None:
+    db_path = settings.get_database_path()
+    raw_bytes = db_path.read_bytes()
+    for sensitive in (
+        b"Aarav Menon",
+        b"Priya Nair",
+        b"aarav@sandbox.bank",
+        b"priya@sandbox.bank",
+        b"9845011223",
+        b"ACCT-1001-8842",
+        b"4000-0000-0000-4242",
+    ):
+        assert sensitive not in raw_bytes
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cust_rows = conn.execute("SELECT full_name, email, email_hash, mobile_number FROM customers").fetchall()
+        acct_rows = conn.execute("SELECT account_number FROM accounts").fetchall()
+        card_rows = conn.execute("SELECT encrypted_card_number FROM cards").fetchall()
+    finally:
+        conn.close()
+
+    assert len(cust_rows) == 6
+    for full_name, email, email_hash, mobile in cust_rows:
+        assert full_name.startswith("enc:v1:")
+        assert email.startswith("enc:v1:")
+        assert len(email_hash) == 64
+        assert mobile.startswith("enc:v1:")
+    assert len(acct_rows) == 8
+    for (acct_num,) in acct_rows:
+        assert acct_num.startswith("enc:v1:")
+    assert len(card_rows) == 8
+    for (enc_pan,) in card_rows:
+        assert enc_pan.startswith("gAAAA")

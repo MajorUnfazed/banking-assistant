@@ -1,6 +1,8 @@
 """End-to-end FastAPI lifecycle, RAG, FX, multi-turn (>6 turns), composite tool, auth, and admin protection tests."""
 
+import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -9,7 +11,7 @@ from backend.db import get_chat_history, save_chat_message
 from backend.main import create_app
 from rag.retriever import BankingRAGRetriever, RetrievalResult, RetrievedChunk
 from shared.config import settings
-from shared.security import create_cif_token
+from shared.security import RevocationPersistenceError, create_cif_token
 
 
 async def _login_token(client: AsyncClient, identifier: str = "CIF10001", password: str = "demo123") -> str:
@@ -643,3 +645,94 @@ async def test_round6_deterministic_fx_companion_rag_and_sanitized_account_error
             assert {"fx", "rag"}.issubset(servers)
             assert "EUR" in data["answer"]
             assert any(c["document_id"] == "POL-WIRE-002" for c in data["citations"])
+
+
+@pytest.mark.asyncio
+async def test_failed_login_audit_masks_email_identifier() -> None:
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/api/auth/login",
+                json={"identifier": "mentor@example.invalid", "password": "wrong-password"},
+            )
+            assert resp.status_code == 401
+
+    audit_path: Path = settings.resolve_path(settings.audit_log_path)
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert "mentor@example.invalid" not in audit_text
+    assert "[REDACTED_EMAIL]" in audit_text
+
+
+@pytest.mark.asyncio
+async def test_global_per_account_rate_limit_across_ips() -> None:
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        for idx in range(10):
+            transport = ASGITransport(app=app, client=(f"10.0.0.{idx + 1}", 10000 + idx))
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post(
+                    "/api/auth/login",
+                    json={"identifier": "cross-ip-victim@sandbox.bank", "password": "wrong"},
+                )
+                assert resp.status_code == 401
+
+        transport_11 = ASGITransport(app=app, client=("10.0.0.99", 10099))
+        async with AsyncClient(transport=transport_11, base_url="http://test") as client:
+            blocked = await client.post(
+                "/api/auth/login",
+                json={"identifier": "cross-ip-victim@sandbox.bank", "password": "wrong"},
+            )
+            assert blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_logout_returns_503_on_revocation_persistence_failure() -> None:
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            with patch("backend.main.revoke_token", side_effect=RevocationPersistenceError("db read-only")):
+                out = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+                assert out.status_code == 503
+                assert "revocation" in out.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_messages_encrypted_at_rest() -> None:
+    secret_phrase = "RoundEightEncryptedChatMessageCheck98765"
+    sess = "sess-encrypted-chat-check"
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            resp = await client.post(
+                "/api/chat",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": f"What is the domestic wire fee? {secret_phrase}", "session_id": sess},
+            )
+            assert resp.status_code == 200
+
+            conn = sqlite3.connect(settings.get_database_path())
+            try:
+                rows = conn.execute(
+                    "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+                    (sess,),
+                ).fetchall()
+            finally:
+                conn.close()
+
+            assert len(rows) == 2
+            for _role, stored_content in rows:
+                assert stored_content.startswith("enc:v1:")
+                assert secret_phrase not in stored_content
+                assert "$20.00" not in stored_content
+
+            hist = await client.get(
+                f"/api/chat/history?session_id={sess}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert hist.status_code == 200
+            msgs = hist.json()["messages"]
+            assert len(msgs) == 2
+            assert secret_phrase in msgs[0]["content"]

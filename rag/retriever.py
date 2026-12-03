@@ -26,6 +26,7 @@ from rag.ingest import (
 )
 from rag.temporal import (
     extract_temporal_intent,
+    extract_version_diff_upper_date,
     is_chunk_effective_on,
     parse_iso_date,
     select_latest_rolled_upcoming_ids,
@@ -172,6 +173,7 @@ class RetrievedChunk:
     conflict_group: str
     citation: str
     expiry_date: str = ""
+    amends_topics: str = ""
     bm25_score: float = 0.0
     rerank_score: float | None = None
     hybrid_score: float = 0.0
@@ -304,7 +306,11 @@ class BankingRAGRetriever:
                 self._chunk_vocab = {}
                 return
 
-            snapshot = self._collection.get(include=["documents", "metadatas", "embeddings"])
+            try:
+                snapshot = self._collection.get(include=["documents", "metadatas", "embeddings"])
+            except Exception:
+                self._reconnect_collection()
+                snapshot = self._collection.get(include=["documents", "metadatas", "embeddings"])
             ids = [str(i) for i in (snapshot.get("ids") or [])]
             docs = [str(d) for d in (snapshot.get("documents") or [])]
             metas = [dict(m or {}) for m in (snapshot.get("metadatas") or [])]
@@ -580,6 +586,7 @@ class BankingRAGRetriever:
                     segment=str(meta["segment"]),
                     superseded_by=str(meta.get("superseded_by", "")),
                     conflict_group=str(meta.get("conflict_group", "")),
+                    amends_topics=str(meta.get("amends_topics", "")),
                     citation=format_citation(meta),
                 )
             )
@@ -617,6 +624,7 @@ class BankingRAGRetriever:
         is_historical_or_future: bool,
         has_point_in_time_bound: bool,
         max_version_diff_year: int | None,
+        max_version_diff_date: date | None = None,
     ) -> tuple[set[str], set[str], dict[str, set[str]]]:
         """Partition chunk IDs into temporally eligible vs inactive sets, tie-breaking multiple UPCOMING versions."""
         eligible_ids: set[str] = set()
@@ -635,6 +643,7 @@ class BankingRAGRetriever:
                 is_historical_or_future=is_historical_or_future,
                 has_point_in_time_bound=has_point_in_time_bound,
                 max_version_diff_year=max_version_diff_year,
+                max_version_diff_date=max_version_diff_date,
             ):
                 eligible_ids.add(cid)
 
@@ -645,57 +654,105 @@ class BankingRAGRetriever:
             )
         return eligible_ids, inactive_ids, rolled_by_prod
 
+    @staticmethod
+    def _chunk_matches_amended_topics(chunk: RetrievedChunk, declared_topics: set[str]) -> bool:
+        """Return True if a predecessor chunk's section/header belongs to any topic in `declared_topics`."""
+        sec_lower = chunk.section.lower()
+        target_str = sec_lower
+        if sec_lower in {"overview", "general", "general overview"}:
+            first_line = chunk.text.splitlines()[0].lower() if chunk.text else ""
+            target_str = f"{sec_lower} {first_line}"
+        words = set(_WORD_RE.findall(target_str))
+        words_and_stems = words | {stem_token(w) for w in words}
+        for topic in declared_topics:
+            t_parts = [p for p in topic.replace("-", "_").split("_") if p]
+            if t_parts and all(
+                (p in words_and_stems or stem_token(p) in words_and_stems) for p in t_parts
+            ):
+                return True
+        return False
+
     def _apply_roll_forward_precedence(
         self,
         candidates: list[RetrievedChunk],
         rolled_by_prod: dict[str, set[str]],
         query: str = "",
     ) -> list[RetrievedChunk]:
-        """Prefer rolled-forward UPCOMING versions when they cover the queried topic, while preserving un-amended sections."""
+        """Prefer rolled-forward UPCOMING versions for amended topics while preserving un-amended sections."""
         if not rolled_by_prod or not candidates:
             return candidates
 
         q_lower = query.lower()
         topic_qualifiers = ("incoming", "recall", "cancellation", "investigation", "limit", "limits")
-        suppressed_prods: set[str] = set()
+        suppressed_chunk_ids: set[str] = set()
+        demote_after_upcoming: dict[str, set[str]] = {}
         for prod, upcoming_cids in rolled_by_prod.items():
             up_matches = [c for c in candidates if c.chunk_id in upcoming_cids]
             old_matches = [
                 c for c in candidates if c.product_name == prod and c.validity_status != "UPCOMING"
             ]
-            if not up_matches:
+            if not up_matches or not old_matches:
                 continue
             best_up = up_matches[0]
-            best_old = old_matches[0] if old_matches else None
-            best_old_hybrid = best_old.hybrid_score if best_old is not None else 0.0
+            best_old = old_matches[0]
+            best_old_hybrid = best_old.hybrid_score
             up_blob = "\n".join(c.text.lower() for c in up_matches)
-            old_covers_unamended_topic = bool(q_lower) and any(
-                re.search(rf"\b{kw}\b", q_lower)
-                and not re.search(rf"\b{kw}\b", up_blob)
-                and any(re.search(rf"\b{kw}\b", old_c.text.lower()) for old_c in old_matches[:3])
-                for kw in topic_qualifiers
-            )
-            # Preserve un-amended sections of an older ACTIVE doc if it covers an un-amended topic
-            # or CrossEncoder scores it much higher (e.g. POL-WIRE-002's Recall Fee vs POL-WIRE-003).
-            old_clearly_better = old_covers_unamended_topic or (
-                best_old is not None
-                and best_up.rerank_score is not None
-                and best_old.rerank_score is not None
-                and best_old.rerank_score > best_up.rerank_score + 1.5
-            )
             ce_ok = best_up.rerank_score is None or best_up.rerank_score >= -1.0
-            if not old_clearly_better and ce_ok and (best_up.score >= 0.50 or best_up.hybrid_score >= best_old_hybrid - 0.08):
-                suppressed_prods.add(prod)
+            if not ce_ok or not (best_up.score >= 0.50 or best_up.hybrid_score >= best_old_hybrid - 0.08):
+                continue
 
-        if not suppressed_prods:
-            return candidates
+            declared_topics = {
+                t.strip().lower()
+                for u in up_matches
+                for t in u.amends_topics.split(",")
+                if t.strip()
+            }
+            if declared_topics:
+                for old_c in old_matches:
+                    unamended_for_query = bool(q_lower) and any(
+                        re.search(rf"\b{kw}\b", q_lower)
+                        and not re.search(rf"\b{kw}\b", up_blob)
+                        and re.search(rf"\b{kw}\b", old_c.text.lower())
+                        for kw in topic_qualifiers
+                    )
+                    if self._chunk_matches_amended_topics(old_c, declared_topics):
+                        if not unamended_for_query:
+                            suppressed_chunk_ids.add(old_c.chunk_id)
+                    elif (
+                        not unamended_for_query
+                        and best_up.rerank_score is not None
+                        and old_c.rerank_score is not None
+                        and best_up.rerank_score > old_c.rerank_score + 1.0
+                    ):
+                        demote_after_upcoming.setdefault(prod, set()).add(old_c.chunk_id)
+            else:
+                old_covers_unamended_topic = bool(q_lower) and any(
+                    re.search(rf"\b{kw}\b", q_lower)
+                    and not re.search(rf"\b{kw}\b", up_blob)
+                    and any(re.search(rf"\b{kw}\b", old_c.text.lower()) for old_c in old_matches[:3])
+                    for kw in topic_qualifiers
+                )
+                old_clearly_better = old_covers_unamended_topic or (
+                    best_up.rerank_score is not None
+                    and best_old.rerank_score is not None
+                    and best_old.rerank_score > best_up.rerank_score + 1.5
+                )
+                if not old_clearly_better:
+                    for old_c in old_matches:
+                        suppressed_chunk_ids.add(old_c.chunk_id)
 
-        filtered = [
-            c
-            for c in candidates
-            if not (c.product_name in suppressed_prods and c.validity_status != "UPCOMING")
-        ]
-        return filtered or candidates
+        filtered = [c for c in candidates if c.chunk_id not in suppressed_chunk_ids] or candidates
+        if demote_after_upcoming:
+            all_demoted = {cid for cids in demote_after_upcoming.values() for cid in cids}
+            reordered: list[RetrievedChunk] = []
+            held: list[RetrievedChunk] = []
+            for item in filtered:
+                if item.chunk_id in all_demoted:
+                    held.append(item)
+                else:
+                    reordered.append(item)
+            filtered = reordered + held
+        return filtered
 
     def _apply_personalization_and_comparison(
         self,
@@ -857,12 +914,13 @@ class BankingRAGRetriever:
             for c in expired_chunks
             if (parse_iso_date(c.expiry_date) is None or ref_date > parse_iso_date(c.expiry_date))
         ]
+        expired_bm25_floor = 0.15 if self._cached_count <= 5 else 0.30
         if (
             not is_version_diff
             and already_expired
             and already_expired[0].score >= self.INACTIVE_MATCH_THRESHOLD
             and already_expired[0].dense_score >= 0.50
-            and already_expired[0].bm25_score >= 0.30
+            and already_expired[0].bm25_score >= expired_bm25_floor
             and (best_active is None or already_expired[0].score > active_baseline + 0.04)
         ):
             return RetrievalResult(
@@ -995,13 +1053,17 @@ class BankingRAGRetriever:
         is_comparison = bool(_COMPARISON_RE.search(query)) or len(compared_products) >= 2
         cat_filter = category.strip().lower() if category else None
         chroma_where = {"product_category": cat_filter} if cat_filter else None
-        mentioned_years = [int(y) for y in re.findall(r"\b(20\d{2})\b", query)]
-        has_explicit_version_ref = bool(re.search(r"(?i)\bv\d+(?:\.\d+)?\b", query))
-        # Only cap UPCOMING versions on year-bounded diffs (e.g. "2024 to 2026"); allow explicit "v2.0 to v3.0" diffs
+        max_version_diff_date = (
+            extract_version_diff_upper_date(query, today=today) if is_version_diff else None
+        )
+        if explicit_date is not None and is_version_diff:
+            max_version_diff_date = (
+                min(explicit_date, max_version_diff_date)
+                if max_version_diff_date is not None
+                else explicit_date
+            )
         max_version_diff_year = (
-            max(mentioned_years)
-            if (is_version_diff and mentioned_years)
-            else (today.year if (is_version_diff and not has_explicit_version_ref) else None)
+            max_version_diff_date.year if max_version_diff_date is not None else None
         )
 
         eligible_ids, inactive_ids, rolled_by_prod = self._partition_temporal_ids(
@@ -1012,6 +1074,7 @@ class BankingRAGRetriever:
             is_historical_or_future=is_historical_or_future,
             has_point_in_time_bound=has_point_in_time_bound,
             max_version_diff_year=max_version_diff_year,
+            max_version_diff_date=max_version_diff_date,
         )
 
         active_candidates = self._hybrid_search(
@@ -1070,6 +1133,13 @@ class BankingRAGRetriever:
             (c.rerank_score for c in active_candidates[:3] if c.rerank_score is not None),
             default=None,
         )
+        strong_ce_rescue = (
+            best_active is not None
+            and best_ce_logit is not None
+            and best_ce_logit >= -2.5
+            and best_active.bm25_score >= 0.55
+            and best_active.dense_score >= 0.25
+        )
         valid_conv_rescue = (
             best_active is not None
             and best_active.dense_score >= 0.43
@@ -1099,8 +1169,12 @@ class BankingRAGRetriever:
         )
         below_threshold = (
             best_active is None
-            or best_active.score < effective_active_threshold
-            or (best_active.dense_score < self.DENSE_FLOOR_THRESHOLD and not strong_bm25_rescue)
+            or (best_active.score < effective_active_threshold and not strong_ce_rescue)
+            or (
+                best_active.dense_score < self.DENSE_FLOOR_THRESHOLD
+                and not strong_bm25_rescue
+                and not strong_ce_rescue
+            )
             or reranker_rejected
         )
 
@@ -1120,6 +1194,7 @@ class BankingRAGRetriever:
                 alias_vocab=self._build_alias_vocab(eligible_vocab),
             )
 
+        expired_bm25_floor = 0.15 if self._cached_count <= 5 else 0.30
         if below_threshold or ungrounded_entity is not None:
             obsolete_fallback = (
                 [best_inactive]
@@ -1129,7 +1204,7 @@ class BankingRAGRetriever:
                     and best_inactive is not None
                     and best_inactive.validity_status == "EXPIRED"
                     and best_inactive.dense_score >= 0.50
-                    and best_inactive.bm25_score >= 0.30
+                    and best_inactive.bm25_score >= expired_bm25_floor
                     and best_inactive.score >= self.INACTIVE_MATCH_THRESHOLD
                     and (parse_iso_date(best_inactive.expiry_date) is None or ref_date > parse_iso_date(best_inactive.expiry_date))
                 )

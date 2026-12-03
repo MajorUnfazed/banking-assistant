@@ -11,7 +11,10 @@ from typing import Any, Literal
 
 from shared.config import settings
 from shared.security import (
+    compute_email_blind_index,
+    decrypt_pii_field,
     dummy_password_verify,
+    encrypt_pii_field,
     mask_account_number,
     mask_mobile,
     verify_password,
@@ -43,18 +46,19 @@ def authenticate_customer(
     password: str,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Authenticate a customer by CIF or email using constant-time password verification."""
+    """Authenticate a customer by CIF or email blind index using constant-time password verification."""
     cleaned = identifier.strip()
     if not cleaned or not password:
         return None
+    email_idx = compute_email_blind_index(cleaned)
     with get_db_connection(db_path) as conn:
         row = conn.execute(
             """
             SELECT cif_number, full_name, email, mobile_number, password_hash, segment
             FROM customers
-            WHERE UPPER(cif_number) = UPPER(?) OR LOWER(email) = LOWER(?)
+            WHERE UPPER(cif_number) = UPPER(?) OR email_hash = ?
             """,
-            (cleaned, cleaned),
+            (cleaned, email_idx),
         ).fetchone()
     if row is None:
         # Mitigate email/CIF enumeration timing side-channel
@@ -64,15 +68,15 @@ def authenticate_customer(
         return None
     return {
         "cif_number": row["cif_number"],
-        "full_name": row["full_name"],
-        "email": row["email"],
-        "masked_mobile": mask_mobile(row["mobile_number"]),
+        "full_name": decrypt_pii_field(row["full_name"]),
+        "email": decrypt_pii_field(row["email"]),
+        "masked_mobile": mask_mobile(decrypt_pii_field(row["mobile_number"])),
         "segment": row["segment"],
     }
 
 
 def get_customer_profile(cif_number: str, db_path: Path | None = None) -> dict[str, Any] | None:
-    """Fetch masked customer profile details for a verified CIF."""
+    """Fetch decrypted and masked customer profile details for a verified CIF."""
     with get_db_connection(db_path) as conn:
         row = conn.execute(
             """
@@ -86,9 +90,9 @@ def get_customer_profile(cif_number: str, db_path: Path | None = None) -> dict[s
         return None
     return {
         "cif_number": row["cif_number"],
-        "full_name": row["full_name"],
-        "email": row["email"],
-        "masked_mobile": mask_mobile(row["mobile_number"]),
+        "full_name": decrypt_pii_field(row["full_name"]),
+        "email": decrypt_pii_field(row["email"]),
+        "masked_mobile": mask_mobile(decrypt_pii_field(row["mobile_number"])),
         "segment": row["segment"],
     }
 
@@ -108,7 +112,7 @@ def get_customer_accounts(cif_number: str, db_path: Path | None = None) -> list[
     return [
         {
             "account_id": row["account_id"],
-            "masked_account_number": mask_account_number(row["account_number"]),
+            "masked_account_number": mask_account_number(decrypt_pii_field(row["account_number"])),
             "account_type": row["account_type"],
             "currency": row["currency"],
             "balance": _format_decimal(row["balance"]),
@@ -152,16 +156,17 @@ def save_chat_message(
     metadata: dict[str, Any] | None = None,
     db_path: Path | None = None,
 ) -> int:
-    """Persist one chat turn strictly bound to the authenticated CIF and session_id."""
+    """Persist one encrypted chat turn strictly bound to the authenticated CIF and session_id."""
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
+    encrypted_content = encrypt_pii_field(content)
     with get_db_connection(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO chat_messages (cif_number, session_id, role, content, metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (cif_number, session_id, role, content, meta_json, now_iso),
+            (cif_number, session_id, role, encrypted_content, meta_json, now_iso),
         )
         conn.commit()
         return int(cursor.lastrowid)
@@ -214,7 +219,7 @@ def get_chat_history(
                 "id": row["id"],
                 "session_id": row["session_id"],
                 "role": row["role"],
-                "content": row["content"],
+                "content": decrypt_pii_field(row["content"]),
                 "metadata": meta,
                 "created_at": row["created_at"],
             }

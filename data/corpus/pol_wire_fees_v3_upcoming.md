@@ -9,6 +9,7 @@ product_category: policy
 segment: All
 superseded_by: ""
 conflict_group: ""
+amends_topics: ["domestic_wire", "international_wire", "swift", "wire_fee"]
 ---
 
 # [UPCOMING] Horizon Sandbox Bank — 2027 Scheduled Wire Transfer Fee Update (v3.0)

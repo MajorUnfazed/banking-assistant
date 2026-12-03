@@ -2,11 +2,17 @@
 
 import re
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from typing import Any
 
 from rag.bm25 import BANKING_SYNONYMS, STOPWORDS, stem_token, tokenize_text
 
 _MONETARY_OR_RATE_RE = re.compile(r"\$\d[\d,]*(?:\.\d+)?|\b\d+(?:\.\d+)?%")
+_TIME_12H_RE = re.compile(r"(?<![:\d])\b(1[0-2]|0?[1-9]):([0-5]\d)\s*(AM|PM)\b", re.IGNORECASE)
+_DURATION_CONFLICT_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(?:-|\s+)(?:(business|working|calendar)\s*[- ]?)?"
+    r"(days?|months?|years?|hours?|weeks?)\b",
+    re.IGNORECASE,
+)
 _WORD_RE = re.compile(r"[A-Za-z0-9]+")
 
 # Universal banking product head nouns & conversational glue words for corpus-driven OOC grounding
@@ -472,11 +478,11 @@ def check_corpus_entity_grounding(
     )
 
 
-def _parse_normalized_metric(raw: str) -> tuple[Literal["$", "%"], Decimal] | None:
+def _parse_normalized_metric(raw: str) -> tuple[str, Decimal] | None:
     """Normalize a `$` amount or `%` rate string into a comparable `(unit, Decimal)` tuple."""
     cleaned = raw.strip().replace(",", "")
     if cleaned.startswith("$"):
-        unit: Literal["$", "%"] = "$"
+        unit = "$"
         num_str = cleaned[1:]
     elif cleaned.endswith("%"):
         unit = "%"
@@ -489,16 +495,44 @@ def _parse_normalized_metric(raw: str) -> tuple[Literal["$", "%"], Decimal] | No
         return None
 
 
+def _extract_clause_metrics(clause: str) -> list[tuple[str, Decimal]]:
+    """Extract normalized `$`, `%`, 12-hour `time`, and typed `dur:...` metrics from one clause."""
+    metrics: list[tuple[str, Decimal]] = []
+    for raw_v in _MONETARY_OR_RATE_RE.findall(clause):
+        parsed = _parse_normalized_metric(raw_v)
+        if parsed is not None:
+            metrics.append(parsed)
+    for m in _TIME_12H_RE.finditer(clause):
+        hour = int(m.group(1))
+        minute = int(m.group(2))
+        is_pm = m.group(3).upper() == "PM"
+        h24 = (hour % 12) + (12 if is_pm else 0)
+        minutes_since_midnight = Decimal(h24 * 60 + minute)
+        metrics.append(("time", minutes_since_midnight))
+    for m in _DURATION_CONFLICT_RE.finditer(clause):
+        num_s = m.group(1)
+        qual = (m.group(2) or "").lower()
+        if qual == "working":
+            qual = "business"
+        unit = m.group(3).lower().rstrip("s")
+        unit_key = f"dur:{qual}_{unit}" if qual else f"dur:{unit}"
+        try:
+            metrics.append((unit_key, Decimal(num_s).normalize()))
+        except InvalidOperation:
+            continue
+    return metrics
+
+
 def detect_active_numeric_conflicts(
     chunks: list[Any],
     query: str,
     *,
     is_comparison: bool = False,
 ) -> tuple[bool, str | None]:
-    """Detect incompatible `$` fee/limit or `%` rate figures across distinct ACTIVE documents.
+    """Detect incompatible `$`, `%`, 12-hour `time`, or `dur:...` figures across distinct ACTIVE documents.
 
-    Normalizes numeric formatting (`$20.00 == $20`, `2.50% == 2.5%`), compares `$` and `%` strictly
-    within their own unit class, and inspects all document pairs `(i, j)` rather than only the first two.
+    Normalizes numeric formatting (`$20.00 == $20`, `2.50% == 2.5%`, `4:00 PM` vs `5:00 PM`), compares
+    strictly within the same unit class, and inspects all document pairs `(i, j)`.
     """
     if len(chunks) < 2 or is_comparison:
         return False, None
@@ -513,6 +547,8 @@ def detect_active_numeric_conflicts(
         "per", "up", "to", "for", "of", "the", "a", "an", "and", "or",
         "is", "are", "be", "in", "on", "at", "by", "from", "with",
         "usd", "aed", "eur", "gbp", "percent",
+        "day", "days", "month", "months", "year", "years", "hour", "hours", "week", "weeks",
+        "business", "working", "calendar", "am", "pm", "est", "cst", "pst", "utc",
     })
 
     def _comparable_values(vals: set[Decimal]) -> set[Decimal]:
@@ -533,7 +569,7 @@ def detect_active_numeric_conflicts(
     for _prod, prod_chunks in by_product.items():
         if len({c.document_id for c in prod_chunks}) < 2:
             continue
-        metric_by_doc_topic_unit: dict[tuple[str, frozenset[str], Literal["$", "%"]], set[Decimal]] = {}
+        metric_by_doc_topic_unit: dict[tuple[str, frozenset[str], str], set[Decimal]] = {}
         for chunk in prod_chunks:
             header_terms = set(tokenize_text(f"{chunk.product_name} {chunk.section}", expand_synonyms=False))
             for line in chunk.text.splitlines():
@@ -541,19 +577,16 @@ def detect_active_numeric_conflicts(
                     line_terms = set(tokenize_text(clause, expand_synonyms=False))
                     if not (line_terms & q_terms):
                         continue
-                    vals = _MONETARY_OR_RATE_RE.findall(clause)
-                    if not vals:
+                    metrics = _extract_clause_metrics(clause)
+                    if not metrics:
                         continue
                     line_topic = frozenset((line_terms - conflict_generic_tokens) - tier_words)
                     if not line_topic:
                         line_topic = frozenset((header_terms - conflict_generic_tokens) - tier_words)
-                    for raw_v in vals:
-                        parsed = _parse_normalized_metric(raw_v)
-                        if parsed is not None:
-                            unit, dec_val = parsed
-                            metric_by_doc_topic_unit.setdefault(
-                                (chunk.document_id, line_topic, unit), set()
-                            ).add(dec_val)
+                    for unit, dec_val in metrics:
+                        metric_by_doc_topic_unit.setdefault(
+                            (chunk.document_id, line_topic, unit), set()
+                        ).add(dec_val)
 
         items = list(metric_by_doc_topic_unit.items())
         for i in range(len(items)):
@@ -587,7 +620,7 @@ def detect_active_numeric_conflicts(
             if len({c.document_id for c in cat_chunks}) < 2:
                 continue
             metric_by_doc_tier_topic_unit: dict[
-                tuple[str, frozenset[str], frozenset[str], Literal["$", "%"]],
+                tuple[str, frozenset[str], frozenset[str], str],
                 tuple[set[str], set[Decimal]],
             ] = {}
             for chunk in cat_chunks:
@@ -604,20 +637,17 @@ def detect_active_numeric_conflicts(
                         line_terms = set(tokenize_text(clause, expand_synonyms=False))
                         matched_specific = (line_terms | header_terms) & q_specific
                         if len(matched_specific) >= 2 and (line_terms & q_specific):
-                            vals = _MONETARY_OR_RATE_RE.findall(clause)
-                            if not vals:
+                            metrics = _extract_clause_metrics(clause)
+                            if not metrics:
                                 continue
                             line_tiers = frozenset(line_terms & tier_words) or header_tiers
                             line_topic = frozenset((line_terms - conflict_generic_tokens) - tier_words)
                             if not line_topic:
                                 line_topic = frozenset((header_terms - conflict_generic_tokens) - tier_words)
-                            for raw_v in vals:
-                                parsed = _parse_normalized_metric(raw_v)
-                                if parsed is not None:
-                                    unit, dec_val = parsed
-                                    key = (chunk.document_id, line_tiers, line_topic, unit)
-                                    entry = metric_by_doc_tier_topic_unit.setdefault(key, (prod_family, set()))
-                                    entry[1].add(dec_val)
+                            for unit, dec_val in metrics:
+                                key = (chunk.document_id, line_tiers, line_topic, unit)
+                                entry = metric_by_doc_tier_topic_unit.setdefault(key, (prod_family, set()))
+                                entry[1].add(dec_val)
 
             items2 = list(metric_by_doc_tier_topic_unit.items())
             for i in range(len(items2)):

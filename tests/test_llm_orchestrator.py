@@ -806,3 +806,192 @@ async def test_round7_orchestrator_strips_fallback_thought_tags_before_citation_
         assert "$20.00" in res.answer
     finally:
         await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_local_rag_rejects_string_false_coercion() -> None:
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        real_ret = BankingRAGRetriever()
+        seen_inc: list[bool] = []
+        orig_retrieve = real_ret.retrieve
+
+        def _spy_retrieve(*args: Any, **kwargs: Any) -> Any:
+            seen_inc.append(bool(kwargs.get("include_inactive", False)))
+            return orig_retrieve(*args, **kwargs)
+
+        real_ret.retrieve = _spy_retrieve  # type: ignore[method-assign]
+        orch = BankingOrchestrator(retriever=real_ret, mcp_client=mcp_mgr, force_deterministic=False)
+
+        # 1. String "false" maps strictly to False (never bool("false") == True)
+        step1_false = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_false",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "outgoing domestic wire transfer fee", "include_inactive": "false"}),
+                )
+            ]
+        )
+        step2_false = _make_completion(
+            content=(
+                "The domestic wire fee is $20.00 "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1_false, step2_false])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res_false = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the wire fee?",
+                history=[],
+                correlation_id="corr-r8-bool-false",
+            )
+        assert seen_inc == [False]
+        assert res_false.abstained is False
+
+        # 2. Invalid string "maybe" returns INVALID_PARAMS error without invoking retriever
+        seen_inc.clear()
+        step1_maybe = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_bad",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "wire fee", "include_inactive": "maybe"}),
+                )
+            ]
+        )
+        step2_maybe = _make_completion(content="Please clarify boolean parameter.")
+        fake_client_bad = MagicMock()
+        fake_client_bad.chat.completions.create = AsyncMock(side_effect=[step1_maybe, step2_maybe])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_bad),
+        ):
+            res_maybe = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Check parameters",
+                history=[],
+                correlation_id="corr-r8-bool-maybe",
+            )
+        assert seen_inc == []
+        assert any(
+            ev["tool_name"] == "search_banking_knowledge"
+            and ev["status"] == "error"
+            and "INVALID_PARAMS" in ev["summary"]
+            for ev in res_maybe.tool_events
+        )
+    finally:
+        await mcp_mgr.close()
+
+
+def test_run_rag_tool_does_not_swallow_internal_type_error() -> None:
+    class _BuggyRetriever:
+        def retrieve(
+            self,
+            query: str,
+            top_k: int = 5,
+            category: str | None = None,
+            include_inactive: bool = False,
+            customer_segment: str | None = None,
+            card_tiers: list[str] | None = None,
+            as_of_date: str | None = None,
+        ) -> Any:
+            raise TypeError("internal bug inside retriever")
+
+    orch = BankingOrchestrator(
+        retriever=_BuggyRetriever(),  # type: ignore[arg-type]
+        mcp_client=MCPClientManager(),
+        force_deterministic=True,
+    )
+    with pytest.raises(TypeError, match="internal bug"):
+        orch._run_rag_tool(
+            "wire fee",
+            None,
+            [],
+            [],
+            [],
+            as_of_date="2026-07-01",
+        )
+
+
+@pytest.mark.asyncio
+async def test_step0_ooc_with_category_filter_cannot_be_bypassed_by_llm_rewrite() -> None:
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_ooc",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "student credit card interest rate", "category": "cards"}),
+                )
+            ]
+        )
+        # Should NEVER reach step 2 rewrite ("credit card")!
+        step2_rewrite = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_bypass",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "credit card"}),
+                )
+            ]
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2_rewrite])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the interest rate on a Horizon Sandbox Bank student credit card?",
+                history=[],
+                correlation_id="corr-r8-turn37",
+            )
+        assert fake_client.chat.completions.create.await_count == 1
+        assert res.abstained is True
+        assert res.citations == []
+        assert "HARD_ABSTENTION_ENFORCED" in res.guardrail_flags
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_does_not_convert_wrong_account_type() -> None:
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=True,
+        )
+        # CIF10004 (Meera Iyer) ONLY has ACC-S1 (SAVINGS), NO CURRENT/checking account
+        res = await orch.handle_turn(
+            cif_number="CIF10004",
+            user_message="Convert my checking account balance to EUR",
+            history=[],
+            correlation_id="corr-r8-acct-type",
+        )
+        called = [ev["tool_name"] for ev in res.tool_events]
+        assert "get_account_balance" in called
+        assert "convert_currency" not in called
+        assert "ACC-S1" in res.answer
+        assert "SAVINGS" in res.answer
+        assert "do not have a **CURRENT (checking)** account" in res.answer
+    finally:
+        await mcp_mgr.close()

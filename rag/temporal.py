@@ -9,7 +9,7 @@ from shared.config import settings
 
 _VERSION_DIFF_RE = re.compile(
     r"(?i)\b("
-    r"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+from"
+    r"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+(?:from|between)"
     r"|from\s+v\d+(?:\.\d+)?\s+to\s+v\d+(?:\.\d+)?|v\d+(?:\.\d+)?\s+(?:vs\.?|versus|to|and)\s+v\d+(?:\.\d+)?"
     r"|previous\s+version|old\s+version|old\s+vs\.?\s+new|legacy\s+version|version\s+history"
     r"|fee\s+change(?:\s+from)?|superseded\s+fee"
@@ -136,24 +136,25 @@ def extract_temporal_intent(
         if 1 <= day <= max_day:
             return date(year, month, day) - timedelta(days=1), is_version_diff
 
-    # 3. "July 15, 2026" / "10 July 2026" / "effective January 1, 2027"
-    mdy = _MONTH_DAY_YEAR_RE.search(query)
-    if mdy:
-        month = _MONTH_MAP[mdy.group(1).lower()]
-        day = int(mdy.group(2))
-        year = int(mdy.group(3))
-        max_day = calendar.monthrange(year, month)[1]
-        if 1 <= day <= max_day:
-            return date(year, month, day), is_version_diff
-
-    dmy = _DAY_MONTH_YEAR_RE.search(query)
-    if dmy:
-        day = int(dmy.group(1))
-        month = _MONTH_MAP[dmy.group(2).lower()]
-        year = int(dmy.group(3))
-        max_day = calendar.monthrange(year, month)[1]
-        if 1 <= day <= max_day:
-            return date(year, month, day), is_version_diff
+    # 3. "July 15, 2026" / "10 July 2026" / "effective January 1, 2027" (multi-date aware for diffs)
+    full_dates: list[tuple[int, date]] = []
+    for m in _MONTH_DAY_YEAR_RE.finditer(query):
+        month = _MONTH_MAP[m.group(1).lower()]
+        day = int(m.group(2))
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1]:
+            full_dates.append((m.start(), date(year, month, day)))
+    for m in _DAY_MONTH_YEAR_RE.finditer(query):
+        day = int(m.group(1))
+        month = _MONTH_MAP[m.group(2).lower()]
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1]:
+            full_dates.append((m.start(), date(year, month, day)))
+    if full_dates:
+        if is_version_diff and len({d for _, d in full_dates}) >= 2:
+            return None, True
+        full_dates.sort(key=lambda pair: pair[0])
+        return full_dates[0][1], is_version_diff
 
     # 4. "before July 2026" -> last day of previous month
     bmy = _BEFORE_MONTH_YEAR_RE.search(query)
@@ -162,15 +163,20 @@ def extract_temporal_intent(
         year = int(bmy.group(2))
         return date(year, month, 1) - timedelta(days=1), is_version_diff
 
-    # 5. "February 2024" / "as of June 2026" (leap-year aware via calendar.monthrange)
-    my_match = _MONTH_YEAR_RE.search(query)
-    if my_match:
-        month = _MONTH_MAP[my_match.group(1).lower()]
-        year = int(my_match.group(2))
+    # 5. "February 2024" / "as of June 2026" (leap-year aware, multi-month aware for diffs)
+    my_matches: list[tuple[int, int, date]] = []
+    for m in _MONTH_YEAR_RE.finditer(query):
+        month = _MONTH_MAP[m.group(1).lower()]
+        year = int(m.group(2))
         day = calendar.monthrange(year, month)[1]
+        my_matches.append((year, month, date(year, month, day)))
+    if my_matches:
+        if is_version_diff and len({(y, mo) for y, mo, _ in my_matches}) >= 2:
+            return None, True
+        year, month, parsed_my = my_matches[0]
         if year == current.year and month == current.month:
             return None, is_version_diff
-        return date(year, month, day), is_version_diff
+        return parsed_my, is_version_diff
 
     # Strip user-history event years ("manufactured in 2020", "opened in 2023") before year-level policy checks
     cleaned_for_years = _USER_EVENT_YEAR_RE.sub("", query)
@@ -209,6 +215,56 @@ def extract_temporal_intent(
     return None, is_version_diff
 
 
+def extract_version_diff_upper_date(query: str, *, today: date | None = None) -> date | None:
+    """Return the inclusive upper date bound for a version-comparison query, or None if unbounded."""
+    current = today or settings.get_reference_date()
+    cleaned = _USER_EVENT_YEAR_RE.sub("", query)
+
+    # 1. Explicit full dates (ISO YYYY-MM-DD, MDY, DMY) -> max(explicit_dates)
+    explicit_dates: list[date] = []
+    for m in _ISO_DATE_RE.finditer(cleaned):
+        parsed_d = parse_iso_date(m.group(0))
+        if parsed_d is not None:
+            explicit_dates.append(parsed_d)
+    for m in _MONTH_DAY_YEAR_RE.finditer(cleaned):
+        month = _MONTH_MAP[m.group(1).lower()]
+        day = int(m.group(2))
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1]:
+            explicit_dates.append(date(year, month, day))
+    for m in _DAY_MONTH_YEAR_RE.finditer(cleaned):
+        day = int(m.group(1))
+        month = _MONTH_MAP[m.group(2).lower()]
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1]:
+            explicit_dates.append(date(year, month, day))
+    if explicit_dates:
+        return max(explicit_dates)
+
+    # 2. Month+Year pairs -> last day of max (year, month)
+    my_pairs = [
+        (int(m.group(2)), _MONTH_MAP[m.group(1).lower()])
+        for m in _MONTH_YEAR_RE.finditer(cleaned)
+    ]
+    if my_pairs:
+        max_y, max_m = max(my_pairs)
+        return date(max_y, max_m, calendar.monthrange(max_y, max_m)[1])
+
+    # 3. 4-digit years -> date(max(years), 12, 31)
+    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", cleaned)]
+    if years:
+        return date(max(years), 12, 31)
+
+    # 4. Explicit version tokens (v1.0, v2.0, v3.0) or upcoming/future keywords -> unbounded
+    if re.search(r"(?i)\bv\d+(?:\.\d+)?\b", query) or re.search(
+        r"(?i)\b(?:upcoming|scheduled|next\s+year|future)\b", query
+    ):
+        return None
+
+    # 5. Unscoped historical comparison ("How did wire fees change?") -> cap at today
+    return current
+
+
 def is_chunk_effective_on(
     meta: dict[str, Any],
     *,
@@ -218,6 +274,7 @@ def is_chunk_effective_on(
     is_historical_or_future: bool,
     has_point_in_time_bound: bool,
     max_version_diff_year: int | None = None,
+    max_version_diff_date: date | None = None,
 ) -> bool:
     """Evaluate whether a chunk's temporal lifecycle window covers `ref_date` cleanly."""
     status = str(meta.get("validity_status", "ACTIVE")).upper()
@@ -228,6 +285,9 @@ def is_chunk_effective_on(
     exp = parse_iso_date(str(meta.get("expiry_date", "")))
 
     if include_inactive:
+        upper = max_version_diff_date or (
+            date(max_version_diff_year, 12, 31) if max_version_diff_year is not None else None
+        )
         if has_point_in_time_bound:
             # Enforce [effective_date, expiry_date] window for BOTH explicit as_of_date AND inferred historical dates
             if eff is not None and eff > ref_date:
@@ -236,9 +296,9 @@ def is_chunk_effective_on(
                 return False
             if status == "UPCOMING" and (eff is None or eff > ref_date):
                 return False
-        elif max_version_diff_year is not None:
-            # Version-diff queries (e.g. "2024 to 2026") must not leak future UPCOMING schedules beyond requested years
-            if status == "UPCOMING" and eff is not None and eff.year > max_version_diff_year:
+        elif upper is not None:
+            # Enforce upper effective_date bound across ALL lifecycle statuses for date-bounded version diffs
+            if eff is not None and eff > upper:
                 return False
         return True
 

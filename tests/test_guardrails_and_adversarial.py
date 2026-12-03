@@ -584,3 +584,113 @@ def test_round7_thought_stripping_versioned_shorthand_lowercase_bare_and_time_cl
     )
     assert ok_iso_time.unverified_claims == ()
     assert "UNVERIFIED_NUMERIC_CLAIM" not in ok_iso_time.flags
+
+
+def test_verify_citations_rejects_currency_substitution() -> None:
+    retrieved = [
+        {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "Domestic Wire Transfers",
+            "page": None,
+            "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            "snippet": "Retail pays 20 USD. Premier pays 0 USD.",
+        }
+    ]
+    res = verify_citations(
+        "Retail pays 20 EUR [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in res.flags
+    assert "EUR:20" in res.unverified_claims
+
+
+def test_verify_citations_rejects_wrong_tier_amount() -> None:
+    retrieved = [
+        {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "Domestic Wire Transfers",
+            "page": None,
+            "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            "snippet": "Retail pays 20 USD. Premier pays 0 USD.",
+        }
+    ]
+    bad = verify_citations(
+        "Premier pays 20 USD [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in bad.flags
+    assert "$20" in bad.unverified_claims
+
+    good = verify_citations(
+        "Premier pays 0 USD [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert good.unverified_claims == ()
+    assert "CITATIONS_VERIFIED" in good.flags
+
+
+def test_verify_citations_rejects_ungrounded_duration() -> None:
+    retrieved = [
+        {
+            "document_id": "POL-DISP-001",
+            "version": "2.1",
+            "effective_date": "2026-03-01",
+            "section": "Investigation Timeline",
+            "page": None,
+            "citation": "[POL-DISP-001 | v2.1 | Investigation Timeline | Effective 2026-03-01]",
+            "snippet": "Retail pays 20 USD. Premier pays 0 USD. Investigation completes within 10 calendar days.",
+        }
+    ]
+    bad_999 = verify_citations(
+        "Settlement takes 999 days [POL-DISP-001 | v2.1 | Investigation Timeline | Effective 2026-03-01].",
+        retrieved,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in bad_999.flags
+    assert "dur:999:day" in bad_999.unverified_claims
+
+    bad_qual = verify_citations(
+        "Investigation completes within 10 business days [POL-DISP-001 | v2.1 | Investigation Timeline | Effective 2026-03-01].",
+        retrieved,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in bad_qual.flags
+    assert "dur:10:business_day" in bad_qual.unverified_claims
+
+    ok_exact = verify_citations(
+        "Investigation completes within 10 calendar days [POL-DISP-001 | v2.1 | Investigation Timeline | Effective 2026-03-01].",
+        retrieved,
+    )
+    assert ok_exact.unverified_claims == ()
+
+    ok_generic = verify_citations(
+        "Investigation completes within 10 days [POL-DISP-001 | v2.1 | Investigation Timeline | Effective 2026-03-01].",
+        retrieved,
+    )
+    assert ok_generic.unverified_claims == ()
+
+
+def test_verify_citations_accepts_dual_currency_formats() -> None:
+    fx_json = '{"from_currency":"USD","to_currency":"EUR","original_amount":"1820.00","converted_amount":"1674.40","rate":"0.920000"}'
+    ok = verify_citations(
+        "Your balance $1,820.00 USD equals €1,674.40 EUR at 1 USD = 0.92 EUR.",
+        [],
+        abstained=False,
+        tool_output_texts=[fx_json],
+    )
+    assert ok.unverified_claims == ()
+    assert "UNVERIFIED_NUMERIC_CLAIM" not in ok.flags
+
+    mismatch = verify_citations(
+        "Your balance equals $1,674.40 EUR.",
+        [],
+        abstained=False,
+        tool_output_texts=[fx_json],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in mismatch.flags
+    assert any("MISMATCH:$:EUR:" in c for c in mismatch.unverified_claims)

@@ -55,7 +55,7 @@ _COMPOUND_HYPHEN_PREFIXES: frozenset[str] = frozenset(
 _SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".md", ".html", ".htm", ".txt", ".pdf"})
 _MANIFEST_FILENAME = ".corpus_manifest.json"
 _MAX_EMBEDDER_TOKENS = 240  # Strict safety margin below all-MiniLM-L6-v2's 256-token limit
-CHUNKER_VERSION = "v2.3"
+CHUNKER_VERSION = "v2.4"
 
 
 def get_sentence_transformer(model_name: str | None = None) -> "SentenceTransformer":
@@ -151,6 +151,7 @@ def _default_meta(filename: str) -> dict[str, str]:
         "segment": "All",
         "superseded_by": "",
         "conflict_group": "",
+        "amends_topics": "",
     }
 
 
@@ -172,11 +173,12 @@ def _parse_markdown_frontmatter(raw_text: str, filename: str) -> tuple[dict[str,
         body = raw_text[match.end() :]
         try:
             loaded = yaml.safe_load(match.group(1))
-            if isinstance(loaded, dict):
-                for key, val in loaded.items():
-                    meta[str(key).strip()] = _stringify_meta_value(val)
         except yaml.YAMLError as exc:
-            logger.warning("Malformed YAML frontmatter in %s: %s", filename, exc)
+            raise ValueError(f"Malformed Markdown YAML frontmatter in {filename}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Malformed Markdown YAML frontmatter in {filename}: expected mapping")
+        for key, val in loaded.items():
+            meta[str(key).strip()] = _stringify_meta_value(val)
     return meta, body.strip()
 
 
@@ -560,33 +562,112 @@ def _split_oversized_table(table_text: str, body_budget: int) -> list[str]:
     return out
 
 
+def _cap_header_prefix(header_prefix: str, max_header_tokens: int = 80) -> str:
+    """Truncate an oversized contextual header down to `<= max_header_tokens` cleanly."""
+    if _count_tokens(header_prefix) <= max_header_tokens:
+        return header_prefix
+    target_limit = min(78, max_header_tokens)
+    core = header_prefix.rstrip()
+    if core.endswith(":"):
+        core = core[:-1].rstrip()
+    lo, hi = 0, len(core)
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = (core[:mid].rstrip() + "...\n") if mid > 0 else "...\n"
+        if _count_tokens(candidate) <= target_limit:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best == 0:
+        cand = "...\n"
+        return cand if _count_tokens(cand) <= max_header_tokens else ""
+    return core[:best].rstrip() + "...\n"
+
+
+def _split_long_word_by_tokens(
+    word: str,
+    *,
+    header_prefix: str,
+    max_total_tokens: int,
+) -> list[str]:
+    """Binary-search character slices so even unbroken non-whitespace words fit within `max_total_tokens`."""
+    pieces: list[str] = []
+    remaining = word
+    while remaining:
+        if _count_tokens(header_prefix + remaining) <= max_total_tokens:
+            pieces.append(remaining)
+            break
+        lo, hi = 1, len(remaining)
+        best = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _count_tokens(header_prefix + remaining[:mid]) <= max_total_tokens:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        pieces.append(remaining[:best])
+        remaining = remaining[best:]
+    return pieces
+
+
 def _hard_cap_chunk(text: str, *, header_prefix: str, max_total_tokens: int) -> list[str]:
-    """Guarantee every emitted chunk satisfies `_count_tokens(header_prefix + chunk) <= max_total_tokens`."""
-    if _count_tokens(header_prefix + text) <= max_total_tokens:
+    """Guarantee every emitted chunk satisfies `_count_tokens(effective_header + chunk) <= max_total_tokens`."""
+    effective_header = _cap_header_prefix(
+        header_prefix,
+        max_header_tokens=min(80, max(16, max_total_tokens // 3)),
+    )
+    if _count_tokens(effective_header + text) <= max_total_tokens:
         return [text]
 
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if len(lines) > 1 and all(ln.strip().startswith("|") and ln.strip().endswith("|") for ln in lines):
-        header_tokens = _count_tokens(header_prefix)
+        header_tokens = _count_tokens(effective_header)
         budget = max(48, max_total_tokens - header_tokens - 4)
         table_parts = _split_oversized_table(text, budget)
-        if all(_count_tokens(header_prefix + part) <= max_total_tokens for part in table_parts):
+        if all(_count_tokens(effective_header + part) <= max_total_tokens for part in table_parts):
             return table_parts
 
-    # Fall back to clean line/word boundary splitting so no chunk can ever exceed max_total_tokens
-    parts: list[str] = []
+    # Fall back to clean word & binary-searched character splitting so no chunk can ever exceed max_total_tokens
+    raw_parts: list[str] = []
     words = text.split()
     buf: list[str] = []
     for word in words:
         candidate = " ".join(buf + [word])
-        if buf and _count_tokens(header_prefix + candidate) > max_total_tokens:
-            parts.append(" ".join(buf))
-            buf = [word]
+        if buf and _count_tokens(effective_header + candidate) > max_total_tokens:
+            raw_parts.append(" ".join(buf))
+            buf = []
+        if _count_tokens(effective_header + word) > max_total_tokens:
+            if buf:
+                raw_parts.append(" ".join(buf))
+                buf = []
+            raw_parts.extend(
+                _split_long_word_by_tokens(
+                    word,
+                    header_prefix=effective_header,
+                    max_total_tokens=max_total_tokens,
+                )
+            )
         else:
             buf.append(word)
     if buf:
-        parts.append(" ".join(buf))
-    return parts
+        raw_parts.append(" ".join(buf))
+
+    verified: list[str] = []
+    for part in raw_parts:
+        if _count_tokens(effective_header + part) <= max_total_tokens:
+            verified.append(part)
+        else:
+            verified.extend(
+                _split_long_word_by_tokens(
+                    part,
+                    header_prefix=effective_header,
+                    max_total_tokens=max_total_tokens,
+                )
+            )
+    return verified
 
 
 def _chunk_section_text_tokens(
@@ -605,6 +686,7 @@ def _chunk_section_text_tokens(
     if not normalized:
         return []
 
+    header_prefix = _cap_header_prefix(header_prefix, max_header_tokens=80)
     header_tokens = _count_tokens(header_prefix)
     body_budget = max(60, min(max_tokens, _MAX_EMBEDDER_TOKENS - header_tokens - 6))
     single_chunk_limit = min(_MAX_EMBEDDER_TOKENS, header_tokens + body_budget)
@@ -711,6 +793,21 @@ def _chunk_section_text_tokens(
     return verified_chunks
 
 
+def _compute_chunk_content_hash(contextualized_text: str, metadata: dict[str, Any]) -> str:
+    """Compute a deterministic content hash covering BOTH chunk text and deterministic lifecycle metadata."""
+    stable_meta = {
+        k: v
+        for k, v in metadata.items()
+        if k not in {"ingested_at", "content_hash"}
+    }
+    payload = json.dumps(
+        {"text": contextualized_text, "metadata": stable_meta},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _load_file_chunks(
     file_path: Path,
     *,
@@ -737,9 +834,13 @@ def _load_file_chunks(
 
     doc_id = meta["document_id"]
     version = meta["version"]
+    amends_topics = ",".join(
+        t.strip().lower() for t in str(meta.get("amends_topics", "")).split(",") if t.strip()
+    )
     raw_parts: list[tuple[str, int, str, str]] = []
     for section_title, page_num, sec_text in sections:
-        header_prefix = f"{meta['product_name']} ({doc_id} v{version}) — {section_title}:\n"
+        raw_header = f"{meta['product_name']} ({doc_id} v{version}) — {section_title}:\n"
+        header_prefix = _cap_header_prefix(raw_header, max_header_tokens=80)
         for sub_text in _chunk_section_text_tokens(
             sec_text,
             header_prefix=header_prefix,
@@ -753,8 +854,6 @@ def _load_file_chunks(
     for idx, (section_title, page_num, header_prefix, sub_text) in enumerate(raw_parts, start=1):
         chunk_id = f"{doc_id}__v{version}__c{idx:02d}"
         contextualized_text = f"{header_prefix}{sub_text}"
-        # Per-chunk content hash ensures incremental sync updates metadata & text whenever chunk body changes
-        chunk_hash = hashlib.sha256(contextualized_text.encode("utf-8")).hexdigest()
         chunk_meta: dict[str, Any] = {
             "document_id": doc_id,
             "source": meta["source"],
@@ -770,11 +869,12 @@ def _load_file_chunks(
             "segment": meta["segment"],
             "superseded_by": meta.get("superseded_by", ""),
             "conflict_group": meta.get("conflict_group", ""),
-            "content_hash": chunk_hash,
+            "amends_topics": amends_topics,
             "ingested_at": ts,
             "chunk_index": idx,
             "total_chunks": total_chunks,
         }
+        chunk_meta["content_hash"] = _compute_chunk_content_hash(contextualized_text, chunk_meta)
         file_chunks.append(DocumentChunk(chunk_id=chunk_id, text=contextualized_text, metadata=chunk_meta))
     return file_chunks
 
@@ -823,9 +923,13 @@ def _release_chroma_system(target_chroma: Path) -> None:
 
         cache = getattr(SharedSystemClient, "_identifier_to_system", None)
         if isinstance(cache, dict):
-            resolved_target = str(target_chroma.resolve())
+            resolved_target = target_chroma.resolve()
             for key in list(cache.keys()):
-                if str(key) == resolved_target or str(target_chroma) in str(key):
+                try:
+                    key_matches = Path(str(key)).resolve() == resolved_target
+                except (OSError, ValueError):
+                    key_matches = False
+                if key_matches:
                     system = cache.pop(key, None)
                     if system is not None and hasattr(system, "stop"):
                         try:
@@ -1041,13 +1145,11 @@ def ingest_corpus(
             _upsert_in_batches(collection, changed_chunks)
             upserted_count = len(changed_chunks)
 
-    # Release open Chroma mmap handles on full collection reset so Windows can purge old HNSW directories
-    orphans_removed = 0
-    if reset:
-        del collection
-        del client
-        _release_chroma_system(target_chroma)
-        orphans_removed = _cleanup_orphaned_hnsw_dirs(target_chroma)
+    # Release open Chroma mmap handles so Windows can purge old HNSW directories on both reset and sync
+    del collection
+    del client
+    _release_chroma_system(target_chroma)
+    orphans_removed = _cleanup_orphaned_hnsw_dirs(target_chroma)
 
     manifest = {
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),

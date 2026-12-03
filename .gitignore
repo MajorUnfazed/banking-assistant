@@ -1,5 +1,8 @@
 .venv/
 .env
+gpt\ 6.2\ astra.md
+gpt-6-luna.md
+banking-assistant-phase1-2-evaluation.zip
 *.db
 *.db-wal
 *.db-shm

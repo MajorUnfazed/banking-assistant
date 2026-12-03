@@ -10,6 +10,7 @@ from shared.config import settings
 from shared.security import (
     AADHAAR_PATTERN,
     CARD_PATTERN,
+    EMAIL_PATTERN,
     IN_PAN_PATTERN,
     MOBILE_OR_RAW_ACCT_PATTERN,
     SSN_PATTERN,
@@ -53,6 +54,7 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 # Reuse canonical PII patterns from shared.security (single source of truth; zero drift)
 _PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("PII_EMAIL", EMAIL_PATTERN),
     ("PII_CARD_NUMBER", CARD_PATTERN),
     ("PII_SSN", SSN_PATTERN),
     ("PII_AADHAAR", AADHAAR_PATTERN),
@@ -138,19 +140,74 @@ _BARE_CITATION_RE = re.compile(
 _CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _CITED_PAGE_RE = re.compile(r"\bp\.(\d+)\b", re.IGNORECASE)
+_CURRENCY_SYMBOL_MAP: dict[str, str] = {
+    "$": "$",
+    "€": "EUR:",
+    "£": "GBP:",
+    "¥": "JPY:",
+    "₹": "INR:",
+}
+_ISO_CURRENCIES = ("USD", "EUR", "GBP", "AED", "JPY", "INR", "CAD", "AUD", "CHF", "SGD")
+_ISO_CCY_ALT = r"(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)"
+_SYM_CCY_ALT = r"[\$€£¥₹]"
+_NUM_CLAIM_PART = r"(\d[\d,]*(?:\.\d+)?)([kKmM])?"
 _CLAIM_AMOUNT_RE = re.compile(
-    r"(?:\$(\d[\d,]*(?:\.\d+)?)([kKmM])?(?![A-Za-z0-9])"
-    r"|\b(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\s+(\d[\d,]*(?:\.\d+)?)([kKmM])?(?![A-Za-z0-9])"
-    r"|(?<![\w.])(\d[\d,]*(?:\.\d+)?)([kKmM])?\s+(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)"
+    rf"(?:"
+    rf"(?:({_ISO_CCY_ALT})[ \t]+)?({_SYM_CCY_ALT})[ \t]*{_NUM_CLAIM_PART}(?![A-Za-z0-9])(?:[ \t]+({_ISO_CCY_ALT})\b)?"
+    rf"|\b({_ISO_CCY_ALT})[ \t]+{_NUM_CLAIM_PART}(?![A-Za-z0-9])"
+    rf"|(?<![\w.]){_NUM_CLAIM_PART}[ \t]+({_ISO_CCY_ALT})\b"
+    rf")"
 )
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)%")
 _CLAIM_TIME_RE = re.compile(r"(?<![:\d])\b(0?[1-9]|1[0-2]):([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
+_DURATION_CLAIM_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(?:-|\s+)(?:(business|working|calendar)\s*[- ]?)?"
+    r"(days?|months?|years?|hours?|weeks?|billing\s+cycles?)\b",
+    re.IGNORECASE,
+)
+_DURATION_EQUIVALENCES: dict[str, tuple[str, ...]] = {
+    "dur:12:month": ("dur:1:year",),
+    "dur:1:year": ("dur:12:month",),
+    "dur:24:month": ("dur:2:year",),
+    "dur:2:year": ("dur:24:month",),
+    "dur:36:month": ("dur:3:year",),
+    "dur:3:year": ("dur:36:month",),
+    "dur:48:month": ("dur:4:year",),
+    "dur:4:year": ("dur:48:month",),
+    "dur:60:month": ("dur:5:year",),
+    "dur:5:year": ("dur:60:month",),
+    "dur:7:day": ("dur:1:week",),
+    "dur:1:week": ("dur:7:day",),
+    "dur:14:day": ("dur:2:week",),
+    "dur:2:week": ("dur:14:day",),
+    "dur:24:hour": ("dur:1:day",),
+    "dur:1:day": ("dur:24:hour",),
+}
+_TIER_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "retail", "premier", "private", "standard", "gold", "platinum", "signature",
+        "business", "corporate", "senior", "student", "basic", "classic",
+        "preferred", "advantage", "elite", "nre", "nro",
+    }
+)
+_TIER_WORD_RE = re.compile(r"[a-z]+")
 _ISO_TIMESTAMP_TIME_RE = re.compile(r"T([01]\d|2[0-3]):([0-5]\d)(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})\b")
 _DELTA_PHRASE_RE = re.compile(
     r"(?i)\b(increas(?:e|ed|ing)|decreas(?:e|ed|ing)|differ(?:ence|s)|higher|lower|more\s+than|less\s+than|rose|dropped|reduced|change(?:d)?\s+by|by\s+\$|by\s+\d)\b"
 )
 _JSON_MONEY_VALUE_RE = re.compile(
     r'"(?:balance|available_balance|pending_amount|minimum_due|statement_balance|amount|original_amount|converted_amount|credit_limit|rate|inverse_rate)"\s*:\s*"?(-?\d[\d,]*(?:\.\d+)?)"?'
+)
+_GENERIC_JSON_MONEY_KEYS: frozenset[str] = frozenset(
+    {
+        "balance",
+        "available_balance",
+        "pending_amount",
+        "minimum_due",
+        "statement_balance",
+        "amount",
+        "credit_limit",
+    }
 )
 _ZERO_FEE_TEXT_RE = re.compile(
     r"(?i)(?:(?<!\w)\$0(?:\.00)?\b"
@@ -297,6 +354,8 @@ def screen_input(message: str, pii_policy: str | None = None) -> InputGuardrailR
             pii_found.append(pii_flag)
             if pii_flag == "PII_CARD_NUMBER":
                 scan_text = pattern.sub("[CARD_SPAN]", scan_text)
+            elif pii_flag == "PII_EMAIL":
+                scan_text = pattern.sub("[EMAIL_SPAN]", scan_text)
 
     if pii_found:
         flags.extend(pii_found)
@@ -412,6 +471,7 @@ def detect_voluntary_abstention(
     *,
     has_verified_citations: bool = False,
     has_partial_success: bool = False,
+    had_abstained_rag: bool = False,
 ) -> bool:
     """Return True when the assistant explicitly abstains or states an unoffered service without grounded citations."""
     if not answer_text or not answer_text.strip():
@@ -425,6 +485,8 @@ def detect_voluntary_abstention(
     if has_partial_success and has_concrete_partial:
         return False
     if _EXPLICIT_ABSTAIN_RE.search(answer_text):
+        return True
+    if had_abstained_rag and _NOT_OFFERED_RE.search(answer_text):
         return True
     if not has_verified_citations and _NOT_OFFERED_RE.search(answer_text):
         return True
@@ -441,25 +503,75 @@ def strip_model_thoughts(text: str) -> str:
     return cleaned.strip()
 
 
-def _normalize_numeric_token(raw: str, *, kind: Literal["$", "%"], multiplier: float = 1.0) -> str:
+def _canonical_currency_prefix(symbol: str | None, code: str | None) -> str:
+    """Map currency symbol/ISO code into canonical prefix (`$` for USD, `EUR:`/`GBP:`/etc., or `MISMATCH:...`)."""
+    sym_prefix = _CURRENCY_SYMBOL_MAP.get(symbol) if symbol else None
+    code_upper = code.upper() if code else None
+    code_prefix = "$" if code_upper == "USD" else (f"{code_upper}:" if code_upper else None)
+    if sym_prefix and code_prefix and sym_prefix != code_prefix:
+        return f"MISMATCH:{sym_prefix}:{code_prefix}:"
+    return code_prefix or sym_prefix or "$"
+
+
+def _normalize_number_str(raw: str, *, multiplier: float = 1.0) -> str:
     cleaned = raw.replace(",", "").strip()
     try:
         val = float(cleaned) * multiplier
     except ValueError:
-        return f"{kind}{cleaned}"
+        return cleaned
     if val == int(val):
-        return f"{kind}{int(val)}"
-    return f"{kind}{val:.4f}".rstrip("0").rstrip(".")
+        return str(int(val))
+    return f"{val:.4f}".rstrip("0").rstrip(".")
 
 
-def _extract_numeric_claims(text: str) -> set[str]:
+def _normalize_numeric_token(raw: str, *, kind: str, multiplier: float = 1.0) -> str:
+    return f"{kind}{_normalize_number_str(raw, multiplier=multiplier)}"
+
+
+def _normalize_duration_unit(raw_unit: str) -> str:
+    low = re.sub(r"\s+", " ", raw_unit.strip().lower())
+    if low.startswith("billing"):
+        return "billing_cycle"
+    return low.rstrip("s")
+
+
+def _extract_duration_claims(text: str, *, expand_evidence: bool) -> set[str]:
+    claims: set[str] = set()
+    for m in _DURATION_CLAIM_RE.finditer(text):
+        num = _normalize_number_str(m.group(1))
+        qual = (m.group(2) or "").lower()
+        if qual == "working":
+            qual = "business"
+        unit = _normalize_duration_unit(m.group(3))
+        exact = f"dur:{num}:{qual}_{unit}" if qual else f"dur:{num}:{unit}"
+        claims.add(exact)
+        if expand_evidence:
+            generic = f"dur:{num}:{unit}"
+            if qual:
+                # Qualified duration in evidence (e.g. '10 calendar days' / '2 business days') also authorizes generic '10 days' / '2 days'
+                claims.add(generic)
+            for eq in _DURATION_EQUIVALENCES.get(generic, ()):
+                claims.add(eq)
+    return claims
+
+
+def _extract_numeric_claims(text: str, *, expand_duration_evidence: bool = False) -> set[str]:
     claims: set[str] = set()
     for m in _CLAIM_AMOUNT_RE.finditer(text):
-        num = m.group(1) or m.group(3) or m.group(5)
-        suffix = (m.group(2) or m.group(4) or m.group(6) or "").lower()
-        mult = 1_000.0 if suffix == "k" else (1_000_000.0 if suffix == "m" else 1.0)
+        if m.group(2):
+            lead_code, sym, num, suffix, trail_code = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            prefix = _canonical_currency_prefix(sym, lead_code or trail_code)
+            if lead_code and trail_code and lead_code.upper() != trail_code.upper():
+                prefix = f"MISMATCH:{lead_code.upper()}:{trail_code.upper()}:"
+        elif m.group(6):
+            prefix = _canonical_currency_prefix(None, m.group(6))
+            num, suffix = m.group(7), m.group(8)
+        else:
+            prefix = _canonical_currency_prefix(None, m.group(11))
+            num, suffix = m.group(9), m.group(10)
+        mult = 1_000.0 if (suffix or "").lower() == "k" else (1_000_000.0 if (suffix or "").lower() == "m" else 1.0)
         if num:
-            claims.add(_normalize_numeric_token(num, kind="$", multiplier=mult))
+            claims.add(_normalize_numeric_token(num, kind=prefix, multiplier=mult))
     for m in _CLAIM_PERCENT_RE.finditer(text):
         claims.add(_normalize_numeric_token(m.group(1), kind="%"))
     for m in _CLAIM_TIME_RE.finditer(text):
@@ -467,55 +579,264 @@ def _extract_numeric_claims(text: str) -> set[str]:
         minute = m.group(2)
         ampm = "am" if m.group(3).lower().startswith("a") else "pm"
         claims.add(f"@{hour}:{minute}{ampm}")
+    claims |= _extract_duration_claims(text, expand_evidence=expand_duration_evidence)
     return claims
 
 
-def _verify_numeric_claims(cleaned_text: str, evidence_texts: list[str]) -> list[str]:
-    """Cross-check `$`, `%`, and 12-hour time claims in `cleaned_text` against `evidence_texts`."""
+def _extract_claims_from_json_obj(obj: Any, claims_out: set[str]) -> None:
+    """Recursively extract currency-bound monetary values and FX rates from parsed JSON tool outputs."""
+    if isinstance(obj, list):
+        for item in obj:
+            _extract_claims_from_json_obj(item, claims_out)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    src_ccy = obj.get("from_currency") or obj.get("base_currency")
+    dst_ccy = obj.get("to_currency") or obj.get("target_currency")
+    is_fx_dict = bool(src_ccy or dst_ccy)
+    if isinstance(src_ccy, str) and src_ccy.strip():
+        claims_out.add(f"{_canonical_currency_prefix(None, src_ccy.strip())}1")
+    if isinstance(dst_ccy, str) and dst_ccy.strip():
+        claims_out.add(f"{_canonical_currency_prefix(None, dst_ccy.strip())}1")
+
+    sibling_ccy = obj.get("currency")
+    default_prefix = (
+        _canonical_currency_prefix(None, sibling_ccy.strip())
+        if isinstance(sibling_ccy, str) and sibling_ccy.strip()
+        else "$"
+    )
+
+    for k, v in obj.items():
+        if isinstance(v, (dict, list)):
+            _extract_claims_from_json_obj(v, claims_out)
+            continue
+        if v is None or isinstance(v, bool):
+            continue
+        k_low = str(k).lower()
+        raw_str = str(v).strip().replace(",", "")
+        if not re.fullmatch(r"-?\d+(?:\.\d+)?", raw_str):
+            continue
+        abs_str = raw_str.lstrip("-")
+        if k_low in {"original_amount", "inverse_rate"} and isinstance(src_ccy, str) and src_ccy.strip():
+            claims_out.add(_normalize_numeric_token(abs_str, kind=_canonical_currency_prefix(None, src_ccy.strip())))
+        elif k_low in {"converted_amount", "rate"} and isinstance(dst_ccy, str) and dst_ccy.strip():
+            claims_out.add(_normalize_numeric_token(abs_str, kind=_canonical_currency_prefix(None, dst_ccy.strip())))
+        elif k_low in _GENERIC_JSON_MONEY_KEYS or (not is_fx_dict and k_low in {"rate", "inverse_rate"}):
+            claims_out.add(_normalize_numeric_token(abs_str, kind=default_prefix))
+
+
+def _claim_family(token: str) -> str | None:
+    if token.startswith("$"):
+        return "$"
+    if token.startswith("%"):
+        return "%"
+    if token.startswith("dur:"):
+        return "dur:"
+    if token.startswith("@"):
+        return "@"
+    if token.startswith("MISMATCH:"):
+        return None
+    if ":" in token:
+        return token.split(":", 1)[0] + ":"
+    return None
+
+
+def _extract_tier_keywords(text: str) -> set[str]:
+    return {w for w in _TIER_WORD_RE.findall(text.lower()) if w in _TIER_KEYWORDS}
+
+
+def _split_evidence_clauses(text: str) -> list[str]:
+    raw_clauses: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        for semi_part in re.split(r";\s*", stripped):
+            for sent in re.split(r"(?<=[.!?])\s+", semi_part):
+                for sub in re.split(
+                    r"(?=\((?:[^)]*\b(?:reduced|from|vs\.?|versus|lower\s+than)\b)[^)]*\))",
+                    sent,
+                    flags=re.IGNORECASE,
+                ):
+                    cleaned = sub.strip()
+                    if cleaned:
+                        raw_clauses.append(cleaned)
+    return raw_clauses
+
+
+def _build_evidence_clause_records(
+    evidence_texts: list[str],
+    retrieved_citations: list[dict[str, Any]] | None = None,
+) -> list[tuple[set[str], set[str]]]:
+    """Build `(clause_tiers, clause_claims)` pairs from retrieved chunks and tool outputs."""
+    records: list[tuple[set[str], set[str]]] = []
+    seen_texts: set[str] = set()
+
+    def _ingest_text(raw_text: str, *, header_tiers: set[str] | None = None) -> None:
+        if not raw_text or raw_text in seen_texts:
+            return
+        seen_texts.add(raw_text)
+        stripped = raw_text.strip()
+        if stripped.startswith(("{", "[")):
+            return
+        lines = raw_text.splitlines()
+        inferred_header_tiers: set[str] = set(header_tiers or ())
+        body_text = raw_text
+        if lines and re.match(r"^.+?\([A-Z]+-[A-Z0-9-]+\s+v[\d.]+\)\s+—\s+.+:\s*$", lines[0].strip()):
+            header_line = lines[0].strip()
+            sec_part = header_line.split("—", 1)[1].rstrip(":").strip()
+            inferred_header_tiers = _extract_tier_keywords(sec_part)
+            body_text = "\n".join(lines[1:])
+
+        for clause in _split_evidence_clauses(body_text):
+            c_tiers = _extract_tier_keywords(clause)
+            effective_tiers = c_tiers if c_tiers else set(inferred_header_tiers)
+            c_claims = _extract_numeric_claims(clause, expand_duration_evidence=True)
+            if _ZERO_FEE_TEXT_RE.search(clause):
+                c_claims.add("$0")
+            if _ZERO_PCT_TEXT_RE.search(clause):
+                c_claims.add("%0")
+            if c_claims:
+                records.append((effective_tiers, c_claims))
+
+    if retrieved_citations:
+        for item in retrieved_citations:
+            sec = str(item.get("section", "") or "").strip()
+            prod = str(item.get("product_name", "") or "").strip()
+            sec_tiers = _extract_tier_keywords(sec)
+            if not sec_tiers and sec.lower() in {"", "overview", "general", "general overview"}:
+                prod_tiers = _extract_tier_keywords(prod)
+                if len(prod_tiers) == 1:
+                    sec_tiers = prod_tiers
+            for field in ("text", "snippet"):
+                val = item.get(field)
+                if val:
+                    _ingest_text(str(val), header_tiers=sec_tiers)
+
+    for txt in evidence_texts:
+        _ingest_text(txt)
+    return records
+
+
+def _verify_numeric_claims(
+    cleaned_text: str,
+    evidence_texts: list[str],
+    *,
+    retrieved_citations: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Cross-check currency-scoped, duration, time, `%`, and tier-scoped claims against retrieved evidence."""
     if not evidence_texts:
         return []
+
+    evidence_claims: set[str] = set()
+    non_json_blobs: list[str] = []
+    for txt in evidence_texts:
+        stripped = txt.strip()
+        parsed_json: Any = None
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed_json = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed_json = None
+        if parsed_json is not None:
+            _extract_claims_from_json_obj(parsed_json, evidence_claims)
+        else:
+            non_json_blobs.append(txt)
+            evidence_claims |= _extract_numeric_claims(txt, expand_duration_evidence=True)
+            if '"rate"' in txt:
+                evidence_claims.add("$1")
+            for m_val in _JSON_MONEY_VALUE_RE.findall(txt):
+                evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
+
     evidence_blob = "\n".join(evidence_texts)
-    evidence_claims = _extract_numeric_claims(evidence_blob)
-    for m_val in _JSON_MONEY_VALUE_RE.findall(evidence_blob):
-        evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
     for tm in _ISO_TIMESTAMP_TIME_RE.finditer(evidence_blob):
         hh = int(tm.group(1))
         mm = tm.group(2)
         ampm = "am" if hh < 12 else "pm"
         h12 = hh % 12 or 12
         evidence_claims.add(f"@{h12}:{mm}{ampm}")
-    if '"rate"' in evidence_blob:
-        evidence_claims.add("$1")
-    if _ZERO_FEE_TEXT_RE.search(evidence_blob):
+    non_json_blob = "\n".join(non_json_blobs)
+    if _ZERO_FEE_TEXT_RE.search(non_json_blob):
         evidence_claims.add("$0")
-    if _ZERO_PCT_TEXT_RE.search(evidence_blob):
+    if _ZERO_PCT_TEXT_RE.search(non_json_blob):
         evidence_claims.add("%0")
 
     allowed_claims = set(evidence_claims)
+    deltas: set[str] = set()
     if _DELTA_PHRASE_RE.search(cleaned_text):
-        allowed_claims |= _compute_pairwise_deltas(evidence_claims)
+        deltas = _compute_pairwise_deltas(evidence_claims)
+        allowed_claims |= deltas
 
-    answer_claims = _extract_numeric_claims(cleaned_text)
-    return [claim for claim in sorted(answer_claims) if claim not in allowed_claims]
+    answer_claims = _extract_numeric_claims(cleaned_text, expand_duration_evidence=False)
+    unverified: set[str] = {claim for claim in answer_claims if claim not in allowed_claims}
+
+    # Clause / tier-scoped verification: prevent cross-tier numeric swapping (e.g. Retail fee attributed to Premier)
+    clause_records = _build_evidence_clause_records(evidence_texts, retrieved_citations=retrieved_citations)
+    if clause_records:
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", cleaned_text):
+            sent_s = sent.strip()
+            if not sent_s or _DELTA_PHRASE_RE.search(sent_s):
+                continue
+            sent_tiers = _extract_tier_keywords(sent_s)
+            if len(sent_tiers) != 1:
+                continue
+            target_tier = next(iter(sent_tiers))
+            sent_claims = _extract_numeric_claims(sent_s, expand_duration_evidence=False)
+            for claim in sent_claims:
+                if claim in unverified:
+                    continue
+                family = _claim_family(claim)
+                if family is None or family == "@":
+                    continue
+                target_family_clauses = [
+                    claims
+                    for tiers, claims in clause_records
+                    if target_tier in tiers and any(_claim_family(c) == family for c in claims)
+                ]
+                if not target_family_clauses:
+                    continue
+                in_target_or_neutral = any(
+                    claim in claims
+                    for tiers, claims in clause_records
+                    if target_tier in tiers or not tiers
+                )
+                in_competing_tier = any(
+                    claim in claims
+                    for tiers, claims in clause_records
+                    if tiers and target_tier not in tiers
+                )
+                if not in_target_or_neutral and in_competing_tier:
+                    unverified.add(claim)
+
+    return sorted(unverified)
 
 
 def _compute_pairwise_deltas(evidence_claims: set[str]) -> set[str]:
-    """Compute exact pairwise differences `|a - b|` per unit class (`$`, `%`) for valid change comparisons."""
+    """Compute exact pairwise differences `|a - b|` strictly within each currency or `%` unit class."""
     deltas: set[str] = set()
-    for kind in ("$", "%"):
-        vals: list[float] = []
-        for token in evidence_claims:
-            if token.startswith(kind):
-                try:
-                    vals.append(float(token[1:]))
-                except ValueError:
-                    continue
+    grouped: dict[str, list[float]] = {}
+    for token in evidence_claims:
+        if token.startswith("%"):
+            prefix, num_part = "%", token[1:]
+        elif token.startswith("$"):
+            prefix, num_part = "$", token[1:]
+        elif ":" in token and not token.startswith(("dur:", "MISMATCH:")):
+            ccy, num_part = token.split(":", 1)
+            prefix = f"{ccy}:"
+        else:
+            continue
+        try:
+            grouped.setdefault(prefix, []).append(float(num_part))
+        except ValueError:
+            continue
+    for prefix, vals in grouped.items():
         if 2 <= len(vals) <= 25:
             for i in range(len(vals)):
                 for j in range(i + 1, len(vals)):
                     diff = abs(vals[i] - vals[j])
                     if diff > 0:
-                        deltas.add(_normalize_numeric_token(f"{diff:.4f}", kind=kind))
+                        deltas.add(_normalize_numeric_token(f"{diff:.4f}", kind=prefix))
     return deltas
 
 
@@ -526,6 +847,7 @@ def verify_citations(
     abstained: bool = False,
     tool_output_texts: list[str] | None = None,
     has_partial_success: bool = False,
+    had_abstained_rag: bool = False,
 ) -> CitationVerificationResult:
     """Programmatically verify inline citations (ID, version, effective date, section, page) and grounded numeric claims.
 
@@ -686,6 +1008,7 @@ def verify_citations(
         cleaned_text,
         has_verified_citations=has_verified_inline,
         has_partial_success=has_partial_success,
+        had_abstained_rag=had_abstained_rag,
     )
 
     # On abstained turns or when neither RAG docs nor MCP tool outputs were retrieved, stop after stripping fake tags
@@ -716,7 +1039,11 @@ def verify_citations(
     if tool_output_texts:
         evidence_texts.extend(tool_output_texts)
 
-    unverified_claims = _verify_numeric_claims(cleaned_text, evidence_texts)
+    unverified_claims = _verify_numeric_claims(
+        cleaned_text,
+        evidence_texts,
+        retrieved_citations=retrieved_citations,
+    )
     if unverified_claims:
         flags.append("UNVERIFIED_NUMERIC_CLAIM")
 

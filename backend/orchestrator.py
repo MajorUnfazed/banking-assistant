@@ -1,6 +1,7 @@
 """OpenAI-compatible agent orchestrator uniting Hybrid Temporal RAG with FastMCP 4 FX & Account servers."""
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -153,6 +154,21 @@ def _has_real_llm_key() -> bool:
     if not key or key.startswith("your-") or "replace-with" in key.lower():
         return False
     return True
+
+
+def _parse_bool_arg(raw: Any, field: str) -> bool:
+    """Strictly parse an optional boolean tool argument without silently coercing strings like 'false'."""
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    raise ValueError(f"INVALID_PARAMS: '{field}' must be a boolean (true or false).")
 
 
 def _build_completion_kwargs(
@@ -371,6 +387,11 @@ class BankingOrchestrator:
         seg = customer_context.get("segment") if customer_context else None
         tiers = customer_context.get("card_tiers") if customer_context else None
 
+        sig = inspect.signature(self._retriever.retrieve)
+        accepts_as_of = (
+            "as_of_date" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
         retrieve_kwargs: dict[str, Any] = {
             "query": query,
             "top_k": 5,
@@ -379,12 +400,9 @@ class BankingOrchestrator:
             "customer_segment": seg,
             "card_tiers": tiers,
         }
-        if as_of_date is not None:
+        if accepts_as_of and as_of_date is not None:
             retrieve_kwargs["as_of_date"] = as_of_date
         try:
-            result = self._retriever.retrieve(**retrieve_kwargs)
-        except TypeError:
-            retrieve_kwargs.pop("as_of_date", None)
             result = self._retriever.retrieve(**retrieve_kwargs)
         except ValueError as exc:
             err_res = RetrievalResult(
@@ -677,6 +695,44 @@ class BankingOrchestrator:
 
         if fn_name == "search_banking_knowledge":
             cat_arg = fn_args.get("category")
+            try:
+                inc_inactive = _parse_bool_arg(fn_args.get("include_inactive"), "include_inactive")
+            except ValueError as exc:
+                err_msg = str(exc)
+                err_res = RetrievalResult(
+                    query=str(fn_args.get("query") or user_message),
+                    chunks=[],
+                    obsolete_chunks=[],
+                    abstain=True,
+                    abstain_reason="INVALID_PARAMS",
+                    superseded_notice=err_msg,
+                    conflict_detected=False,
+                    is_comparison=False,
+                    latency_ms=0.0,
+                    as_of_date=fn_args.get("as_of_date"),
+                )
+                local_events.append(
+                    {
+                        "tool_name": "search_banking_knowledge",
+                        "server": "rag",
+                        "status": "error",
+                        "latency_ms": 0.0,
+                        "summary": err_msg,
+                    }
+                )
+                return _ToolCallOutcome(
+                    tool_call_id=tc.id,
+                    tool_payload=json.dumps({"error": err_msg, "error_code": "INVALID_PARAMS"}, ensure_ascii=False),
+                    rag_result=err_res,
+                    mcp_result=None,
+                    active_citations=local_active,
+                    obsolete_citations=local_obsolete,
+                    evidence_texts=local_evidence,
+                    tool_events=local_events,
+                    flags=local_flags,
+                    used_category_filter=bool(cat_arg),
+                )
+
             rag_res, payload = await asyncio.to_thread(
                 self._run_rag_tool,
                 str(fn_args.get("query") or user_message),
@@ -686,10 +742,40 @@ class BankingOrchestrator:
                 local_flags,
                 customer_context,
                 as_of_date=fn_args.get("as_of_date"),
-                include_inactive=bool(fn_args.get("include_inactive", False)),
+                include_inactive=inc_inactive,
                 obsolete_citations_out=local_obsolete,
                 evidence_texts_out=local_evidence,
             )
+            if cat_arg and rag_res.abstain and rag_res.abstain_reason == "INSUFFICIENT_EVIDENCE":
+                retry_active: list[dict[str, Any]] = []
+                retry_obsolete: list[dict[str, Any]] = []
+                retry_evidence: list[str] = []
+                retry_events: list[dict[str, Any]] = []
+                retry_flags: list[str] = []
+                unscoped_res, unscoped_payload = await asyncio.to_thread(
+                    self._run_rag_tool,
+                    user_message,
+                    None,
+                    retry_active,
+                    retry_events,
+                    retry_flags,
+                    customer_context,
+                    as_of_date=fn_args.get("as_of_date"),
+                    include_inactive=inc_inactive,
+                    obsolete_citations_out=retry_obsolete,
+                    evidence_texts_out=retry_evidence,
+                )
+                if not unscoped_res.abstain:
+                    rag_res = unscoped_res
+                    payload = unscoped_payload
+                    local_active = retry_active
+                    local_obsolete = retry_obsolete
+                    local_evidence = retry_evidence
+                    local_events.extend(retry_events)
+                    for f in retry_flags:
+                        if f not in local_flags:
+                            local_flags.append(f)
+                    local_flags.append("CATEGORY_FILTER_UNSCOPED_RETRY")
             return _ToolCallOutcome(
                 tool_call_id=tc.id,
                 tool_payload=payload,
@@ -804,6 +890,7 @@ class BankingOrchestrator:
             content,
             has_verified_citations=has_verified_inline,
             has_partial_success=has_partial_success,
+            had_abstained_rag=(last_abstained_rag is not None),
         )
         abstained = bool(voluntary_abstain or fx_outage_abstain)
         if voluntary_abstain and not fx_outage_abstain:
@@ -862,6 +949,7 @@ class BankingOrchestrator:
                         revised_text,
                         has_verified_citations=rev_has_verified,
                         has_partial_success=has_partial_success,
+                        had_abstained_rag=(last_abstained_rag is not None),
                     )
                     if rev_abstained:
                         revised_check = verify_citations(
@@ -1047,9 +1135,7 @@ class BankingOrchestrator:
             )
             seen_active_keys = {str(c.get("chunk_id") or c.get("citation")) for c in active_citations}
             seen_obs_keys = {str(c.get("chunk_id") or c.get("citation")) for c in obsolete_citations}
-            used_category_filter = False
             for outcome in batch_results:
-                used_category_filter = used_category_filter or outcome.used_category_filter
                 tool_events.extend(outcome.tool_events)
                 for f in outcome.flags:
                     if f not in flags:
@@ -1068,7 +1154,8 @@ class BankingOrchestrator:
 
                 if outcome.rag_result is not None:
                     if outcome.rag_result.abstain:
-                        last_abstained_rag = outcome.rag_result
+                        if outcome.rag_result.abstain_reason != "INVALID_PARAMS":
+                            last_abstained_rag = outcome.rag_result
                     else:
                         had_active_rag = True
                         accumulated_tool_summaries.append(
@@ -1092,7 +1179,7 @@ class BankingOrchestrator:
 
                 messages.append({"role": "tool", "tool_call_id": outcome.tool_call_id, "content": outcome.tool_payload})
 
-            # Hard abstention short-circuit: skip if step 0 used a narrow category filter so LLM can retry unscoped once
+            # Hard abstention short-circuit: unscoped retry already ran inside _execute_single_tool_call
             all_rag_calls = all(tc.function.name == "search_banking_knowledge" for tc in tool_calls)
             if (
                 last_abstained_rag is not None
@@ -1102,7 +1189,6 @@ class BankingOrchestrator:
                 and not had_mcp_error
                 and all_rag_calls
                 and last_abstained_rag.abstain_reason != "INVALID_PARAMS"
-                and not (used_category_filter and step == 0)
             ):
                 return self._build_hard_abstention_response(
                     last_abstained_rag=last_abstained_rag,

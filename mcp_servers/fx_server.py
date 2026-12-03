@@ -3,7 +3,7 @@
 import os
 import re
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Annotated
 
@@ -34,6 +34,8 @@ FX_PEGGED_REFERENCE_SOURCE = "Horizon Sandbox FX Desk (USD-Pegged / Reference)"
 FX_LIVE_SOURCE = "European Central Bank via Frankfurter API (Live)"
 FX_LIVE_STALE_SOURCE = "European Central Bank via Frankfurter API (Cached Stale Fallback)"
 FX_OFFLINE_FALLBACK_SOURCE = f"{FX_SYNTHETIC_SOURCE} (Offline Fallback)"
+PEGGED_CURRENCIES: frozenset[str] = frozenset({"AED"})
+MAX_FX_OBSERVATION_AGE_DAYS: int = 5  # Covers weekends + ECB public holidays
 
 # Reference synthetic rates quoted as units per 1.000000 USD (also used for pegged AED / offline fallback)
 USD_BASE_RATES: dict[str, Decimal] = {
@@ -157,21 +159,21 @@ def _quant_for_currency(code: str) -> tuple[Decimal, int]:
 async def _fetch_live_usd_rates(
     now: datetime,
     ttl_seconds: int,
-) -> tuple[dict[str, Decimal], set[str], datetime, str, bool]:
-    """Fetch live USD base rates from Frankfurter/ECB API with TTL cache and graceful fallback.
+) -> tuple[dict[str, Decimal], set[str], datetime, str, bool, str | None, bool]:
+    """Fetch live USD base rates from Frankfurter/ECB API with observation-date check, TTL cache, and fallback.
 
-    Returns `(rates_map, live_symbols, timestamp_utc, source_label, is_stale_from_live_error)`.
+    Returns `(rates_map, live_symbols, timestamp_utc, source_label, is_stale, observation_date_str, obs_stale)`.
     """
     global _LIVE_TABLE_CACHE
 
     live_enabled = env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
     if not live_enabled:
-        return dict(USD_BASE_RATES), set(), now, FX_SYNTHETIC_SOURCE, False
+        return dict(USD_BASE_RATES), set(), now, FX_SYNTHETIC_SOURCE, False, None, False
 
     if _LIVE_TABLE_CACHE is not None and ttl_seconds > 0:
         cached_table, cached_live_syms, cached_ts = _LIVE_TABLE_CACHE
         if (now - cached_ts).total_seconds() < ttl_seconds:
-            return cached_table, cached_live_syms, cached_ts, FX_LIVE_SOURCE, False
+            return cached_table, cached_live_syms, cached_ts, FX_LIVE_SOURCE, False, None, False
 
     api_url = os.environ.get("FX_API_URL", settings.fx_api_url)
     try:
@@ -190,6 +192,20 @@ async def _fetch_live_usd_rates(
         if not isinstance(raw_rates, dict) or not raw_rates:
             raise ValueError("Live FX payload missing 'rates' object")
 
+        raw_obs_date = payload.get("date")
+        observation_date: str | None = None
+        obs_stale = False
+        obs_ts = now
+        if raw_obs_date is not None:
+            observation_date = str(raw_obs_date).strip()
+            try:
+                parsed_obs = date.fromisoformat(observation_date)
+                if (now.date() - parsed_obs).days > MAX_FX_OBSERVATION_AGE_DAYS:
+                    obs_stale = True
+                    obs_ts = datetime(parsed_obs.year, parsed_obs.month, parsed_obs.day, tzinfo=UTC)
+            except ValueError:
+                obs_stale = True
+
         merged: dict[str, Decimal] = dict(USD_BASE_RATES)
         merged["USD"] = Decimal("1.000000")
         live_syms: set[str] = {"USD"}
@@ -207,8 +223,16 @@ async def _fetch_live_usd_rates(
         if len(live_syms) <= 1:
             raise ValueError("Live FX payload contained zero valid positive currency rates")
 
+        if obs_stale:
+            logger.warning(
+                "Live FX payload observation date %r exceeds %d-day freshness window; marking STALE.",
+                observation_date,
+                MAX_FX_OBSERVATION_AGE_DAYS,
+            )
+            return merged, live_syms, obs_ts, FX_LIVE_STALE_SOURCE, True, observation_date, True
+
         _LIVE_TABLE_CACHE = (merged, live_syms, now)
-        return merged, live_syms, now, FX_LIVE_SOURCE, False
+        return merged, live_syms, now, FX_LIVE_SOURCE, False, observation_date, False
     except Exception as exc:
         logger.warning(
             "Live FX provider unavailable (%s: %s); falling back gracefully.",
@@ -217,13 +241,16 @@ async def _fetch_live_usd_rates(
         )
         if _LIVE_TABLE_CACHE is not None:
             cached_table, cached_live_syms, cached_ts = _LIVE_TABLE_CACHE
-            return cached_table, cached_live_syms, cached_ts, FX_LIVE_STALE_SOURCE, True
+            return cached_table, cached_live_syms, cached_ts, FX_LIVE_STALE_SOURCE, True, None, False
         # Cold-cache offline fallback MUST be flagged stale and NEVER cached as a fresh live rate
-        return dict(USD_BASE_RATES), set(), now, FX_OFFLINE_FALLBACK_SOURCE, True
+        return dict(USD_BASE_RATES), set(), now, FX_OFFLINE_FALLBACK_SOURCE, True, None, False
 
 
-async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, datetime, str, bool, bool]:
-    """Return `(rate_6dp, raw_ratio, timestamp_utc, source, is_stale, cache_hit)`."""
+async def _lookup_rate_with_meta(
+    base: str,
+    target: str,
+) -> tuple[Decimal, Decimal, datetime, str, bool, bool, str | None]:
+    """Return `(rate_6dp, raw_ratio, timestamp_utc, source, is_stale, cache_hit, custom_warning)`."""
     simulate_stale, simulate_outage = get_fx_runtime_flags()
     if simulate_outage:
         raise ToolError("FX_SERVICE_UNAVAILABLE: FX rate provider outage is currently active.")
@@ -236,7 +263,7 @@ async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, dateti
     if base == target:
         identity = Decimal("1.000000")
         live_enabled = env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
-        if base == "AED" and live_enabled:
+        if base in PEGGED_CURRENCIES and live_enabled:
             source = FX_PEGGED_REFERENCE_SOURCE
         elif live_enabled:
             source = "Horizon Sandbox FX Desk (Identity 1:1)"
@@ -244,8 +271,8 @@ async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, dateti
             source = FX_SYNTHETIC_SOURCE
         if simulate_stale:
             stale_ts = now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
-            return identity, identity, stale_ts, source, True, False
-        return identity, identity, now, source, False, False
+            return identity, identity, stale_ts, source, True, False, None
+        return identity, identity, now, source, False, False, None
 
     key = (base, target)
     cached = _RATE_CACHE.get(key)
@@ -253,28 +280,57 @@ async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, dateti
         cached_rate, cached_raw, cached_ts, cached_source = cached
         age = (now - cached_ts).total_seconds()
         if ttl_seconds > 0 and age < ttl_seconds and not simulate_stale:
-            return cached_rate, cached_raw, cached_ts, cached_source, False, True
+            return cached_rate, cached_raw, cached_ts, cached_source, False, True, None
         if simulate_stale:
             stale_ts = cached_ts if age > ttl_seconds else now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
-            return cached_rate, cached_raw, stale_ts, cached_source, True, True
+            return cached_rate, cached_raw, stale_ts, cached_source, True, True, None
 
-    rates_table, live_syms, fetched_ts, source, live_stale = await _fetch_live_usd_rates(now, ttl_seconds)
-    # Never attribute non-ECB currencies (such as USD-pegged AED or omitted upstream symbols) to live ECB
-    if source == FX_LIVE_SOURCE and (base not in live_syms or target not in live_syms):
-        source = FX_PEGGED_REFERENCE_SOURCE
-    elif source == FX_LIVE_STALE_SOURCE and (base not in live_syms or target not in live_syms):
-        source = f"{FX_PEGGED_REFERENCE_SOURCE} (Cached Stale Fallback)"
+    rates_table, live_syms, fetched_ts, source, live_stale, obs_date_str, obs_stale = (
+        await _fetch_live_usd_rates(now, ttl_seconds)
+    )
+    custom_warning: str | None = None
+    missing_syms = {sym for sym in (base, target) if sym not in live_syms}
+
+    # Attribute missing symbols accurately: only PEGGED_CURRENCIES use FX_PEGGED_REFERENCE_SOURCE;
+    # any missing non-pegged currency (e.g. EUR/GBP/JPY omitted from partial feed) uses stale offline fallback!
+    if source in {FX_LIVE_SOURCE, FX_LIVE_STALE_SOURCE} and missing_syms:
+        if missing_syms.issubset(PEGGED_CURRENCIES):
+            if source == FX_LIVE_SOURCE and not obs_stale:
+                source = FX_PEGGED_REFERENCE_SOURCE
+            else:
+                source = f"{FX_PEGGED_REFERENCE_SOURCE} (Cached Stale Fallback)"
+                live_stale = True
+        else:
+            missing_non_pegged = ", ".join(sorted(missing_syms - PEGGED_CURRENCIES))
+            source = FX_OFFLINE_FALLBACK_SOURCE
+            live_stale = True
+            custom_warning = (
+                f"Live FX provider omitted rate(s) for {missing_non_pegged}; "
+                "serving unverified offline synthetic fallback rate. Confirm live market rates before transacting."
+            )
+
+    if obs_stale and custom_warning is None:
+        custom_warning = (
+            f"Live FX provider returned STALE observation date ({obs_date_str}); "
+            "confirm live market rates before executing transfers."
+        )
 
     raw_ratio = rates_table[target] / rates_table[base]
     rate = raw_ratio.quantize(_RATE_QUANT, rounding=ROUND_HALF_UP)
 
     if simulate_stale:
         ts = now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
-        return rate, raw_ratio, ts, source, True, False
+        return rate, raw_ratio, ts, source, True, False, custom_warning
 
-    if not live_stale and ttl_seconds > 0:
+    if not live_stale and not obs_stale and ttl_seconds > 0:
         _RATE_CACHE[key] = (rate, raw_ratio, fetched_ts, source)
-    return rate, raw_ratio, fetched_ts, source, live_stale, False
+    return rate, raw_ratio, fetched_ts, source, live_stale, False, custom_warning
+
+
+async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, datetime, str, bool, bool]:
+    """Return `(rate_6dp, raw_ratio, timestamp_utc, source, is_stale, cache_hit)`."""
+    rate, raw_ratio, ts, source, is_stale, cache_hit, _warn = await _lookup_rate_with_meta(base, target)
+    return rate, raw_ratio, ts, source, is_stale, cache_hit
 
 
 @mcp.tool
@@ -296,15 +352,21 @@ async def get_exchange_rate(
     try:
         base = _validate_currency(base_currency, "base_currency")
         target = _validate_currency(target_currency, "target_currency")
-        rate, _raw_ratio, ts, source, is_stale, cache_hit = await _lookup_rate(base, target)
+        rate, _raw_ratio, ts, source, is_stale, cache_hit, custom_warn = await _lookup_rate_with_meta(
+            base, target
+        )
         warning = (
-            "Live FX provider unavailable; serving unverified offline synthetic fallback rate. "
-            "Confirm live market rates before executing transfers."
-            if is_stale and source == FX_OFFLINE_FALLBACK_SOURCE
+            custom_warn
+            if is_stale and custom_warn
             else (
-                "Exchange rate feed is currently marked STALE. Confirm live market rates before executing transfers."
-                if is_stale
-                else None
+                "Live FX provider unavailable; serving unverified offline synthetic fallback rate. "
+                "Confirm live market rates before executing transfers."
+                if is_stale and source == FX_OFFLINE_FALLBACK_SOURCE
+                else (
+                    "Exchange rate feed is currently marked STALE. Confirm live market rates before executing transfers."
+                    if is_stale
+                    else None
+                )
             )
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -400,16 +462,20 @@ async def convert_currency(
                 f"({src_dp} decimal places, min {src_quant}) for {src}."
             )
 
-        rate, raw_ratio, ts, source, is_stale, cache_hit = await _lookup_rate(src, dst)
+        rate, raw_ratio, ts, source, is_stale, cache_hit, custom_warn = await _lookup_rate_with_meta(src, dst)
         # Multiply by full-precision Decimal ratio before rounding to avoid 6dp intermediate drift on JPY->USD
         converted_q = (original_q * raw_ratio).quantize(dst_quant, rounding=ROUND_HALF_UP)
         warning = (
-            "Live FX provider unavailable; conversion used an unverified offline synthetic fallback rate."
-            if is_stale and source == FX_OFFLINE_FALLBACK_SOURCE
+            custom_warn
+            if is_stale and custom_warn
             else (
-                "Conversion calculated using a STALE exchange rate. Confirm live rates before transacting."
-                if is_stale
-                else None
+                "Live FX provider unavailable; conversion used an unverified offline synthetic fallback rate."
+                if is_stale and source == FX_OFFLINE_FALLBACK_SOURCE
+                else (
+                    "Conversion calculated using a STALE exchange rate. Confirm live rates before transacting."
+                    if is_stale
+                    else None
+                )
             )
         )
 

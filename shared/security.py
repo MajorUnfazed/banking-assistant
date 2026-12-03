@@ -1,6 +1,7 @@
 """Cryptographic security, JWT auth, cross-process revocation, PII masking, and structured logging."""
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -46,6 +47,10 @@ US_PHONE_PATTERN = re.compile(
 MOBILE_OR_RAW_ACCT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:\+?\d{1,3}[-\s])?\d{6,10}(\d{4})(?![A-Za-z0-9_]|\.\d|\s+(?:USD|EUR|GBP|INR|JPY|CAD|AUD|SGD|CHF|AED)\b)"
 )
+EMAIL_PATTERN = re.compile(
+    r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
+)
+_PII_ENC_PREFIX = "enc:v1:"
 _PROTECTED_JSON_ID_PATTERN = re.compile(
     r'("(?:correlation_id|session_id|trace_id|jti|original_amount|converted_amount|balance|amount|credit_limit|rate)"\s*:\s*")([^"]+)(")'
 )
@@ -77,6 +82,10 @@ def _get_fernet() -> Fernet:
         return _fernet
 
 
+class RevocationPersistenceError(RuntimeError):
+    """Raised when durable token revocation cannot be written to SQLite."""
+
+
 def encrypt_card_number(card_number: str) -> str:
     """Encrypt a plaintext card PAN using Fernet (AES-128-CBC + HMAC-SHA256)."""
     return _get_fernet().encrypt(card_number.encode("utf-8")).decode("utf-8")
@@ -85,6 +94,27 @@ def encrypt_card_number(card_number: str) -> str:
 def decrypt_card_number(token: str) -> str:
     """Decrypt a Fernet-encrypted card PAN ciphertext."""
     return _get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
+
+
+def encrypt_pii_field(plaintext: str) -> str:
+    """Encrypt a sensitive PII database column value using Fernet with version prefix."""
+    token = _get_fernet().encrypt(plaintext.encode("utf-8")).decode("utf-8")
+    return f"{_PII_ENC_PREFIX}{token}"
+
+
+def decrypt_pii_field(value: str) -> str:
+    """Decrypt an `enc:v1:` PII column value; pass through legacy unencrypted strings unchanged."""
+    if not isinstance(value, str) or not value.startswith(_PII_ENC_PREFIX):
+        return value
+    raw_token = value[len(_PII_ENC_PREFIX):].encode("utf-8")
+    return _get_fernet().decrypt(raw_token).decode("utf-8")
+
+
+def compute_email_blind_index(email: str) -> str:
+    """Compute a deterministic HMAC-SHA256 blind index for case-insensitive email lookup."""
+    key = settings.get_fernet_key().encode("utf-8")
+    normalized = email.strip().lower().encode("utf-8")
+    return hmac.new(key, normalized, hashlib.sha256).hexdigest()
 
 
 def mask_account_number(account_number: str) -> str:
@@ -118,7 +148,8 @@ def mask_sensitive_text(text: str) -> str:
         return f"__PROTECTED_FIELD_{idx}__"
 
     working = _PROTECTED_JSON_ID_PATTERN.sub(_stash_protected, text)
-    masked = CARD_PATTERN.sub(r"****-****-****-\1", working)
+    masked = EMAIL_PATTERN.sub("[REDACTED_EMAIL]", working)
+    masked = CARD_PATTERN.sub(r"****-****-****-\1", masked)
     masked = ACCT_PATTERN.sub(r"ACCT-****-\1", masked)
     masked = SSN_PATTERN.sub(r"***-**-\1", masked)
     masked = AADHAAR_PATTERN.sub(r"****-****-\1", masked)
@@ -270,12 +301,17 @@ def revoke_token(
     token: str,
     expires_at: str | None = None,
     db_path: Path | None = None,
+    *,
+    expires_at_ts: int | float | None = None,
 ) -> None:
-    """Revoke a JWT both in-memory and in SQLite for cross-process visibility."""
+    """Revoke a JWT both in-memory and durably in SQLite (fail-closed on persistence failure)."""
     fp = _token_fingerprint(token)
     now = datetime.now(UTC)
     exp_dt: datetime
-    if expires_at is None:
+    if expires_at_ts is not None:
+        exp_dt = datetime.fromtimestamp(float(expires_at_ts), tz=UTC)
+        expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif expires_at is None:
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
             exp_val = unverified.get("exp")
@@ -298,8 +334,9 @@ def revoke_token(
 
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     target_db = _resolve_revocation_db(db_path)
-    if not target_db.parent.exists():
-        return
+    if not target_db.parent.exists() or not target_db.exists():
+        get_logger("horizon.security").error("Revocation store is unavailable at %s", target_db)
+        raise RevocationPersistenceError("Revocation store is unavailable.")
     try:
         conn = sqlite3.connect(target_db, timeout=5.0)
         try:
@@ -316,11 +353,12 @@ def revoke_token(
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        get_logger("horizon.security").warning("Failed to persist token revocation to SQLite: %s", exc)
+        get_logger("horizon.security").error("Failed to persist token revocation to SQLite: %s", exc)
+        raise RevocationPersistenceError(f"Failed to persist token revocation: {exc}") from exc
 
 
 def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
-    """Check both process-local cache and persisted SQLite revocation store (fail-closed on DB error)."""
+    """Check both process-local cache and persisted SQLite revocation store (strict fail-closed)."""
     fp = _token_fingerprint(token)
     now_ts = datetime.now(UTC).timestamp()
     with _revocation_lock:
@@ -330,7 +368,8 @@ def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
 
     target_db = _resolve_revocation_db(db_path)
     if not target_db.exists():
-        return False
+        get_logger("horizon.security").warning("Revocation DB does not exist at %s (fail-closed)", target_db)
+        return True
 
     try:
         conn = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True, timeout=5.0)
@@ -340,11 +379,6 @@ def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
                 (fp,),
             ).fetchone()
             return row is not None
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                return False
-            get_logger("horizon.security").warning("Revocation DB query failed (fail-closed): %s", exc)
-            return True
         except sqlite3.Error as exc:
             get_logger("horizon.security").warning("Revocation DB error (fail-closed): %s", exc)
             return True

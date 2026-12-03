@@ -827,3 +827,193 @@ def test_round7_temporal_ooc_and_subdir_delete_invariants(tmp_path: Path) -> Non
     assert deleted >= 1
     manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert "sub/nested_doc.md" not in manifest_after["file_hashes"]
+
+
+def test_incremental_sync_updates_metadata_only_lifecycle_change(tmp_path: Path) -> None:
+    mini_corpus = tmp_path / "corpus"
+    mini_corpus.mkdir()
+    mini_chroma = tmp_path / "chroma"
+    doc = mini_corpus / "lifecycle.md"
+    doc.write_text(
+        "---\n"
+        "document_id: POL-LIFE-001\n"
+        'version: "1.0"\n'
+        'effective_date: "2026-01-01"\n'
+        "validity_status: ACTIVE\n"
+        "product_name: Lifecycle Fee Policy\n"
+        "product_category: policy\n"
+        "segment: All\n"
+        "---\n\n"
+        "## Fee\n"
+        "- Lifecycle special fee is $17.00.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    retriever = BankingRAGRetriever(chroma_path=mini_chroma)
+    r_active = retriever.retrieve("What is the Lifecycle Fee Policy special fee?")
+    assert r_active.abstain is False
+    assert r_active.chunks[0].validity_status == "ACTIVE"
+
+    # Flip ONLY validity_status in frontmatter without changing body text
+    doc.write_text(
+        "---\n"
+        "document_id: POL-LIFE-001\n"
+        'version: "1.0"\n'
+        'effective_date: "2026-01-01"\n'
+        "validity_status: EXPIRED\n"
+        "product_name: Lifecycle Fee Policy\n"
+        "product_category: policy\n"
+        "segment: All\n"
+        "---\n\n"
+        "## Fee\n"
+        "- Lifecycle special fee is $17.00.\n",
+        encoding="utf-8",
+    )
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is True
+    sync = ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=False)
+    assert sync["upserted_chunks"] > 0
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is False
+
+    r_expired = retriever.retrieve("What is the Lifecycle Fee Policy special fee?")
+    assert r_expired.abstain is True
+    assert r_expired.abstain_reason == "OBSOLETE_SOURCE_ONLY"
+    stored = retriever._collection.get(ids=["POL-LIFE-001__v1.0__c01"], include=["metadatas"])
+    assert stored["metadatas"][0]["validity_status"] == "EXPIRED"
+
+
+def test_hard_cap_enforced_for_long_header_and_unbroken_string(tmp_path: Path) -> None:
+    from rag.ingest import _hard_cap_chunk
+
+    long_header = " ".join(["HorizonBankLongProductTitleWord"] * 270) + ":\n"
+    unbroken = "!" * 300
+    parts = _hard_cap_chunk(unbroken, header_prefix=long_header, max_total_tokens=240)
+    assert len(parts) >= 2
+    for part in parts:
+        assert _count_tokens(part) <= 240
+
+    mini_corpus = tmp_path / "cap_corpus"
+    mini_corpus.mkdir()
+    long_title = " ".join(["HorizonVeryLongTitleToken"] * 150)
+    (mini_corpus / "giant.md").write_text(
+        "---\n"
+        "document_id: POL-CAP-001\n"
+        'version: "1.0"\n'
+        'effective_date: "2026-01-01"\n'
+        "validity_status: ACTIVE\n"
+        f"product_name: {long_title}\n"
+        "product_category: policy\n"
+        "---\n\n"
+        f"## {' '.join(['SectionWord'] * 140)}\n"
+        f"{'!' * 300} Regular sentence after unbroken burst.\n",
+        encoding="utf-8",
+    )
+    chunks = load_and_chunk_corpus(corpus_dir=mini_corpus)
+    assert len(chunks) >= 2
+    for c in chunks:
+        assert _count_tokens(c.text) <= 240
+
+
+def test_malformed_yaml_frontmatter_raises_value_error(tmp_path: Path) -> None:
+    mini_corpus = tmp_path / "bad_yaml"
+    mini_corpus.mkdir()
+    (mini_corpus / "broken.md").write_text(
+        "---\n"
+        "document_id: POL-BROKEN-001\n"
+        "validity_status: [\n"
+        "---\n\n"
+        "## Fee\n"
+        "Should fail.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Malformed Markdown YAML frontmatter"):
+        load_and_chunk_corpus(corpus_dir=mini_corpus)
+
+
+def test_same_year_historical_comparison_excludes_future_july_policy() -> None:
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("Compare domestic wire transfer fees between 2026-01-01 and 2026-03-01.")
+    assert res.abstain is False
+    doc_ids = {c.document_id for c in res.chunks}
+    assert "POL-WIRE-001" in doc_ids
+    assert "POL-WIRE-002" not in doc_ids
+    assert "POL-WIRE-003" not in doc_ids
+
+
+def test_dispute_acknowledgement_paraphrase_retrieves_policy() -> None:
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve("When will you acknowledge my dispute in writing?")
+    assert res.abstain is False
+    assert any(c.document_id == "POL-DISP-001" for c in res.chunks)
+    assert any("2 business days" in c.text for c in res.chunks)
+
+
+def test_untagged_conflict_detector_catches_time_and_duration_conflicts() -> None:
+    def _mk(doc_id: str, text: str) -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=doc_id,
+            text=text,
+            score=0.85,
+            dense_score=0.80,
+            document_id=doc_id,
+            source="s.md",
+            version="1.0",
+            effective_date="2026-01-01",
+            validity_status="ACTIVE",
+            section="Schedule",
+            page=None,
+            product_name="Wire Transfer Policy",
+            product_category="policy",
+            segment="All",
+            superseded_by="",
+            conflict_group="",
+            citation=f"[{doc_id}]",
+        )
+
+    time_conflict, time_msg = detect_active_numeric_conflicts(
+        [
+            _mk("POL-T1", "Same-day domestic wire cut-off time is 4:00 PM EST."),
+            _mk("POL-T2", "Same-day domestic wire cut-off time is 5:00 PM EST."),
+        ],
+        "What is the same-day domestic wire cut-off time?",
+    )
+    assert time_conflict is True and time_msg is not None
+
+    dur_conflict, dur_msg = detect_active_numeric_conflicts(
+        [
+            _mk("POL-D1", "Written dispute acknowledgment is issued within 2 business days."),
+            _mk("POL-D2", "Written dispute acknowledgment is issued within 5 business days."),
+        ],
+        "How fast is written dispute acknowledgment issued?",
+    )
+    assert dur_conflict is True and dur_msg is not None
+
+
+def test_pdf_xref_integrity_no_recovery_warnings(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+    import warnings
+
+    from pypdf import PdfReader
+
+    from shared.config import PROJECT_ROOT
+
+    pdf_files = sorted((PROJECT_ROOT / "data" / "corpus").glob("*.pdf"))
+    assert len(pdf_files) == 7
+    with caplog.at_level(logging.WARNING, logger="pypdf"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for pdf_path in pdf_files:
+                reader = PdfReader(str(pdf_path), strict=False)
+                assert len(reader.pages) >= 1
+
+    xref_logs = [
+        rec.message
+        for rec in caplog.records
+        if "xref" in rec.message.lower() or "startxref" in rec.message.lower()
+    ]
+    xref_warnings = [
+        str(w.message)
+        for w in caught
+        if "xref" in str(w.message).lower() or "startxref" in str(w.message).lower()
+    ]
+    assert xref_logs == []
+    assert xref_warnings == []

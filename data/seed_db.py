@@ -4,7 +4,13 @@ import sqlite3
 from pathlib import Path
 
 from shared.config import settings
-from shared.security import encrypt_card_number, get_logger, hash_password
+from shared.security import (
+    compute_email_blind_index,
+    encrypt_card_number,
+    encrypt_pii_field,
+    get_logger,
+    hash_password,
+)
 
 logger = get_logger("seed_db")
 
@@ -22,7 +28,8 @@ DROP TABLE IF EXISTS customers;
 CREATE TABLE customers (
     cif_number TEXT PRIMARY KEY,
     full_name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
+    email_hash TEXT NOT NULL UNIQUE,
     mobile_number TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     segment TEXT NOT NULL CHECK (
@@ -107,7 +114,7 @@ def seed(db_path: Path | None = None) -> Path:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.executescript(SCHEMA_SQL)
 
-        customers = [
+        raw_customers = [
             ("CIF10001", "Aarav Menon", "aarav@sandbox.bank", "+91-9845011223", hash_password("demo123"), "Retail"),
             ("CIF10002", "Priya Nair", "priya@sandbox.bank", "+91-9845099887", hash_password("demo123"), "Premier"),
             ("CIF10003", "Rohan Verma", "rohan@sandbox.bank", "+91-9845055443", hash_password("demo123"), "Retail"),
@@ -115,12 +122,24 @@ def seed(db_path: Path | None = None) -> Path:
             ("CIF10005", "Vikram Rao", "vikram@sandbox.bank", "+91-9845033229", hash_password("demo123"), "Corporate Salary"),
             ("CIF10006", "Ananya Kapoor", "ananya@sandbox.bank", "+44-7700900412", hash_password("demo123"), "NRI"),
         ]
+        customers = [
+            (
+                cif,
+                encrypt_pii_field(full_name),
+                encrypt_pii_field(email),
+                compute_email_blind_index(email),
+                encrypt_pii_field(mobile),
+                pw_hash,
+                segment,
+            )
+            for cif, full_name, email, mobile, pw_hash, segment in raw_customers
+        ]
         conn.executemany(
-            "INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?, ?)",
             customers,
         )
 
-        accounts = [
+        raw_accounts = [
             ("ACC-A1", "CIF10001", "ACCT-1001-8842", "SAVINGS", "USD", "5420.75", "ACTIVE"),
             ("ACC-A2", "CIF10001", "ACCT-1001-9910", "CURRENT", "USD", "1820.00", "ACTIVE"),
             ("ACC-P1", "CIF10002", "ACCT-2002-4419", "SAVINGS", "USD", "19850.40", "ACTIVE"),
@@ -129,6 +148,10 @@ def seed(db_path: Path | None = None) -> Path:
             ("ACC-S1", "CIF10004", "ACCT-4004-6120", "SAVINGS", "USD", "42500.00", "ACTIVE"),
             ("ACC-V1", "CIF10005", "ACCT-5005-3390", "CURRENT", "USD", "8940.50", "ACTIVE"),
             ("ACC-N1", "CIF10006", "ACCT-6006-9412", "NRE_SAVINGS", "USD", "28600.00", "ACTIVE"),
+        ]
+        accounts = [
+            (acct_id, cif, encrypt_pii_field(acct_num), acct_type, ccy, bal, status)
+            for acct_id, cif, acct_num, acct_type, ccy, bal, status in raw_accounts
         ]
         conn.executemany(
             "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)",

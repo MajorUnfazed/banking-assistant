@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from shared.config import settings
 from shared.security import (
     correlation_id_var,
+    decrypt_pii_field,
     get_logger,
     log_mcp_audit_event,
     mask_account_number,
@@ -145,6 +146,19 @@ def _require_verified_cif(ctx: Context | None, tool_name: str) -> tuple[str, str
         )
         raise ToolError("UNAUTHORIZED: Missing auth_token in request metadata.")
 
+    if not _get_db_path().exists():
+        log_mcp_audit_event(
+            server="account",
+            tool_name=tool_name,
+            trace_id=trace_id,
+            cif_number=None,
+            status="error",
+            latency_ms=0.0,
+            error_code="ACCOUNT_SERVICE_UNAVAILABLE",
+            metadata={"reason": "database_missing"},
+        )
+        raise ToolError("ACCOUNT_SERVICE_UNAVAILABLE: Account data service temporarily unavailable.")
+
     try:
         verified_cif, jwt_trace_id = verify_mcp_token(auth_token, db_path=_get_db_path())
     except jwt.ExpiredSignatureError as exc:
@@ -256,7 +270,7 @@ def get_account_balance(
         accounts = [
             AccountBalanceItem(
                 account_id=row["account_id"],
-                masked_account_number=mask_account_number(row["account_number"]),
+                masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
                 account_type=row["account_type"],
                 currency=row["currency"],
                 balance=_fmt_decimal(row["balance"]),
@@ -432,7 +446,7 @@ def get_recent_transactions(
             TransactionItem(
                 transaction_id=row["transaction_id"],
                 account_id=row["account_id"],
-                masked_account_number=mask_account_number(row["account_number"]),
+                masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
                 amount=_fmt_decimal(row["amount"]),
                 currency=row["currency"],
                 tx_type=row["tx_type"],
@@ -537,7 +551,7 @@ def check_transaction_status(
         return TransactionItem(
             transaction_id=row["transaction_id"],
             account_id=row["account_id"],
-            masked_account_number=mask_account_number(row["account_number"]),
+            masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
             amount=_fmt_decimal(row["amount"]),
             currency=row["currency"],
             tx_type=row["tx_type"],

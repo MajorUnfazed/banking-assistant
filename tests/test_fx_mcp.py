@@ -346,3 +346,61 @@ async def test_fx_identity_pair_does_not_misattribute_to_live_ecb(monkeypatch: p
     assert rate == Decimal("1.000000")
     assert is_stale is False
     assert "ECB" not in source and "Frankfurter" not in source and "Live" not in source
+
+
+@pytest.mark.asyncio
+async def test_fx_stale_observation_date_marks_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status = MagicMock()
+    fake_resp.json.return_value = {"base": "USD", "date": "2024-01-02", "rates": {"EUR": 0.91, "JPY": 150.5}}
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=fake_resp)
+
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        rate, _raw, ts, source, is_stale, _hit, warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert rate == Decimal("0.910000")
+        assert is_stale is True
+        assert source == fx_server.FX_LIVE_STALE_SOURCE
+        assert ts.strftime("%Y-%m-%d") == "2024-01-02"
+        assert warn is not None and "2024-01-02" in warn
+        assert ("USD", "EUR") not in fx_server._RATE_CACHE
+        assert fx_server._LIVE_TABLE_CACHE is None
+
+
+@pytest.mark.asyncio
+async def test_fx_partial_provider_missing_eur_uses_offline_stale_not_pegged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    today_iso = datetime.now(UTC).date().isoformat()
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status = MagicMock()
+    fake_resp.json.return_value = {"base": "USD", "date": today_iso, "rates": {"JPY": 150.5}}
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(return_value=fake_resp)
+
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _r_eur, _raw, _ts, src_eur, stale_eur, _hit, warn_eur = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert src_eur == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+        assert stale_eur is True
+        assert warn_eur is not None and "EUR" in warn_eur
+        assert ("USD", "EUR") not in fx_server._RATE_CACHE
+
+        _r_aed, _raw_a, _ts_a, src_aed, stale_aed, _hit_a, _warn_a = await fx_server._lookup_rate_with_meta(
+            "USD", "AED"
+        )
+        assert src_aed == fx_server.FX_PEGGED_REFERENCE_SOURCE
+        assert stale_aed is False

@@ -162,6 +162,10 @@ class Settings(BaseSettings):
             hashlib.sha256,
         ).hexdigest()
 
+    def get_fernet_key(self) -> str:
+        """Return the configured Fernet encryption key."""
+        return self.card_encryption_key
+
     def resolve_path(self, raw_path: str) -> Path:
         """Resolve a relative path against PROJECT_ROOT or return an absolute Path as-is."""
         path = Path(raw_path)

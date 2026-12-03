@@ -45,9 +45,11 @@ from rag.retriever import BankingRAGRetriever, get_cross_encoder
 from shared.config import settings
 from shared.fx_state import get_fx_runtime_flags, set_fx_runtime_flags
 from shared.security import (
+    RevocationPersistenceError,
     correlation_id_var,
     create_cif_token,
     get_logger,
+    mask_sensitive_text,
     revoke_token,
     verify_cif_token,
 )
@@ -69,7 +71,7 @@ def create_app(
     """Create and wire the Banking Assistant FastAPI app with RAG, FastMCP clients, and auth guards."""
     mcp_mgr = mcp_client or MCPClientManager()
     rag_retriever = retriever
-    login_failures: dict[str, deque[float]] = defaultdict(deque)
+    account_login_failures: dict[str, deque[float]] = defaultdict(deque)
     ip_login_failures: dict[str, deque[float]] = defaultdict(deque)
 
     @asynccontextmanager
@@ -150,7 +152,7 @@ def create_app(
             correlation_id_var.reset(token)
 
     _register_health_and_admin_routes(app)
-    _register_auth_routes(app, login_failures, ip_login_failures)
+    _register_auth_routes(app, account_login_failures, ip_login_failures)
     _register_chat_routes(app)
     return app
 
@@ -209,13 +211,13 @@ def _evict_stale_buckets(store: dict[str, deque[float]], now: float) -> None:
 
 
 def _check_login_rate_limit(
-    login_failures: dict[str, deque[float]],
+    account_login_failures: dict[str, deque[float]],
     ip_login_failures: dict[str, deque[float]],
     client_host: str,
-    bucket_key: str,
+    account_key: str,
 ) -> None:
     now = time.monotonic()
-    _evict_stale_buckets(login_failures, now)
+    _evict_stale_buckets(account_login_failures, now)
     _evict_stale_buckets(ip_login_failures, now)
 
     ip_attempts = ip_login_failures[client_host]
@@ -227,7 +229,7 @@ def _check_login_rate_limit(
             detail="Too many failed login attempts from this network. Please wait 60 seconds and try again.",
         )
 
-    attempts = login_failures[bucket_key]
+    attempts = account_login_failures[account_key]
     while attempts and (now - attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
         attempts.popleft()
     if len(attempts) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
@@ -291,7 +293,7 @@ def _register_health_and_admin_routes(app: FastAPI) -> None:
 
 def _register_auth_routes(
     app: FastAPI,
-    login_failures: dict[str, deque[float]],
+    account_login_failures: dict[str, deque[float]],
     ip_login_failures: dict[str, deque[float]],
 ) -> None:
     """Register login (PBKDF2 + rate-limited), profile, and token-revoking logout routes."""
@@ -301,29 +303,34 @@ def _register_auth_routes(
         started = time.perf_counter()
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         client_host = request.client.host if request.client else "local"
-        bucket_key = f"{client_host}:{(body.identifier or '').strip().lower()}"
-        _check_login_rate_limit(login_failures, ip_login_failures, client_host, bucket_key)
+        account_key = (body.identifier or "").strip().lower()
+        _check_login_rate_limit(account_login_failures, ip_login_failures, client_host, account_key)
 
         customer = await asyncio.to_thread(authenticate_customer, body.identifier or "", body.password)
         if customer is None:
             now_fail = time.monotonic()
-            login_failures[bucket_key].append(now_fail)
+            account_login_failures[account_key].append(now_fail)
             ip_login_failures[client_host].append(now_fail)
+            raw_id = (body.identifier or "").strip()
+            audit_cif = raw_id.upper() if re.fullmatch(r"CIF\d{5}", raw_id, re.IGNORECASE) else "ANONYMOUS"
+            masked_id = mask_sensitive_text(raw_id) if raw_id else ""
             log_audit_event(
                 correlation_id=cid,
-                cif_number=body.identifier,
+                cif_number=audit_cif,
                 event_type="auth_login_failed",
                 tools_called=[],
                 latency_ms=(time.perf_counter() - started) * 1000.0,
                 guardrail_flags=["INVALID_CREDENTIALS"],
-                payload={"identifier": body.identifier},
+                payload={"identifier": masked_id, "client_host": client_host},
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid CIF/email or password.",
             )
 
-        login_failures.pop(bucket_key, None)
+        account_login_failures.pop(account_key, None)
+        account_login_failures.pop(customer["cif_number"].lower(), None)
+        account_login_failures.pop(customer["email"].strip().lower(), None)
         cif = customer["cif_number"]
         token = create_cif_token(cif)
         accounts = get_customer_accounts(cif)
@@ -360,7 +367,14 @@ def _register_auth_routes(
     async def logout(request: Request, auth: tuple[str, str] = Depends(require_auth)) -> LogoutResponse:
         cif, token = auth
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
-        revoke_token(token)
+        try:
+            revoke_token(token)
+        except RevocationPersistenceError as exc:
+            logger.error("Logout revocation persistence failed for %s: %s", cif, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to persist session revocation; please retry.",
+            ) from exc
         log_audit_event(
             correlation_id=cid,
             cif_number=cif,

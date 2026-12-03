@@ -185,14 +185,34 @@ async def _handle_composite_balance_conversion(
         sections.append(format_account_error(bal_res, "account balance"))
     else:
         accts = bal_res.data.get("accounts") or []
+        requested_type: str | None = None
+        if "checking" in msg_lower or "current" in msg_lower:
+            requested_type = "CURRENT"
+        elif "nre" in msg_lower:
+            requested_type = "NRE_SAVINGS"
+        elif "fixed deposit" in msg_lower or re.search(r"\bfd\b", msg_lower):
+            requested_type = "FIXED_DEPOSIT"
+        elif "savings" in msg_lower:
+            requested_type = "SAVINGS"
+
+        explicit_acct_in_msg = bool(_ACCOUNT_ID_RE.search(msg))
         chosen = None
         if resolved_acct:
-            chosen = next((a for a in accts if a["account_id"].upper() == resolved_acct), None)
-        elif "checking" in msg_lower or "current" in msg_lower:
-            chosen = next((a for a in accts if a["account_type"] == "CURRENT"), None)
-        elif "savings" in msg_lower:
-            chosen = next((a for a in accts if "SAVINGS" in a["account_type"]), None)
-        chosen = chosen or (accts[0] if accts else None)
+            candidate = next((a for a in accts if a["account_id"].upper() == resolved_acct), None)
+            if candidate is not None and (
+                explicit_acct_in_msg
+                or requested_type is None
+                or candidate["account_type"] == requested_type
+                or (requested_type == "SAVINGS" and "SAVINGS" in candidate["account_type"])
+            ):
+                chosen = candidate
+        if chosen is None:
+            if requested_type == "SAVINGS":
+                chosen = next((a for a in accts if "SAVINGS" in a["account_type"]), None)
+            elif requested_type is not None:
+                chosen = next((a for a in accts if a["account_type"] == requested_type), None)
+        if chosen is None and resolved_acct is None and requested_type is None and accts:
+            chosen = accts[0]
 
         if chosen:
             sections.append(
@@ -222,6 +242,25 @@ async def _handle_composite_balance_conversion(
                 )
             else:
                 sections.append(f"**Currency Conversion:** Unavailable ({fx_res.error_code}).")
+        elif requested_type is not None:
+            type_label = "CURRENT (checking)" if requested_type == "CURRENT" else requested_type
+            if accts:
+                acct_lines = "\n".join(
+                    f"- `{a['account_id']}` ({a['account_type']}, {a['masked_account_number']}): "
+                    f"**{a['currency']} {a['balance']}** *(Status: {a['status']})*"
+                    for a in accts
+                )
+                sections.append(
+                    f"You do not have a **{type_label}** account on file under your profile, so I did not "
+                    f"run a currency conversion.\n\n**Your available accounts:**\n{acct_lines}\n\n"
+                    "Please let me know which of these accounts you would like converted."
+                )
+            else:
+                sections.append(
+                    f"You do not have a **{type_label}** account or any open accounts on file to convert."
+                )
+        else:
+            sections.append("No eligible accounts were found under your authenticated profile.")
 
     if any(kw in msg_lower for kw in _COMPANION_POLICY_KEYWORDS):
         comp_obsolete: list[dict[str, Any]] = []
