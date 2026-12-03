@@ -446,6 +446,7 @@ async def test_llm_loop_max_steps_synthesized_preserves_accumulated_tool_work() 
         assert "MAX_STEPS_SYNTHESIZED" in res.guardrail_flags
         assert res.llm_provider.endswith("+synthesized")
         assert "ACC-A1" in res.answer
+        assert "{" not in res.answer and "}" not in res.answer
     finally:
         await mcp_mgr.close()
 
@@ -645,5 +646,112 @@ async def test_llm_loop_mcp_validation_error_on_limit_prompt_not_clobbered_by_fo
         assert "HARD_ABSTENTION_ENFORCED" not in res.guardrail_flags
         assert res.abstained is False
         assert "50" in res.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_round6_post_rag_grounded_revision_and_partial_composite_and_worker_classification() -> None:
+    """Verify post-RAG 1-turn revision, non-abstained partial composite turns, and MCP error/worker guards."""
+    from backend.mcp_client import _classify_error_code, _PersistentServerWorker
+
+    # 1. Domain code checked before 'VALIDATION ERROR' fallback + UNKNOWN_TOOL + Pydantic spoof protection
+    assert _classify_error_code("INVALID_AMOUNT: validation error parsing decimal") == "INVALID_AMOUNT"
+    assert _classify_error_code("Unknown tool: non_existent") == "UNKNOWN_TOOL"
+    assert _classify_error_code('1 validation error for get_recent_transactions\nlimit\n  input_value="UNAUTHORIZED"') == "INVALID_PARAMS"
+
+    # Stopped worker guard
+    stopped_worker = _PersistentServerWorker(lambda: None, 1.0, "fx")  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="not running"):
+        await stopped_worker.request("list_tools")
+
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+
+        # 2. Post-RAG 1-turn grounded revision fixes hallucinated citation/number after search_banking_knowledge ran
+        step1_rag = _make_completion(
+            tool_calls=[
+                _make_tool_call("c_rag", "search_banking_knowledge", json.dumps({"query": "outgoing domestic wire fee"}))
+            ]
+        )
+        step2_bad = _make_completion(
+            content="The fee is $999.00 [POL-FAKE-999 | v9.0 | Invented | Effective 2099-01-01]."
+        )
+        step3_rev = _make_completion(
+            content=(
+                "The outgoing domestic wire transfer fee for Retail customers is $20.00 "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        seen_kwargs: list[dict[str, Any]] = []
+
+        async def _fake_rev(**kwargs: Any) -> Any:
+            seen_kwargs.append(kwargs)
+            return [step1_rag, step2_bad, step3_rev][len(seen_kwargs) - 1]
+
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=_fake_rev)
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            rev_res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire fee?",
+                history=[],
+                correlation_id="corr-r6-post-rag-rev",
+            )
+        assert len(seen_kwargs) == 3
+        assert "tools" not in seen_kwargs[2]
+        assert "GROUNDED_REVISION_APPLIED" in rev_res.guardrail_flags
+        assert rev_res.citation_verified is True
+        assert "$20.00" in rev_res.answer
+
+        # 3. Partial composite turn: Account balance succeeds + FX fails -> abstained MUST be False
+        from backend.mcp_client import MCPToolResult
+
+        outage_result = MCPToolResult(
+            ok=False,
+            tool_name="convert_currency",
+            server="fx",
+            data=None,
+            error_code="FX_SERVICE_UNAVAILABLE",
+            error_message="Simulated outage",
+            latency_ms=8.0,
+        )
+        p_step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call("c_bal", "get_account_balance", json.dumps({"account_id": "ACC-A1"})),
+                _make_tool_call("c_fx", "convert_currency", json.dumps({"amount": 5420.75, "from_currency": "USD", "to_currency": "EUR"})),
+            ]
+        )
+        p_step2 = _make_completion(
+            content=(
+                "Your Everyday Savings balance (ACC-A1) is $5,420.75. However, the live FX rate provider "
+                "is currently unavailable, so I cannot complete the EUR conversion right now."
+            )
+        )
+        partial_client = MagicMock()
+        partial_client.chat.completions.create = AsyncMock(side_effect=[p_step1, p_step2])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=partial_client),
+            patch.object(mcp_mgr, "call_fx_tool", new=AsyncMock(return_value=outage_result)),
+        ):
+            part_res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Check my ACC-A1 balance and convert it to EUR",
+                history=[],
+                correlation_id="corr-r6-partial",
+            )
+        assert part_res.abstained is False
+        assert part_res.citation_verified is True
+        assert "5,420.75" in part_res.answer
     finally:
         await mcp_mgr.close()

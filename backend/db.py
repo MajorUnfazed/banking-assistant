@@ -247,3 +247,24 @@ def list_chat_sessions(cif_number: str, db_path: Path | None = None) -> list[dic
         }
         for row in rows
     ]
+
+
+def get_last_chat_message_id(session_id: str, db_path: Path | None = None) -> int:
+    """Return the latest message row ID for a session (or 0 when empty)."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def delete_chat_messages_after(session_id: str, after_id: int, db_path: Path | None = None) -> int:
+    """Delete persisted messages for a session after a checkpoint ID (used for demo retry rollback)."""
+    with get_db_connection(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM chat_messages WHERE session_id = ? AND id > ?",
+            (session_id, after_id),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)

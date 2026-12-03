@@ -67,10 +67,24 @@ def format_abstained_answer(rag_res: RetrievalResult) -> str:
     )
 
 
+def _sanitize_validation_message(raw_msg: str | None) -> str:
+    """Strip Pydantic error internals and URLs from validation errors shown to users."""
+    if not raw_msg:
+        return "Please verify the provided input parameters."
+    cleaned = re.sub(r"\s*\[type=[^\]]+\]", "", raw_msg)
+    cleaned = re.sub(r"\s*For further information visit https?://\S+", "", cleaned)
+    parts = [ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().isdigit()]
+    if parts and "validation error" in parts[0].lower():
+        parts = parts[1:] or parts
+    summary = " — ".join(parts[:3]).strip()
+    return summary or "Please verify the provided input parameters."
+
+
 def format_account_error(res: MCPToolResult, subject: str) -> str:
     """Format Account MCP errors accurately without conflating crashes or invalid params with access denial."""
     if res.error_code == "INVALID_PARAMS":
-        return f"Invalid request parameters while checking {subject}: {res.error_message}"
+        safe_detail = _sanitize_validation_message(res.error_message)
+        return f"Invalid request parameters while checking {subject}: {safe_detail}"
     if res.error_code == "ACCOUNT_SERVICE_UNAVAILABLE":
         return (
             f"The Account service is temporarily unavailable while checking {subject}. "
@@ -238,6 +252,8 @@ async def _handle_fx_intent(
     citations: list[dict[str, Any]],
     tool_events: list[dict[str, Any]],
     flags: list[str],
+    customer_context: dict[str, Any] | None = None,
+    run_rag_fn: Callable[..., tuple[RetrievalResult, str]] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, list[str]] | None:
     """Route supported-currencies, explicit conversion, and FX pair rate queries."""
     if any(p in msg_lower for p in ("supported currenc", "which currencies", "list currencies", "available currencies")):
@@ -293,17 +309,30 @@ async def _handle_fx_intent(
             if d.get("is_stale") and d.get("warning")
             else ""
         )
-        return (
+        answer_text = (
             f"**Currency Conversion Result**\n"
             f"- Converted: **{d['original_amount']} {d['from_currency']} = {d['converted_amount']} {d['to_currency']}**\n"
             f"- Exchange Rate: `1 {d['from_currency']} = {d['rate']} {d['to_currency']}`\n"
             f"- Source: {d['source']}\n"
-            f"- Rate Timestamp (UTC): `{d['timestamp']}` (cache hit: `{d['cache_hit']}`){stale_banner}",
-            citations,
-            tool_events,
-            False,
-            flags,
+            f"- Rate Timestamp (UTC): `{d['timestamp']}` (cache hit: `{d['cache_hit']}`){stale_banner}"
         )
+        if run_rag_fn is not None and any(kw in msg_lower for kw in _COMPANION_POLICY_KEYWORDS):
+            comp_obsolete: list[dict[str, Any]] = []
+            rag_res, _ = await asyncio.to_thread(
+                run_rag_fn,
+                msg,
+                None,
+                citations,
+                tool_events,
+                flags,
+                customer_context=customer_context,
+                obsolete_citations_out=comp_obsolete,
+            )
+            if not rag_res.abstain:
+                answer_text += "\n\n" + _render_rag_sections(rag_res, max_chunks=3)
+            else:
+                answer_text += f"\n\n**Policy Inquiry:** {format_abstained_answer(rag_res)}"
+        return answer_text, citations, tool_events, False, flags
 
     rate_match = _RATE_RE.search(msg) or (
         _PAIR_ONLY_RE.search(msg)
@@ -347,16 +376,29 @@ async def _handle_fx_intent(
             if d.get("is_stale") and d.get("warning")
             else ""
         )
-        return (
+        answer_text = (
             f"**Exchange Rate ({d['base_currency']} -> {d['target_currency']})**\n"
             f"- Rate: `1 {d['base_currency']} = {d['rate']} {d['target_currency']}`\n"
             f"- Source: {d['source']}\n"
-            f"- Timestamp (UTC): `{d['timestamp']}` (cache hit: `{d['cache_hit']}`){stale_banner}",
-            citations,
-            tool_events,
-            False,
-            flags,
+            f"- Timestamp (UTC): `{d['timestamp']}` (cache hit: `{d['cache_hit']}`){stale_banner}"
         )
+        if run_rag_fn is not None and any(kw in msg_lower for kw in _COMPANION_POLICY_KEYWORDS):
+            comp_obsolete: list[dict[str, Any]] = []
+            rag_res, _ = await asyncio.to_thread(
+                run_rag_fn,
+                msg,
+                None,
+                citations,
+                tool_events,
+                flags,
+                customer_context=customer_context,
+                obsolete_citations_out=comp_obsolete,
+            )
+            if not rag_res.abstain:
+                answer_text += "\n\n" + _render_rag_sections(rag_res, max_chunks=3)
+            else:
+                answer_text += f"\n\n**Policy Inquiry:** {format_abstained_answer(rag_res)}"
+        return answer_text, citations, tool_events, False, flags
     return None
 
 
@@ -558,6 +600,8 @@ async def run_deterministic_fallback(
         citations=citations,
         tool_events=tool_events,
         flags=flags,
+        customer_context=customer_context,
+        run_rag_fn=run_rag_fn,
     )
     if fx_reply is not None:
         return fx_reply

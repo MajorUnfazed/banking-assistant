@@ -106,6 +106,7 @@ def _extract_error_text(result: Any) -> str:
 
 _WRAPPER_PREFIX_RE = re.compile(r"^Error\s+calling\s+tool\s+['\"][^'\"]+['\"]\s*:\s*", re.IGNORECASE)
 _ANCHORED_DOMAIN_CODES: tuple[tuple[str, str], ...] = (
+    ("UNKNOWN_TOOL", "UNKNOWN_TOOL"),
     ("INVALID_PARAMS", "INVALID_PARAMS"),
     ("INVALID_CURRENCY", "INVALID_CURRENCY"),
     ("UNSUPPORTED_CURRENCY", "INVALID_CURRENCY"),
@@ -118,11 +119,16 @@ _ANCHORED_DOMAIN_CODES: tuple[tuple[str, str], ...] = (
 
 
 def _classify_error_code(message: str) -> str:
-    """Classify MCP error text safely: check schema validation errors BEFORE prefix-anchored domain codes."""
+    """Classify MCP error text safely: check prefix-anchored domain codes BEFORE schema validation fallback."""
     stripped = (message or "").strip()
     upper = stripped.upper()
-    # Check schema/input validation errors first so user-supplied values echoed inside Pydantic errors
-    # (e.g. limit="UNAUTHORIZED") can NEVER spoof authorization or outage error codes
+    # Strip any FastMCP wrapper prefix ("Error calling tool '...': ") before prefix-matching domain codes
+    unwrapped = _WRAPPER_PREFIX_RE.sub("", stripped).strip().upper()
+    for candidate in (upper, unwrapped):
+        for prefix, code in _ANCHORED_DOMAIN_CODES:
+            if candidate == prefix or candidate.startswith(f"{prefix}:") or candidate.startswith(f"{prefix} "):
+                return code
+
     if (
         upper.startswith("INVALID_PARAMS")
         or "VALIDATION ERROR" in upper
@@ -131,13 +137,8 @@ def _classify_error_code(message: str) -> str:
         or "EXTRA_FORBIDDEN" in upper
     ):
         return "INVALID_PARAMS"
-
-    # Strip any FastMCP wrapper prefix ("Error calling tool '...': ") before prefix-matching domain codes
-    unwrapped = _WRAPPER_PREFIX_RE.sub("", stripped).strip().upper()
-    for candidate in (upper, unwrapped):
-        for prefix, code in _ANCHORED_DOMAIN_CODES:
-            if candidate == prefix or candidate.startswith(f"{prefix}:") or candidate.startswith(f"{prefix} "):
-                return code
+    if "UNKNOWN TOOL" in upper or "UNKNOWN TOOL" in unwrapped:
+        return "UNKNOWN_TOOL"
     return "MCP_TOOL_ERROR"
 
 
@@ -195,7 +196,8 @@ class _PersistentServerWorker:
             if stack is not None:
                 s, stack = stack, None
                 try:
-                    await s.aclose()
+                    async with asyncio.timeout(min(self._timeout, 3.0)):
+                        await s.aclose()
                 except Exception as exc:
                     logger.warning("Error closing MCP server '%s': %s", self._server, exc)
 
@@ -260,6 +262,8 @@ class _PersistentServerWorker:
             await _close()
 
     async def request(self, op: str, *args: Any) -> Any:
+        if self._task is None or self._task.done():
+            raise RuntimeError(f"MCP worker '{self._server}' is not running.")
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         await self._queue.put((op, args, fut))
         return await fut

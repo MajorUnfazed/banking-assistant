@@ -14,10 +14,12 @@ _BANKING_HEAD_NOUNS: frozenset[str] = frozenset(
     {
         "account", "accounts", "card", "cards", "loan", "loans", "deposit", "deposits",
         "insurance", "mortgage", "mortgages", "check", "checks", "cheque", "cheques",
-        "checking", "savings", "transfer", "transfers", "wire", "wires", "credit", "debit",
-        "trading", "brokerage", "investment", "investments", "fund", "funds", "order",
-        "orders", "equity", "wallet", "banking", "financing", "refinancing", "overdraft",
-        "overdrafts", "custody", "plan", "plans", "lease", "leasing",
+        "checking", "savings", "cd", "cds", "fd", "fds", "transfer", "transfers",
+        "wire", "wires", "credit", "debit", "trading", "brokerage", "investment",
+        "investments", "fund", "funds", "order", "orders", "equity", "wallet",
+        "banking", "financing", "refinancing", "overdraft", "overdrafts", "custody",
+        "plan", "plans", "lease", "leasing", "stock", "stocks", "staking", "options",
+        "futures", "etf", "etfs", "bonds",
     }
 )
 _ATTRIBUTE_HEAD_NOUNS: frozenset[str] = frozenset(
@@ -26,7 +28,7 @@ _ATTRIBUTE_HEAD_NOUNS: frozenset[str] = frozenset(
 _GENERIC_MODIFIERS: frozenset[str] = STOPWORDS | frozenset(
     {
         "all", "any", "some", "each", "every", "other", "another", "no", "new", "old",
-        "active", "previous", "past", "future", "upcoming", "latest", "scheduled",
+        "active", "previous", "past", "future", "upcoming", "next", "latest", "scheduled",
         "standard", "basic", "regular", "normal", "general", "everyday", "bank",
         "monthly", "daily", "annual", "yearly", "total", "minimum", "maximum", "min",
         "max", "average", "high", "low", "lower", "higher", "best", "good", "better",
@@ -75,8 +77,13 @@ _FEATURE_INQUIRY_RE = re.compile(
 )
 _LOCATION_PREPOSITIONS: frozenset[str] = frozenset({"to", "in", "from", "across", "visiting", "outside", "while"})
 _INTERNATIONAL_CORPUS_HINTS: frozenset[str] = frozenset(
-    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc"}
+    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc", "wire", "swift"}
 )
+_RELATIONSHIP_MARKERS: frozenset[str] = frozenset(
+    {"wife", "husband", "spouse", "partner", "son", "daughter", "mother", "father", "friend", "named", "called"}
+)
+_HOLIDAY_HINTS: frozenset[str] = frozenset({"holiday", "holidays", "branch", "hours", "closed"})
+_UNGROUNDED_ACTION_NOUNS: frozenset[str] = frozenset({"stocks", "stock", "staking", "options", "futures", "etf", "etfs"})
 _DISPUTE_QUERY_HINTS: frozenset[str] = frozenset(
     {"dispute", "disputed", "chargeback", "unauthorized", "fraudulent", "unrecognized", "fraud", "scam"}
 )
@@ -134,7 +141,13 @@ def check_corpus_entity_grounding(
         if top_chunks
         else (corpus_chunk_texts or [])
     )
-    cleaned_chunks = [re.sub(r"\bbusiness\s+days?\b", "", txt.lower()) for txt in raw_texts]
+    cleaned_chunks = []
+    for txt in raw_texts:
+        cleaned = re.sub(r"\bbusiness\s+(?:days?|hours?)\b", "", txt.lower())
+        # Strip explicit negative eligibility statements so "not eligible for business checking" cannot ground OOC business products
+        cleaned = re.sub(r"(?i)\bnot\s+eligible\s+for\s+[^.\n;]+", "", cleaned)
+        cleaned = re.sub(r"(?i)\b(?:does|do)\s+not\s+(?:offer|support|allow|provide)\s+[^.\n;]+", "", cleaned)
+        cleaned_chunks.append(cleaned)
     segment_tokens = corpus_segments or {"retail", "premier", "wealth", "senior", "nri", "corporate", "salary"}
 
     def _in_vocab(word: str) -> bool:
@@ -148,8 +161,10 @@ def check_corpus_entity_grounding(
 
     top_chunk_words = set(_WORD_RE.findall(cleaned_chunks[0])) if cleaned_chunks else set()
     top_supports_international = bool(top_chunk_words & _INTERNATIONAL_CORPUS_HINTS)
+    top_supports_holidays = bool(top_chunk_words & _HOLIDAY_HINTS)
     top_supports_dispute = bool(top_chunk_words & _DISPUTE_CORPUS_HINTS)
     top_ce = top_chunks[0].rerank_score if top_chunks else None
+    top_dense = top_chunks[0].dense_score if top_chunks else 0.0
     top_prod_tokens = (
         set(_WORD_RE.findall(str(top_chunks[0].product_name).lower()))
         | {stem_token(w) for w in _WORD_RE.findall(str(top_chunks[0].product_name).lower())}
@@ -159,7 +174,21 @@ def check_corpus_entity_grounding(
 
     cleaned_query = re.sub(r"'s\b", "", query)
     q_words = [w.lower() for w in _WORD_RE.findall(cleaned_query)]
-    is_dispute_query = bool(set(q_words) & _DISPUTE_QUERY_HINTS) and top_supports_dispute and (
+    q_word_set = set(q_words)
+    # Debit cards do not have a revolving credit APR
+    if "debit" in q_word_set and "credit" not in q_word_set and "apr" in q_word_set:
+        if not any("apr" in set(_WORD_RE.findall(c)) for c in cleaned_chunks[:2]):
+            return "debit card APR"
+    is_deposit_insurance_query = (
+        bool({"insurance", "insured", "fdic"} & q_word_set)
+        and ("insurance" in top_prod_tokens or "deposit" in top_prod_tokens)
+        and (top_ce is None or top_ce >= 2.0)
+    )
+    if not is_deposit_insurance_query:
+        for act in sorted(_UNGROUNDED_ACTION_NOUNS):
+            if act in q_word_set and act not in effective_vocab and stem_token(act) not in effective_vocab:
+                return act
+    is_dispute_query = bool(q_word_set & _DISPUTE_QUERY_HINTS) and top_supports_dispute and (
         top_ce is None or top_ce >= -1.0
     )
 
@@ -206,29 +235,32 @@ def check_corpus_entity_grounding(
                             return True
         return False
 
-    # 1. Check `<modifier> <banking_head_noun>` product phrases
-    for idx in range(1, len(q_words)):
-        head = q_words[idx]
-        mod = q_words[idx - 1]
-        if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
-            continue
-        if head in _ATTRIBUTE_HEAD_NOUNS:
-            # Skip example merchant names in transaction dispute queries ("dispute a fraudulent Netflix charge")
-            if is_dispute_query and head in _DISPUTE_MERCHANT_FOLLOWERS:
+    # 1. Check `<modifier> <banking_head_noun>` product phrases within contiguous comma/clause boundaries
+    clauses = re.split(r"[,;?!.]+", cleaned_query)
+    for clause in clauses:
+        clause_words = [w.lower() for w in _WORD_RE.findall(clause)]
+        for idx in range(1, len(clause_words)):
+            head = clause_words[idx]
+            mod = clause_words[idx - 1]
+            if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
                 continue
-            if not _in_vocab(mod):
+            if head in _ATTRIBUTE_HEAD_NOUNS:
+                # Skip example merchant names in transaction dispute queries ("dispute a fraudulent Netflix charge")
+                if is_dispute_query and head in _DISPUTE_MERCHANT_FOLLOWERS:
+                    continue
+                if not _in_vocab(mod):
+                    return f"{mod} {head}"
+                continue
+            if head not in _BANKING_HEAD_NOUNS:
+                continue
+            if mod == "business" and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"day", "days"}:
+                continue
+            # For compound heads like "replacement debit card" or "travel credit card", allow grounding on "card" too
+            extra_heads: tuple[str, ...] = ()
+            if head in {"debit", "credit"} and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"card", "cards"}:
+                extra_heads = (clause_words[idx + 1],)
+            if not _pair_grounded(mod, head, extra_heads=extra_heads):
                 return f"{mod} {head}"
-            continue
-        if head not in _BANKING_HEAD_NOUNS:
-            continue
-        if mod == "business" and idx + 1 < len(q_words) and q_words[idx + 1] in {"day", "days"}:
-            continue
-        # For compound heads like "replacement debit card" or "travel credit card", allow grounding on "card" too
-        extra_heads: tuple[str, ...] = ()
-        if head in {"debit", "credit"} and idx + 1 < len(q_words) and q_words[idx + 1] in {"card", "cards"}:
-            extra_heads = (q_words[idx + 1],)
-        if not _pair_grounded(mod, head, extra_heads=extra_heads):
-            return f"{mod} {head}"
 
     # 2. Check unindexed external proper nouns & ALL-CAPS acronyms (zero hardcoded competitor lists)
     sentences = re.split(r"[.!?]+\s+", query.strip())
@@ -244,16 +276,37 @@ def check_corpus_entity_grounding(
             if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
                 continue
             prev_word = raw_tokens[pos - 1].lower() if pos > 0 else ""
-            next_word = raw_tokens[pos + 1].lower() if pos + 1 < len(raw_tokens) else ""
-            # Preserve travel/abroad destination queries ("travelling to France", "debit card in Japan")
-            if (
-                (prev_word in _LOCATION_PREPOSITIONS or next_word in {"citizen", "citizens", "resident", "residents"})
-                and top_supports_international
-                and (top_ce is None or top_ce >= -2.5)
+            # Skip family/relationship references ("My wife Sarah", "my spouse Alex")
+            if prev_word in _RELATIONSHIP_MARKERS:
+                continue
+            # Skip holiday names when retrieved docs explicitly cover holiday hours
+            if top_supports_holidays and (
+                low in _HOLIDAY_HINTS
+                or (
+                    prev_word in {"on", "during", "for"}
+                    and bool({"open", "closed", "hours", "branch", "branches", "holiday", "holidays"} & q_word_set)
+                )
             ):
                 continue
-            # Preserve example merchant names inside unauthorized/fraudulent charge dispute queries ("Netflix charge", "Amazon purchase")
-            if is_dispute_query and next_word in _DISPUTE_MERCHANT_FOLLOWERS:
+            # Preserve travel/abroad destination queries ("travelling to France", "in Japan, France, or Singapore")
+            in_loc_context = prev_word in _LOCATION_PREPOSITIONS or (
+                (prev_word in {"or", "and"} or re.search(rf",\s*{re.escape(tok)}\b", sent) is not None)
+                and any(
+                    pos - off >= 0 and raw_tokens[pos - off].lower() in _LOCATION_PREPOSITIONS
+                    for off in range(2, 5)
+                )
+            )
+            if (
+                in_loc_context
+                and top_supports_international
+                and (top_ce is None or top_ce >= -2.5 or top_dense >= 0.42)
+            ):
+                continue
+            # Preserve example merchant names inside unauthorized/fraudulent charge dispute queries ("Uber Eats charge", "Netflix charge")
+            if is_dispute_query and any(
+                pos + off < len(raw_tokens) and raw_tokens[pos + off].lower() in _DISPUTE_MERCHANT_FOLLOWERS
+                for off in range(1, 4)
+            ):
                 continue
             is_all_caps_acronym = tok.isupper() and len(tok) >= 2 and tok.isalpha()
             is_mid_sentence_proper = pos > 0 and tok[0].isupper() and any(ch.islower() for ch in tok[1:])
@@ -327,7 +380,25 @@ def detect_active_numeric_conflicts(
     q_terms = set(tokenize_text(query, expand_synonyms=False))
     q_specific = q_terms - _CONFLICT_GENERIC_TOKENS
 
-    # Pass 1: Same product_name across >=2 distinct ACTIVE documents (all pairs, unit-separated)
+    tier_words = {"classic", "gold", "platinum", "premier", "retail", "senior", "nri", "salary"}
+    conflict_generic_tokens = frozenset({
+        "horizon", "bank", "sandbox", "policy", "document", "section", "active", "effective",
+        "account", "accounts", "card", "cards", "tier", "tiers", "standard", "basic",
+        "per", "up", "to", "for", "of", "the", "a", "an", "and", "or",
+        "is", "are", "be", "in", "on", "at", "by", "from", "with",
+        "usd", "aed", "eur", "gbp", "percent",
+    })
+
+    def _comparable_values(vals: set[Decimal]) -> set[Decimal]:
+        non_zero = {v for v in vals if v != Decimal("0")}
+        return non_zero if non_zero else vals
+
+    def _topics_match(topic_a: frozenset[str], topic_b: frozenset[str]) -> bool:
+        if not topic_a or not topic_b:
+            return False
+        return topic_a == topic_b or len(topic_a & topic_b) >= 2
+
+    # Pass 1: Same product_name across >=2 distinct ACTIVE documents (all pairs, topic- & unit-separated)
     by_product: dict[str, list[Any]] = {}
     for chunk in chunks:
         if chunk.validity_status == "ACTIVE" and chunk.score >= 0.48:
@@ -336,40 +407,50 @@ def detect_active_numeric_conflicts(
     for _prod, prod_chunks in by_product.items():
         if len({c.document_id for c in prod_chunks}) < 2:
             continue
-        metric_by_doc_unit: dict[tuple[str, Literal["$", "%"]], set[Decimal]] = {}
+        metric_by_doc_topic_unit: dict[tuple[str, frozenset[str], Literal["$", "%"]], set[Decimal]] = {}
         for chunk in prod_chunks:
+            header_terms = set(tokenize_text(f"{chunk.product_name} {chunk.section}", expand_synonyms=False))
             for line in chunk.text.splitlines():
-                line_terms = set(tokenize_text(line, expand_synonyms=False))
-                if not (line_terms & q_terms):
-                    continue
-                vals = _MONETARY_OR_RATE_RE.findall(line)
-                if len(vals) == 1:
-                    parsed = _parse_normalized_metric(vals[0])
-                    if parsed is not None:
-                        unit, dec_val = parsed
-                        metric_by_doc_unit.setdefault((chunk.document_id, unit), set()).add(dec_val)
+                for clause in re.split(r"(?<=[.;])\s+", line):
+                    line_terms = set(tokenize_text(clause, expand_synonyms=False))
+                    if not (line_terms & q_terms):
+                        continue
+                    vals = _MONETARY_OR_RATE_RE.findall(clause)
+                    if not vals:
+                        continue
+                    line_topic = frozenset((line_terms - conflict_generic_tokens) - tier_words)
+                    if not line_topic:
+                        line_topic = frozenset((header_terms - conflict_generic_tokens) - tier_words)
+                    for raw_v in vals:
+                        parsed = _parse_normalized_metric(raw_v)
+                        if parsed is not None:
+                            unit, dec_val = parsed
+                            metric_by_doc_topic_unit.setdefault(
+                                (chunk.document_id, line_topic, unit), set()
+                            ).add(dec_val)
 
-        items = list(metric_by_doc_unit.items())
+        items = list(metric_by_doc_topic_unit.items())
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
-                (doc_a, unit_a), vals_a = items[i]
-                (doc_b, unit_b), vals_b = items[j]
+                (doc_a, topic_a, unit_a), vals_a = items[i]
+                (doc_b, topic_b, unit_b), vals_b = items[j]
                 if doc_a == doc_b or unit_a != unit_b:
                     continue
-                if vals_a and vals_b and vals_a.isdisjoint(vals_b):
+                if _topics_match(topic_a, topic_b) and _comparable_values(vals_a).isdisjoint(
+                    _comparable_values(vals_b)
+                ):
                     doc_list = ", ".join(sorted([doc_a, doc_b]))
                     return (
                         True,
                         f"Active documents ({doc_list}) report conflicting figures for this policy topic.",
                     )
 
-    # Pass 2: Cross-document same-product-family metric conflict scoped by (tier, unit)
+    # Pass 2: Cross-document same-product-family metric conflict scoped by (tier, line_topic, unit)
     generic_prod_words = {
         "horizon", "sandbox", "bank", "everyday", "premier", "rewards", "account", "accounts",
         "loan", "loans", "card", "cards", "policy", "guide", "brochure", "handbook", "scheme",
         "credit", "tier", "tiers", "special", "standard", "banking", "customer", "retail",
     }
-    tier_words = {"classic", "gold", "platinum", "premier", "retail", "senior", "nri", "salary"}
     if len(q_specific) >= 2:
         by_category: dict[str, list[Any]] = {}
         for chunk in chunks:
@@ -379,8 +460,9 @@ def detect_active_numeric_conflicts(
         for _cat, cat_chunks in by_category.items():
             if len({c.document_id for c in cat_chunks}) < 2:
                 continue
-            metric_by_doc_tier_unit: dict[
-                tuple[str, frozenset[str], Literal["$", "%"]], tuple[set[str], set[Decimal]]
+            metric_by_doc_tier_topic_unit: dict[
+                tuple[str, frozenset[str], frozenset[str], Literal["$", "%"]],
+                tuple[set[str], set[Decimal]],
             ] = {}
             for chunk in cat_chunks:
                 prod_family = {
@@ -388,30 +470,41 @@ def detect_active_numeric_conflicts(
                     for w in _WORD_RE.findall(chunk.product_name.lower())
                     if w not in generic_prod_words and len(w) > 2
                 }
+                section_terms = set(tokenize_text(chunk.section, expand_synonyms=False))
                 header_terms = set(tokenize_text(f"{chunk.product_name} {chunk.section}", expand_synonyms=False))
-                header_tiers = frozenset(header_terms & tier_words)
+                header_tiers = frozenset(section_terms & tier_words) or frozenset(header_terms & tier_words)
                 for line in chunk.text.splitlines():
-                    line_terms = set(tokenize_text(line, expand_synonyms=False))
-                    matched_specific = (line_terms | header_terms) & q_specific
-                    if len(matched_specific) >= 2 and (line_terms & q_specific):
-                        vals = _MONETARY_OR_RATE_RE.findall(line)
-                        if len(vals) == 1:
-                            parsed = _parse_normalized_metric(vals[0])
-                            if parsed is not None:
-                                unit, dec_val = parsed
-                                line_tiers = frozenset(line_terms & tier_words) or header_tiers
-                                key = (chunk.document_id, line_tiers, unit)
-                                entry = metric_by_doc_tier_unit.setdefault(key, (prod_family, set()))
-                                entry[1].add(dec_val)
+                    for clause in re.split(r"(?<=[.;])\s+", line):
+                        line_terms = set(tokenize_text(clause, expand_synonyms=False))
+                        matched_specific = (line_terms | header_terms) & q_specific
+                        if len(matched_specific) >= 2 and (line_terms & q_specific):
+                            vals = _MONETARY_OR_RATE_RE.findall(clause)
+                            if not vals:
+                                continue
+                            line_tiers = frozenset(line_terms & tier_words) or header_tiers
+                            line_topic = frozenset((line_terms - conflict_generic_tokens) - tier_words)
+                            if not line_topic:
+                                line_topic = frozenset((header_terms - conflict_generic_tokens) - tier_words)
+                            for raw_v in vals:
+                                parsed = _parse_normalized_metric(raw_v)
+                                if parsed is not None:
+                                    unit, dec_val = parsed
+                                    key = (chunk.document_id, line_tiers, line_topic, unit)
+                                    entry = metric_by_doc_tier_topic_unit.setdefault(key, (prod_family, set()))
+                                    entry[1].add(dec_val)
 
-            items2 = list(metric_by_doc_tier_unit.items())
+            items2 = list(metric_by_doc_tier_topic_unit.items())
             for i in range(len(items2)):
                 for j in range(i + 1, len(items2)):
-                    (doc_a, tiers_a, unit_a), (fam_a, vals_a) = items2[i]
-                    (doc_b, tiers_b, unit_b), (fam_b, vals_b) = items2[j]
+                    (doc_a, tiers_a, topic_a, unit_a), (fam_a, vals_a) = items2[i]
+                    (doc_b, tiers_b, topic_b, unit_b), (fam_b, vals_b) = items2[j]
                     if doc_a == doc_b or tiers_a != tiers_b or unit_a != unit_b:
                         continue
-                    if (fam_a & fam_b) and vals_a and vals_b and vals_a.isdisjoint(vals_b):
+                    if (
+                        (fam_a & fam_b)
+                        and _topics_match(topic_a, topic_b)
+                        and _comparable_values(vals_a).isdisjoint(_comparable_values(vals_b))
+                    ):
                         doc_list = ", ".join(sorted([doc_a, doc_b]))
                         return (
                             True,

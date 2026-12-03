@@ -93,6 +93,60 @@ class OrchestratorResponse:
     citation_verified: bool = True
 
 
+@dataclass
+class _ToolCallOutcome:
+    tool_call_id: str
+    tool_payload: str
+    rag_result: RetrievalResult | None
+    mcp_result: MCPToolResult | None
+    active_citations: list[dict[str, Any]]
+    obsolete_citations: list[dict[str, Any]]
+    evidence_texts: list[str]
+    tool_events: list[dict[str, Any]]
+    flags: list[str]
+    used_category_filter: bool
+
+
+def _format_mcp_summary(tool_name: str, data: dict[str, Any] | list[Any] | None) -> str:
+    """Format an MCP tool result concisely without exposing raw JSON syntax in user summaries."""
+    if isinstance(data, dict):
+        if tool_name == "get_account_balance" and isinstance(data.get("accounts"), list):
+            acct_strs = [
+                f"{a.get('account_id', '')} ({a.get('account_type', '')}, {a.get('status', '')}): "
+                f"{a.get('currency', '')} {a.get('balance', '')}"
+                for a in data["accounts"][:5]
+            ]
+            return f"Account balance — {'; '.join(acct_strs)}"
+        if tool_name == "get_recent_transactions" and isinstance(data.get("transactions"), list):
+            tx_strs = [
+                f"{t.get('transaction_id', '')} ({t.get('merchant', '')}, {t.get('amount', '')} "
+                f"{t.get('currency', '')}, {t.get('status', '')})"
+                for t in data["transactions"][:5]
+            ]
+            return f"Recent transactions — {'; '.join(tx_strs)}" if tx_strs else "Recent transactions — none found"
+        if tool_name == "get_customer_cards" and isinstance(data.get("cards"), list):
+            card_strs = [
+                f"{c.get('card_id', '')} ({c.get('card_tier', '')} {c.get('card_type', '')}, {c.get('status', '')})"
+                for c in data["cards"][:5]
+            ]
+            return f"Customer cards — {'; '.join(card_strs)}" if card_strs else "Customer cards — none found"
+        if tool_name == "list_supported_currencies" and isinstance(data.get("currencies"), list):
+            codes = ", ".join(str(c.get("code", "")) for c in data["currencies"][:12])
+            return f"Supported currencies — {codes}"
+
+        parts: list[str] = []
+        for k, v in data.items():
+            if isinstance(v, (dict, list)):
+                if isinstance(v, list):
+                    parts.append(f"{k.replace('_', ' ')}: {len(v)} item(s)")
+            elif v is not None and v != "":
+                parts.append(f"{k.replace('_', ' ')}: {v}")
+        return f"{tool_name.replace('_', ' ')} — " + ", ".join(parts[:8]) if parts else tool_name
+    if isinstance(data, list):
+        return f"{tool_name.replace('_', ' ')} — {len(data)} record(s) retrieved"
+    return f"{tool_name.replace('_', ' ')} completed"
+
+
 def _has_real_llm_key() -> bool:
     key = (settings.llm_api_key or "").strip()
     if not key or key.startswith("your-") or "replace-with" in key.lower():
@@ -503,8 +557,10 @@ class BankingOrchestrator:
     def _build_hard_abstention_response(
         self,
         *,
-        last_abstained_rag: RetrievalResult,
+        last_abstained_rag: RetrievalResult | None,
         had_fx_unavailable: bool,
+        had_account_denied: bool = False,
+        had_mcp_error: bool = False,
         obsolete_citations: list[dict[str, Any]],
         tool_events: list[dict[str, Any]],
         flags: list[str],
@@ -526,10 +582,40 @@ class BankingOrchestrator:
                 llm_provider=provider_used,
                 citation_verified=True,
             )
-        flags.append("HARD_ABSTENTION_ENFORCED")
+        if last_abstained_rag is not None and not had_account_denied:
+            flags.append("HARD_ABSTENTION_ENFORCED")
+            return OrchestratorResponse(
+                answer=format_abstained_answer(last_abstained_rag),
+                citations=self._dedupe_citations(obsolete_citations),
+                tool_events=tool_events,
+                abstained=True,
+                guardrail_flags=flags,
+                llm_provider=provider_used,
+                citation_verified=True,
+            )
+        if had_account_denied:
+            flags.append("ACCESS_DENIED_ABSTENTION_ENFORCED")
+            return OrchestratorResponse(
+                answer=(
+                    "I could not find or access the requested account, card, or transaction under your "
+                    "authenticated profile (ACCESS_DENIED_OR_NOT_FOUND). For security, I can only access "
+                    "records belonging to your signed-in customer session."
+                ),
+                citations=[],
+                tool_events=tool_events,
+                abstained=True,
+                guardrail_flags=flags,
+                llm_provider=provider_used,
+                citation_verified=True,
+            )
+        flags.append("MCP_ERROR_ABSTENTION_ENFORCED")
         return OrchestratorResponse(
-            answer=format_abstained_answer(last_abstained_rag),
-            citations=self._dedupe_citations(obsolete_citations),
+            answer=(
+                "I could not retrieve verified data from the banking tools for that request"
+                + (" due to a temporary tool error." if had_mcp_error else ".")
+                + " Please verify your parameters or try again shortly."
+            ),
+            citations=[],
             tool_events=tool_events,
             abstained=True,
             guardrail_flags=flags,
@@ -545,18 +631,7 @@ class BankingOrchestrator:
         cif_number: str,
         correlation_id: str,
         customer_context: dict[str, Any] | None,
-    ) -> tuple[
-        str,
-        str,
-        RetrievalResult | None,
-        MCPToolResult | None,
-        list[dict[str, Any]],
-        list[dict[str, Any]],
-        list[str],
-        list[dict[str, Any]],
-        list[str],
-        bool,
-    ]:
+    ) -> _ToolCallOutcome:
         fn_name = tc.function.name
         raw_args = tc.function.arguments or "{}"
         local_active: list[dict[str, Any]] = []
@@ -586,7 +661,18 @@ class BankingOrchestrator:
                     "summary": "INVALID_JSON_ARGUMENTS",
                 }
             )
-            return tc.id, err_payload, None, None, local_active, local_obsolete, local_evidence, local_events, local_flags, False
+            return _ToolCallOutcome(
+                tool_call_id=tc.id,
+                tool_payload=err_payload,
+                rag_result=None,
+                mcp_result=None,
+                active_citations=local_active,
+                obsolete_citations=local_obsolete,
+                evidence_texts=local_evidence,
+                tool_events=local_events,
+                flags=local_flags,
+                used_category_filter=False,
+            )
 
         if fn_name == "search_banking_knowledge":
             cat_arg = fn_args.get("category")
@@ -603,21 +689,32 @@ class BankingOrchestrator:
                 obsolete_citations_out=local_obsolete,
                 evidence_texts_out=local_evidence,
             )
-            return (
-                tc.id,
-                payload,
-                rag_res,
-                None,
-                local_active,
-                local_obsolete,
-                local_evidence,
-                local_events,
-                local_flags,
-                bool(cat_arg),
+            return _ToolCallOutcome(
+                tool_call_id=tc.id,
+                tool_payload=payload,
+                rag_result=rag_res,
+                mcp_result=None,
+                active_citations=local_active,
+                obsolete_citations=local_obsolete,
+                evidence_texts=local_evidence,
+                tool_events=local_events,
+                flags=local_flags,
+                used_category_filter=bool(cat_arg),
             )
 
         mcp_res, payload = await self._run_mcp_tool(fn_name, fn_args, cif_number, correlation_id, local_events)
-        return tc.id, payload, None, mcp_res, local_active, local_obsolete, local_evidence, local_events, local_flags, False
+        return _ToolCallOutcome(
+            tool_call_id=tc.id,
+            tool_payload=payload,
+            rag_result=None,
+            mcp_result=mcp_res,
+            active_citations=local_active,
+            obsolete_citations=local_obsolete,
+            evidence_texts=local_evidence,
+            tool_events=local_events,
+            flags=local_flags,
+            used_category_filter=False,
+        )
 
     async def _finalize_llm_answer(
         self,
@@ -637,9 +734,11 @@ class BankingOrchestrator:
         had_non_rag_success: bool,
         had_mcp_tool_call: bool,
         had_fx_unavailable: bool,
+        had_account_denied: bool,
+        had_mcp_error: bool,
         provider_used: str,
     ) -> OrchestratorResponse:
-        """Verify inline citations, enforce skip-RAG grounded revision, and build the final OrchestratorResponse."""
+        """Verify inline citations, enforce skip-RAG & post-RAG grounded revision, and build OrchestratorResponse."""
         forced_rag_payload: str | None = None
         if (
             not had_active_rag
@@ -666,26 +765,45 @@ class BankingOrchestrator:
             else:
                 had_active_rag = True
 
-        rag_abstained = bool(last_abstained_rag is not None and not had_active_rag and not had_non_rag_success)
+        rag_abstained = bool(
+            last_abstained_rag is not None
+            and not had_active_rag
+            and not had_non_rag_success
+            and not had_account_denied
+            and not had_mcp_error
+        )
         if rag_abstained and last_abstained_rag is not None:
             return self._build_hard_abstention_response(
                 last_abstained_rag=last_abstained_rag,
                 had_fx_unavailable=had_fx_unavailable,
+                had_account_denied=had_account_denied,
+                had_mcp_error=had_mcp_error,
                 obsolete_citations=obsolete_citations,
                 tool_events=tool_events,
                 flags=flags,
                 provider_used=provider_used,
             )
 
+        has_partial_success = bool(
+            (had_fx_unavailable or had_mcp_error or had_account_denied or last_abstained_rag is not None)
+            and (had_non_rag_success or had_active_rag)
+        )
         fx_outage_abstain = bool(had_fx_unavailable and not had_non_rag_success and not had_active_rag)
         cit_check = verify_citations(
             content,
             active_citations,
             abstained=fx_outage_abstain,
             tool_output_texts=evidence_texts,
+            has_partial_success=has_partial_success,
         )
-        has_verified_inline = bool(cit_check.verified_doc_ids and not cit_check.hallucinated_doc_ids and not cit_check.citations_repaired)
-        voluntary_abstain = detect_voluntary_abstention(content, has_verified_citations=has_verified_inline)
+        has_verified_inline = bool(
+            cit_check.verified_doc_ids and not cit_check.hallucinated_doc_ids and not cit_check.citations_repaired
+        )
+        voluntary_abstain = detect_voluntary_abstention(
+            content,
+            has_verified_citations=has_verified_inline,
+            has_partial_success=has_partial_success,
+        )
         abstained = bool(voluntary_abstain or fx_outage_abstain)
         if voluntary_abstain and not fx_outage_abstain:
             cit_check = verify_citations(
@@ -693,28 +811,33 @@ class BankingOrchestrator:
                 active_citations,
                 abstained=True,
                 tool_output_texts=evidence_texts,
+                has_partial_success=has_partial_success,
             )
 
-        # If skip-RAG forced verification caught hallucinated citations or ungrounded numbers,
+        # If skip-RAG OR post-RAG verification caught hallucinated citations or ungrounded numbers,
         # give the LLM ONE grounded revision turn with verified XML sources (omitting `tools`/`tool_choice`)
-        if (
-            forced_rag_payload is not None
-            and not abstained
+        needs_grounded_revision = (
+            not abstained
             and (cit_check.hallucinated_doc_ids or cit_check.unverified_claims)
+            and (forced_rag_payload is not None or had_active_rag or had_non_rag_success)
             and step < _MAX_LLM_TOOL_STEPS - 1
-        ):
-            messages.append({"role": "assistant", "content": content})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "VERIFICATION NOTICE: Your previous draft skipped knowledge retrieval and "
-                        "contained unverified citations or numeric figures. Rewrite your answer "
-                        "strictly using ONLY the verified Horizon Sandbox Bank documents below "
-                        "with exact inline citations:\n\n" + forced_rag_payload
-                    ),
-                }
+        )
+        if needs_grounded_revision:
+            revision_prompt = (
+                "VERIFICATION NOTICE: Your previous draft skipped knowledge retrieval and "
+                "contained unverified citations or numeric figures. Rewrite your answer "
+                "strictly using ONLY the verified Horizon Sandbox Bank documents below "
+                "with exact inline citations:\n\n" + forced_rag_payload
+                if forced_rag_payload is not None
+                else (
+                    "VERIFICATION NOTICE: Your previous draft contained unverified citations "
+                    "or ungrounded numeric figures. Rewrite your answer strictly using ONLY the "
+                    "exact verified Horizon Sandbox Bank documents and tool outputs already retrieved "
+                    "in this conversation, with exact inline citations and verified numbers."
+                )
             )
+            messages.append({"role": "assistant", "content": content})
+            messages.append({"role": "user", "content": revision_prompt})
             try:
                 revised_comp, provider_used = await self._call_llm_with_fallback(messages, [])
                 revised_text = (revised_comp.choices[0].message.content or "").strip()
@@ -724,19 +847,25 @@ class BankingOrchestrator:
                         active_citations,
                         abstained=False,
                         tool_output_texts=evidence_texts,
+                        has_partial_success=has_partial_success,
                     )
                     rev_has_verified = bool(
                         revised_check.verified_doc_ids
                         and not revised_check.hallucinated_doc_ids
                         and not revised_check.citations_repaired
                     )
-                    rev_abstained = detect_voluntary_abstention(revised_text, has_verified_citations=rev_has_verified)
+                    rev_abstained = detect_voluntary_abstention(
+                        revised_text,
+                        has_verified_citations=rev_has_verified,
+                        has_partial_success=has_partial_success,
+                    )
                     if rev_abstained:
                         revised_check = verify_citations(
                             revised_text,
                             active_citations,
                             abstained=True,
                             tool_output_texts=evidence_texts,
+                            has_partial_success=has_partial_success,
                         )
                     if not revised_check.hallucinated_doc_ids and not revised_check.unverified_claims:
                         cit_check = revised_check
@@ -789,7 +918,7 @@ class BankingOrchestrator:
         flags.append("MAX_STEPS_SYNTHESIZED")
         parts = ["Here is the verified information retrieved from our banking tools:"]
         if accumulated_tool_summaries:
-            parts.extend(f"- {s}" for s in accumulated_tool_summaries[:6])
+            parts.extend(f"- {s}" for s in list(dict.fromkeys(accumulated_tool_summaries))[:6])
         cit_check = verify_citations(
             "\n".join(parts),
             active_citations,
@@ -846,6 +975,8 @@ class BankingOrchestrator:
         had_mcp_tool_call = False
         had_active_rag = False
         had_fx_unavailable = False
+        had_account_denied = False
+        had_mcp_error = False
         provider_used = f"primary:{settings.llm_model}"
 
         for step in range(_MAX_LLM_TOOL_STEPS):
@@ -873,6 +1004,8 @@ class BankingOrchestrator:
                     had_non_rag_success=had_non_rag_success,
                     had_mcp_tool_call=had_mcp_tool_call,
                     had_fx_unavailable=had_fx_unavailable,
+                    had_account_denied=had_account_denied,
+                    had_mcp_error=had_mcp_error,
                     provider_used=provider_used,
                 )
 
@@ -908,54 +1041,49 @@ class BankingOrchestrator:
             seen_active_keys = {str(c.get("chunk_id") or c.get("citation")) for c in active_citations}
             seen_obs_keys = {str(c.get("chunk_id") or c.get("citation")) for c in obsolete_citations}
             used_category_filter = False
-            for (
-                tc_id,
-                tool_payload,
-                rag_res,
-                mcp_res,
-                local_active,
-                local_obsolete,
-                local_evidence,
-                local_events,
-                local_flags,
-                used_cat,
-            ) in batch_results:
-                used_category_filter = used_category_filter or used_cat
-                tool_events.extend(local_events)
-                for f in local_flags:
+            for outcome in batch_results:
+                used_category_filter = used_category_filter or outcome.used_category_filter
+                tool_events.extend(outcome.tool_events)
+                for f in outcome.flags:
                     if f not in flags:
                         flags.append(f)
-                for c in local_active:
+                for c in outcome.active_citations:
                     key = str(c.get("chunk_id") or c.get("citation"))
                     if key not in seen_active_keys:
                         active_citations.append(c)
                         seen_active_keys.add(key)
-                for c in local_obsolete:
+                for c in outcome.obsolete_citations:
                     key = str(c.get("chunk_id") or c.get("citation"))
                     if key not in seen_obs_keys:
                         obsolete_citations.append(c)
                         seen_obs_keys.add(key)
-                evidence_texts.extend(local_evidence)
+                evidence_texts.extend(outcome.evidence_texts)
 
-                if rag_res is not None:
-                    if rag_res.abstain:
-                        last_abstained_rag = rag_res
+                if outcome.rag_result is not None:
+                    if outcome.rag_result.abstain:
+                        last_abstained_rag = outcome.rag_result
                     else:
                         had_active_rag = True
                         accumulated_tool_summaries.append(
-                            "Retrieved policy sources: " + ", ".join(c.citation for c in rag_res.chunks[:3])
+                            "Retrieved policy sources: " + ", ".join(c.citation for c in outcome.rag_result.chunks[:3])
                         )
-                if mcp_res is not None:
+                if outcome.mcp_result is not None:
                     had_mcp_tool_call = True
-                    if mcp_res.ok:
+                    if outcome.mcp_result.ok:
                         had_non_rag_success = True
-                        serialized_mcp = json.dumps(mcp_res.data, ensure_ascii=False)
+                        serialized_mcp = json.dumps(outcome.mcp_result.data, ensure_ascii=False)
                         evidence_texts.append(serialized_mcp)
-                        accumulated_tool_summaries.append(f"{mcp_res.tool_name}: {serialized_mcp}")
-                    elif mcp_res.error_code == "FX_SERVICE_UNAVAILABLE":
+                        accumulated_tool_summaries.append(
+                            _format_mcp_summary(outcome.mcp_result.tool_name, outcome.mcp_result.data)
+                        )
+                    elif outcome.mcp_result.error_code == "FX_SERVICE_UNAVAILABLE":
                         had_fx_unavailable = True
+                    elif outcome.mcp_result.error_code in {"ACCESS_DENIED_OR_NOT_FOUND", "UNAUTHORIZED"}:
+                        had_account_denied = True
+                    else:
+                        had_mcp_error = True
 
-                messages.append({"role": "tool", "tool_call_id": tc_id, "content": tool_payload})
+                messages.append({"role": "tool", "tool_call_id": outcome.tool_call_id, "content": outcome.tool_payload})
 
             # Hard abstention short-circuit: skip if step 0 used a narrow category filter so LLM can retry unscoped once
             all_rag_calls = all(tc.function.name == "search_banking_knowledge" for tc in tool_calls)
@@ -963,6 +1091,8 @@ class BankingOrchestrator:
                 last_abstained_rag is not None
                 and not had_active_rag
                 and not had_non_rag_success
+                and not had_account_denied
+                and not had_mcp_error
                 and all_rag_calls
                 and last_abstained_rag.abstain_reason != "INVALID_PARAMS"
                 and not (used_category_filter and step == 0)
@@ -970,6 +1100,8 @@ class BankingOrchestrator:
                 return self._build_hard_abstention_response(
                     last_abstained_rag=last_abstained_rag,
                     had_fx_unavailable=had_fx_unavailable,
+                    had_account_denied=had_account_denied,
+                    had_mcp_error=had_mcp_error,
                     obsolete_citations=obsolete_citations,
                     tool_events=tool_events,
                     flags=flags,
@@ -981,6 +1113,18 @@ class BankingOrchestrator:
                 accumulated_tool_summaries=accumulated_tool_summaries,
                 active_citations=active_citations,
                 evidence_texts=evidence_texts,
+                tool_events=tool_events,
+                flags=flags,
+                provider_used=provider_used,
+            )
+
+        if had_fx_unavailable or had_account_denied or had_mcp_error:
+            return self._build_hard_abstention_response(
+                last_abstained_rag=last_abstained_rag,
+                had_fx_unavailable=had_fx_unavailable,
+                had_account_denied=had_account_denied,
+                had_mcp_error=had_mcp_error,
+                obsolete_citations=obsolete_citations,
                 tool_events=tool_events,
                 flags=flags,
                 provider_used=provider_used,

@@ -553,3 +553,182 @@ def test_retriever_cache_invalidates_on_in_place_update_and_delete(tmp_path: Pat
     assert delete_document("POL-CACHE-001", chroma_path=mini_chroma) == 1
     r3 = retriever.retrieve("What is the Cache Test Fee Policy wire fee?")
     assert r3.abstain is True and r3.abstain_reason == "EMPTY_CORPUS"
+
+
+def test_round6_ingest_chunker_version_per_chunk_hash_html_txt_and_rglob(tmp_path: Path) -> None:
+    """Verify CHUNKER_VERSION drift, per-chunk SHA-256 hashes, HTML non-section preservation, TXT header rules, and rglob."""
+    import json
+
+    from rag.ingest import CHUNKER_VERSION
+
+    mini_corpus = tmp_path / "corpus"
+    nested = mini_corpus / "sub"
+    nested.mkdir(parents=True)
+    mini_chroma = tmp_path / "chroma"
+
+    # 1. HTML with lowercase <meta> and text outside <section> + inside <section>
+    (nested / "notice.html").write_text(
+        '<!doctype html><html><head><title>HTML Notice</title>'
+        '<meta name="document_id" content="POL-HTML-R6">'
+        '<meta name="version" content="1.0">'
+        '<meta name="effective_date" content="2026-01-01">'
+        '<meta name="validity_status" content="ACTIVE">'
+        '<meta name="product_name" content="HTML Test Notice">'
+        '<meta name="product_category" content="policy">'
+        "</head><body>"
+        "<p>Loose top-level paragraph preserved outside section tags.</p>"
+        "<section><h2>Branch Hours</h2><p>Weekday hours are 9:00 AM to 5:00 PM.</p></section>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+
+    # 2. Multi-chunk TXT with explicit header producing >=2 chunks with distinct per-chunk hashes
+    long_paras = "\n\n".join(
+        f"Clause {i}: Horizon Sandbox Bank policy rule number {i} explains account documentation, "
+        f"service hours, identity verification requirements, and customer notice procedures in detail."
+        for i in range(1, 16)
+    )
+    (nested / "long_notice.txt").write_text(
+        "document_id: POL-TXT-R6\n"
+        "version: 1.0\n"
+        "effective_date: 2026-01-01\n"
+        "validity_status: ACTIVE\n"
+        "product_name: Long TXT Notice\n"
+        "product_category: policy\n\n"
+        "General Provisions\n" + long_paras + "\n",
+        encoding="utf-8",
+    )
+
+    res = ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    assert res["total_documents"] == 2
+    assert res["total_chunks"] >= 3
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is False
+
+    loaded_chunks = load_and_chunk_corpus(corpus_dir=mini_corpus)
+    html_texts = [c.text for c in loaded_chunks if c.metadata["document_id"] == "POL-HTML-R6"]
+    assert any("Loose top-level paragraph preserved outside section tags." in t for t in html_texts)
+
+    txt_hashes = [c.metadata["content_hash"] for c in loaded_chunks if c.metadata["document_id"] == "POL-TXT-R6"]
+    assert len(txt_hashes) >= 2 and len(set(txt_hashes)) == len(txt_hashes)
+
+    manifest_path = mini_chroma / ".corpus_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["chunker_version"] == CHUNKER_VERSION
+    manifest["chunker_version"] = "v1.0-stale"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert needs_reingest(corpus_dir=mini_corpus, chroma_path=mini_chroma) is True
+
+
+def test_round6_temporal_dmy_user_year_upcoming_and_expiry_include_inactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DMY date parsing, after-year, upcoming intent, user-event year skip, and expiry on include_inactive."""
+    retriever = BankingRAGRetriever()
+
+    dmy = retriever.retrieve("What were wire fees before 01 July 2025?")
+    assert dmy.abstain is False and dmy.as_of_date == "2025-06-30"
+    assert dmy.chunks[0].document_id == "POL-WIRE-001"
+
+    after_2026 = retriever.retrieve("What will wire transfer fees be after 2026?")
+    assert after_2026.abstain is False and after_2026.chunks[0].document_id == "POL-WIRE-003"
+
+    upcoming = retriever.retrieve("Tell me about the upcoming wire fee policy change")
+    assert upcoming.abstain is False and upcoming.chunks[0].document_id == "POL-WIRE-003"
+
+    car_year = retriever.retrieve("Do you offer auto loans for a car manufactured in 2020?")
+    assert car_year.abstain is False and car_year.chunks[0].document_id == "PROD-LOAN-AUTO-001"
+
+    monkeypatch.setenv("RAG_REFERENCE_DATE", "2027-02-01")
+    recall_roll = retriever.retrieve("What is the wire recall and cancellation fee?")
+    assert recall_roll.abstain is False and recall_roll.chunks[0].document_id == "POL-WIRE-002"
+    monkeypatch.setenv("RAG_REFERENCE_DATE", "2026-12-02")
+
+    # Expired doc with expiry_date < as_of_date must remain excluded even when include_inactive=True + point-in-time bound
+    mini_corpus = tmp_path / "exp_corpus"
+    mini_corpus.mkdir()
+    mini_chroma = tmp_path / "exp_chroma"
+    (mini_corpus / "old.md").write_text(
+        "---\ndocument_id: POL-EXP-R6\nversion: 1.0\neffective_date: 2024-01-01\nexpiry_date: 2025-06-01\n"
+        "validity_status: EXPIRED\nproduct_name: Temporary Fee Promo\nproduct_category: policy\n---\n"
+        "## Promo Fee\n- Temporary promotional transfer fee is $3.00.\n",
+        encoding="utf-8",
+    )
+    (mini_corpus / "curr.md").write_text(
+        "---\ndocument_id: POL-ACT-R6\nversion: 2.0\neffective_date: 2024-01-01\nexpiry_date: ''\n"
+        "validity_status: ACTIVE\nproduct_name: Standard Transfer Fee\nproduct_category: policy\n---\n"
+        "## Standard Fee\n- Standard transfer fee is $12.00.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    mini_ret = BankingRAGRetriever(chroma_path=mini_chroma)
+    post_exp = mini_ret.retrieve("transfer fee", include_inactive=True, as_of_date="2026-01-01")
+    assert "POL-EXP-R6" not in {c.document_id for c in post_exp.chunks}
+    pre_exp = mini_ret.retrieve("transfer fee", include_inactive=True, as_of_date="2025-01-01")
+    assert "POL-EXP-R6" in {c.document_id for c in pre_exp.chunks}
+
+
+def test_round6_ooc_holidays_travel_disputes_and_line_topic_conflicts() -> None:
+    """Verify Round 6 OOC refusals, natural in-corpus holiday/travel/relationship queries, and topic-scoped conflicts."""
+    retriever = BankingRAGRetriever()
+
+    for ooc_q in (
+        "What is the interest rate on an Horizon IRA CD?",
+        "Do you offer a business checking account?",
+        "What is the APR on a Horizon Gold Debit Card?",
+        "Compare Classic Credit Card vs Platinum Credit Card Bitcoin staking rewards",
+    ):
+        res = retriever.retrieve(ooc_q)
+        assert res.abstain is True, f"Expected OOC abstention on '{ooc_q}', got docs={[c.document_id for c in res.chunks]}"
+
+    for in_q in (
+        "My wife Sarah wants to open a joint Everyday Savings Account, what is the minimum balance?",
+        "Are branches open on Christmas?",
+        "Are branches open on Thanksgiving?",
+        "Can I use my Classic Debit Card when travelling abroad in Japan, France, or Singapore?",
+        "I see an unauthorized Uber Eats charge on my debit card, how do I dispute it?",
+    ):
+        res = retriever.retrieve(in_q)
+        assert res.abstain is False, f"Unexpected abstention on '{in_q}': {res.abstain_reason}"
+
+    def _mk(doc_id: str, prod: str, text: str) -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=doc_id,
+            text=text,
+            score=0.85,
+            dense_score=0.80,
+            document_id=doc_id,
+            source="s.md",
+            version="1.0",
+            effective_date="2026-01-01",
+            validity_status="ACTIVE",
+            section="Fees",
+            page=None,
+            product_name=prod,
+            product_category="policy",
+            segment="All",
+            superseded_by="",
+            conflict_group="",
+            citation=f"[{doc_id}]",
+        )
+
+    assert (
+        detect_active_numeric_conflicts(
+            [
+                _mk("DOC-A", "Wire Policy", "Wire recall fee: Retail $250 / Premier $50"),
+                _mk("DOC-B", "Wire Policy", "Wire recall fee: Retail $450 / Premier $100"),
+            ],
+            "What is the wire recall fee?",
+        )[0]
+        is True
+    )
+    assert (
+        detect_active_numeric_conflicts(
+            [
+                _mk("DOC-A", "Savings Account", "Minimum balance requirement: $500"),
+                _mk("DOC-B", "Savings Account", "Monthly maintenance fee: $5"),
+            ],
+            "What is the minimum balance and monthly fee?",
+        )[0]
+        is False
+    )

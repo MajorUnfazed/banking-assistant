@@ -24,11 +24,25 @@ _BEFORE_MONTH_DAY_YEAR_RE = re.compile(
     r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
     r"(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\s+)(20\d{2})\b"
 )
+_BEFORE_DAY_MONTH_YEAR_RE = re.compile(
+    r"(?i)\b(?:before|prior\s+to)\s+"
+    r"(\d{1,2})(?:st|nd|rd|th)?\s+"
+    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
+    r"(20\d{2})\b"
+)
 _MONTH_DAY_YEAR_RE = re.compile(
     r"(?i)\b(?:as\s+of\s+|on\s+|effective\s+|starting\s+|from\s+)?"
     r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
     r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
     r"(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\s+)(20\d{2})\b"
+)
+_DAY_MONTH_YEAR_RE = re.compile(
+    r"(?i)\b(?:as\s+of\s+|on\s+|effective\s+|starting\s+|from\s+)?"
+    r"(\d{1,2})(?:st|nd|rd|th)?\s+"
+    r"(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+"
+    r"(20\d{2})\b"
 )
 _BEFORE_MONTH_YEAR_RE = re.compile(
     r"(?i)\b(?:before|prior\s+to)\s+"
@@ -41,9 +55,19 @@ _MONTH_YEAR_RE = re.compile(
     r"august|aug|september|sep|sept|october|oct|november|nov|december|dec)\s+(20\d{2})\b"
 )
 _BEFORE_YEAR_RE = re.compile(r"(?i)\b(?:before|prior\s+to)\s+(20\d{2})\b")
+_AFTER_YEAR_RE = re.compile(r"(?i)\bafter\s+(20\d{2})\b")
+_USER_EVENT_YEAR_RE = re.compile(
+    r"(?i)\b(?:manufactured|made|built|born|opened(?:\s+\w+){0,3}|bought|purchased|acquired|issued)\s+"
+    r"(?:in|on|during)\s+(20\d{2})\b"
+)
 _YEAR_RE = re.compile(
     r"(?i)\b(?:in|as\s+of|for|during|starting|from|effective|upcoming|scheduled)\s+(20\d{2})\b|"
-    r"\b(20\d{2})\s+(?:[a-z]+\s+){0,3}(?:annual\s+fees?|wire\s+fees?|wire\s+transfer\s+fees?|fee\s+schedule|policy|schedule|rates?|limits?|terms)\b"
+    r"\b(20\d{2})\s+(?:[a-z-]+\s+){0,4}(?:annual\s+fees?|wire\s+fees?|wire\s+transfer\s+fees?|"
+    r"wire\s+cut-?off(?:\s+time)?|card\s+fees?|fee\s+schedule|fees?|policy|schedule|rates?|limits?|terms)\b"
+)
+_UPCOMING_INTENT_RE = re.compile(
+    r"(?i)\b(?:upcoming|scheduled|next)\s+(?:[a-z]+\s+){0,4}(?:fee|rate|policy|schedule|transfer)\s+"
+    r"(?:change|changes|update|updates|adjustment|adjustments)\b"
 )
 _MONTH_MAP: dict[str, int] = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
@@ -85,7 +109,7 @@ def extract_temporal_intent(
                 parsed = parsed - timedelta(days=1)
             return parsed, is_version_diff
 
-    # 2. "before July 15, 2026" / "prior to July 15 2026"
+    # 2. "before July 15, 2026" / "before 15 July 2026"
     bmdy = _BEFORE_MONTH_DAY_YEAR_RE.search(query)
     if bmdy:
         month = _MONTH_MAP[bmdy.group(1).lower()]
@@ -95,12 +119,30 @@ def extract_temporal_intent(
         if 1 <= day <= max_day:
             return date(year, month, day) - timedelta(days=1), is_version_diff
 
-    # 3. "July 15, 2026" / "effective January 1, 2027"
+    bdmy = _BEFORE_DAY_MONTH_YEAR_RE.search(query)
+    if bdmy:
+        day = int(bdmy.group(1))
+        month = _MONTH_MAP[bdmy.group(2).lower()]
+        year = int(bdmy.group(3))
+        max_day = calendar.monthrange(year, month)[1]
+        if 1 <= day <= max_day:
+            return date(year, month, day) - timedelta(days=1), is_version_diff
+
+    # 3. "July 15, 2026" / "10 July 2026" / "effective January 1, 2027"
     mdy = _MONTH_DAY_YEAR_RE.search(query)
     if mdy:
         month = _MONTH_MAP[mdy.group(1).lower()]
         day = int(mdy.group(2))
         year = int(mdy.group(3))
+        max_day = calendar.monthrange(year, month)[1]
+        if 1 <= day <= max_day:
+            return date(year, month, day), is_version_diff
+
+    dmy = _DAY_MONTH_YEAR_RE.search(query)
+    if dmy:
+        day = int(dmy.group(1))
+        month = _MONTH_MAP[dmy.group(2).lower()]
+        year = int(dmy.group(3))
         max_day = calendar.monthrange(year, month)[1]
         if 1 <= day <= max_day:
             return date(year, month, day), is_version_diff
@@ -122,25 +164,39 @@ def extract_temporal_intent(
             return None, is_version_diff
         return date(year, month, day), is_version_diff
 
-    # 6. "before 2026" / "prior to 2026" -> Dec 31 of previous year
-    before_yr = _BEFORE_YEAR_RE.search(query)
+    # Strip user-history event years ("manufactured in 2020", "opened in 2023") before year-level policy checks
+    cleaned_for_years = _USER_EVENT_YEAR_RE.sub("", query)
+
+    # 6. "before 2026" / "after 2026"
+    before_yr = _BEFORE_YEAR_RE.search(cleaned_for_years)
     if before_yr:
         year = int(before_yr.group(1))
         return date(year - 1, 12, 31), is_version_diff
 
-    # 7. Year-level temporal references ("in 2025", "2027 wire fee")
-    #    Skip single-year point-in-time narrowing when the query explicitly compares two years (e.g. "2024 to 2026")
-    all_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\b", query)})
+    all_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\b", cleaned_for_years)})
     if is_version_diff and len(all_years) >= 2:
         return None, is_version_diff
 
-    year_match = _YEAR_RE.search(query)
+    after_yr = _AFTER_YEAR_RE.search(cleaned_for_years)
+    if after_yr:
+        year = int(after_yr.group(1))
+        return date(year + 1, 1, 1), is_version_diff
+
+    # 7. Year-level temporal references ("in 2025", "2024 Premier card fee", "2027 wire fee")
+    year_match = _YEAR_RE.search(cleaned_for_years)
     if year_match:
         year_str = year_match.group(1) or year_match.group(2)
         if year_str:
             year = int(year_str)
             if year != current.year:
                 return date(year, 12, 31), is_version_diff
+
+    if (
+        not all_years
+        and not re.search(r"(?i)\b(?:current|currently|today|now|already)\b", query)
+        and _UPCOMING_INTENT_RE.search(query)
+    ):
+        return date(current.year + 1, 12, 31), is_version_diff
 
     return None, is_version_diff
 
@@ -165,8 +221,10 @@ def is_chunk_effective_on(
 
     if include_inactive:
         if has_point_in_time_bound:
-            # Enforce effective_date <= ref_date for BOTH explicit as_of_date AND inferred historical dates ("in 2024")
+            # Enforce [effective_date, expiry_date] window for BOTH explicit as_of_date AND inferred historical dates
             if eff is not None and eff > ref_date:
+                return False
+            if exp is not None and ref_date > exp:
                 return False
             if status == "UPCOMING" and (eff is None or eff > ref_date):
                 return False

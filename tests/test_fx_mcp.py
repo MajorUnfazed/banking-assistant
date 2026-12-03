@@ -321,6 +321,8 @@ async def test_mcp_persistent_worker_reconnects_after_transport_crash() -> None:
         ("convert_currency", {"amount": "-50", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "0", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "0.001", "from_currency": "USD", "to_currency": "JPY"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "0.5", "from_currency": "JPY", "to_currency": "USD"}, "INVALID_AMOUNT"),
+        ("convert_currency", {"amount": "10.123", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "1,2,3", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "1_000", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
         ("convert_currency", {"amount": "abc", "from_currency": "USD", "to_currency": "EUR"}, "INVALID_AMOUNT"),
@@ -333,3 +335,14 @@ async def test_fx_invalid_inputs_rejected(tool_name: str, args: dict[str, str], 
     res = await mgr.call_fx_tool(tool_name, args, trace_id="fx-invalid")
     assert res.ok is False
     assert res.error_code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_fx_identity_pair_does_not_misattribute_to_live_ecb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same-currency short-circuit under FX_LIVE_API_ENABLED=true must not claim live ECB network attribution."""
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    rate, _raw, _ts, source, is_stale, _hit = await fx_server._lookup_rate("USD", "USD")
+    assert rate == Decimal("1.000000")
+    assert is_stale is False
+    assert "ECB" not in source and "Frankfurter" not in source and "Live" not in source

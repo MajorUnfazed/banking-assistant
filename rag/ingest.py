@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import chromadb
 import yaml
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from pypdf import PdfReader
 
@@ -42,15 +42,20 @@ _PDF_ARTIFACT_LINE_RE = re.compile(
 )
 _COMPOUND_HYPHEN_PREFIXES: frozenset[str] = frozenset(
     {
-        "non", "co", "pre", "re", "self", "multi", "auto", "cross", "short", "long",
-        "low", "high", "real", "well", "anti", "sub", "inter", "over", "under",
-        "in", "out", "zero", "same", "two", "one", "full", "half", "tax", "fee", "e",
-        "side", "point", "day", "year", "month", "tap", "sign", "large",
+        "non", "co", "pre", "post", "re", "self", "multi", "semi", "auto", "cross",
+        "short", "long", "low", "high", "real", "well", "anti", "sub", "inter",
+        "over", "under", "in", "out", "on", "off", "up", "by", "zero", "same",
+        "one", "two", "three", "four", "five", "six", "ten", "full", "half",
+        "tax", "fee", "free", "risk", "time", "fixed", "cash", "wire", "card",
+        "loan", "bank", "rate", "late", "lost", "past", "due", "e", "side",
+        "point", "day", "year", "month", "tap", "sign", "large", "third",
+        "interest", "safe", "mid", "top", "end",
     }
 )
 _SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".md", ".html", ".htm", ".txt", ".pdf"})
 _MANIFEST_FILENAME = ".corpus_manifest.json"
 _MAX_EMBEDDER_TOKENS = 240  # Strict safety margin below all-MiniLM-L6-v2's 256-token limit
+CHUNKER_VERSION = "v2.2"
 
 
 def get_sentence_transformer(model_name: str | None = None) -> "SentenceTransformer":
@@ -204,7 +209,9 @@ def _parse_txt_document(raw_text: str, filename: str) -> tuple[dict[str, str], l
     else:
         candidate_end = len(lines)
 
-    if all_header_like and header_hits > 0:
+    # Require explicit metadata block markers (`document_id` or >=2 canonical keys) so ordinary body prose
+    # with an accidental single `Source:` line is never misparsed as a metadata header.
+    if all_header_like and ("document_id" in parsed_known or header_hits >= 2):
         meta.update(parsed_known)
         body_start = candidate_end
 
@@ -213,7 +220,12 @@ def _parse_txt_document(raw_text: str, filename: str) -> tuple[dict[str, str], l
     sections: list[tuple[str, int, str]] = []
     for para in paragraphs:
         para_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
-        if len(para_lines) >= 2 and len(para_lines[0]) <= 90 and not para_lines[0].endswith("."):
+        if (
+            len(para_lines) >= 2
+            and len(para_lines[0]) <= 90
+            and not para_lines[0].endswith((".", "!", "?"))
+            and (para_lines[1][0].isupper() or para_lines[1].startswith(("-", "*", "•")) or para_lines[1][0].isdigit())
+        ):
             sections.append((para_lines[0], 0, "\n".join(para_lines[1:])))
         else:
             sections.append((meta["product_name"], 0, "\n".join(para_lines)))
@@ -280,6 +292,13 @@ def _extract_html_section_text(section_tag: Tag) -> str:
 
     def _walk(node: Tag) -> None:
         for child in node.children:
+            if isinstance(child, Comment):
+                continue
+            if isinstance(child, NavigableString):
+                raw_str = re.sub(r"\s+", " ", str(child)).strip()
+                if raw_str:
+                    _emit(raw_str)
+                continue
             if not isinstance(child, Tag):
                 continue
             tag_name = child.name.lower()
@@ -308,14 +327,19 @@ def _extract_html_section_text(section_tag: Tag) -> str:
             elif tag_name in {"div", "article", "main", "body", "section"}:
                 has_block_children = any(
                     isinstance(gc, Tag)
-                    and gc.name.lower() in {"p", "div", "table", "ul", "ol", "dl", "blockquote", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6"}
+                    and gc.name.lower()
+                    in {"p", "div", "table", "ul", "ol", "dl", "blockquote", "pre", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6"}
                     for gc in child.children
                 )
                 if has_block_children:
                     _walk(child)
                 else:
                     _emit(re.sub(r"\s+", " ", child.get_text(" ", strip=True)))
-            elif tag_name in {"p", "blockquote"}:
+            elif tag_name == "pre":
+                pre_txt = child.get_text().strip()
+                if pre_txt:
+                    _emit(pre_txt)
+            elif tag_name in {"p", "blockquote", "span", "strong", "em", "code", "b", "i"}:
                 nested_tables = child.find_all("table")
                 if nested_tables:
                     for tbl in nested_tables:
@@ -336,7 +360,7 @@ def _parse_html_document(raw_html: str, filename: str) -> tuple[dict[str, str], 
         name = tag.get("name")
         content = tag.get("content")
         if name and content is not None:
-            meta[str(name).strip()] = str(content).strip()
+            meta[str(name).strip().lower()] = str(content).strip()
 
     for noise in soup(["script", "style", "nav", "footer"]):
         noise.decompose()
@@ -353,6 +377,16 @@ def _parse_html_document(raw_html: str, filename: str) -> tuple[dict[str, str], 
             text = _extract_html_section_text(sec)
             if text:
                 sections.append((title, 0, text))
+            sec.decompose()
+        # Preserve any substantial body content located outside <section> tags (ignoring standalone page <h1> banners)
+        body_root = soup.body if soup.body is not None else soup
+        for h in body_root.find_all(["h1"]):
+            if not sections:
+                break
+            h.decompose()
+        remainder_text = _extract_html_section_text(body_root)
+        if remainder_text:
+            sections.insert(0, ("Overview", 0, remainder_text))
     else:
         body_root = soup.body if soup.body is not None else soup
         heading = body_root.find(["h1", "h2"])
@@ -627,6 +661,28 @@ def _chunk_section_text_tokens(
                     break
                 overlap_buf.insert(0, prev)
                 overlap_count += pt
+            # If the previous unit was a single long bullet (> overlap_tokens), carry its trailing tail
+            # within max_overlap_allowed so split sections still preserve continuity without zero overlap.
+            if not overlap_buf and current_units and max_overlap_allowed >= 12:
+                prev_tail = current_units[-1]
+                prev_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prev_tail) if s.strip()]
+                candidate_tail = prev_sentences[-1] if prev_sentences else ""
+                if candidate_tail and _count_tokens(candidate_tail) <= max_overlap_allowed:
+                    overlap_buf.append(candidate_tail)
+                    overlap_count = _count_tokens(candidate_tail)
+                else:
+                    words = prev_tail.split()
+                    tail_words: list[str] = []
+                    for w in reversed(words):
+                        trial = " ".join([w] + tail_words)
+                        if _count_tokens(trial) > max_overlap_allowed:
+                            break
+                        tail_words.insert(0, w)
+                    if len(tail_words) >= 4:
+                        tail_txt = "..." + " ".join(tail_words)
+                        if _count_tokens(tail_txt) <= max_overlap_allowed:
+                            overlap_buf.append(tail_txt)
+                            overlap_count = _count_tokens(tail_txt)
             if active_sublabel and active_sublabel not in overlap_buf:
                 sub_t = _count_tokens(active_sublabel)
                 if overlap_count + sub_t + unit_tokens <= body_budget:
@@ -663,7 +719,6 @@ def _load_file_chunks(
     ingested_at: str | None = None,
 ) -> list[DocumentChunk]:
     suffix = file_path.suffix.lower()
-    content_hash = compute_file_hash(file_path)
     ts = ingested_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if suffix == ".pdf":
@@ -697,6 +752,8 @@ def _load_file_chunks(
     for idx, (section_title, page_num, header_prefix, sub_text) in enumerate(raw_parts, start=1):
         chunk_id = f"{doc_id}__v{version}__c{idx:02d}"
         contextualized_text = f"{header_prefix}{sub_text}"
+        # Per-chunk content hash ensures incremental sync updates metadata & text whenever chunk body changes
+        chunk_hash = hashlib.sha256(contextualized_text.encode("utf-8")).hexdigest()
         chunk_meta: dict[str, Any] = {
             "document_id": doc_id,
             "source": meta["source"],
@@ -711,7 +768,7 @@ def _load_file_chunks(
             "segment": meta["segment"],
             "superseded_by": meta.get("superseded_by", ""),
             "conflict_group": meta.get("conflict_group", ""),
-            "content_hash": content_hash,
+            "content_hash": chunk_hash,
             "ingested_at": ts,
             "chunk_index": idx,
             "total_chunks": total_chunks,
@@ -732,7 +789,7 @@ def load_and_chunk_corpus(
         raise FileNotFoundError(f"Corpus directory not found: {target_dir}")
 
     supported_files = sorted(
-        p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() in _SUPPORTED_EXTENSIONS
+        p for p in target_dir.rglob("*") if p.is_file() and p.suffix.lower() in _SUPPORTED_EXTENSIONS
     )
     ingested_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     all_chunks: list[DocumentChunk] = []
@@ -809,14 +866,14 @@ def _compute_corpus_file_hashes(corpus_dir: Path) -> dict[str, str]:
     if not corpus_dir.exists():
         return {}
     return {
-        p.name: compute_file_hash(p)
-        for p in sorted(corpus_dir.iterdir())
+        p.relative_to(corpus_dir).as_posix(): compute_file_hash(p)
+        for p in sorted(corpus_dir.rglob("*"))
         if p.is_file() and p.suffix.lower() in _SUPPORTED_EXTENSIONS
     }
 
 
 def needs_reingest(corpus_dir: Path | None = None, chroma_path: Path | None = None) -> bool:
-    """Return True if the vector index is missing, embedding model changed, or any corpus file drifted."""
+    """Return True if the vector index is missing, chunker/embedding model changed, or any corpus file drifted."""
     target_dir = corpus_dir if corpus_dir is not None else settings.resolve_path(settings.corpus_dir)
     target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     manifest_path = target_chroma / _MANIFEST_FILENAME
@@ -825,6 +882,8 @@ def needs_reingest(corpus_dir: Path | None = None, chroma_path: Path | None = No
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return True
+    if manifest.get("chunker_version") != CHUNKER_VERSION:
         return True
     if manifest.get("embedding_model") != settings.embedding_model:
         return True
@@ -869,6 +928,7 @@ def delete_document(
             {
                 "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "collection_name": collection_name,
+                "chunker_version": CHUNKER_VERSION,
                 "embedding_model": settings.embedding_model,
                 "file_hashes": file_hashes,
                 "total_chunks": int(collection.count()),
@@ -904,14 +964,17 @@ def ingest_corpus(
     target_chroma = chroma_path if chroma_path is not None else settings.get_chroma_path()
     target_chroma.mkdir(parents=True, exist_ok=True)
 
-    # Auto-upgrade incremental sync to full reset if the configured embedding model changed
+    # Auto-upgrade incremental sync to full reset if chunker version or embedding model changed
     if not reset:
         manifest_path = target_chroma / _MANIFEST_FILENAME
         if manifest_path.exists():
             try:
                 existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if existing_manifest.get("embedding_model") != settings.embedding_model:
-                    logger.info("Embedding model changed; upgrading incremental sync to full collection reset.")
+                if (
+                    existing_manifest.get("embedding_model") != settings.embedding_model
+                    or existing_manifest.get("chunker_version") != CHUNKER_VERSION
+                ):
+                    logger.info("Chunker/embedding configuration changed; upgrading incremental sync to full reset.")
                     reset = True
             except (OSError, json.JSONDecodeError):
                 pass
@@ -973,6 +1036,7 @@ def ingest_corpus(
     manifest = {
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "collection_name": collection_name,
+        "chunker_version": CHUNKER_VERSION,
         "embedding_model": settings.embedding_model,
         "file_hashes": _compute_corpus_file_hashes(target_dir),
         "total_chunks": len(chunks),

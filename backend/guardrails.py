@@ -109,19 +109,29 @@ _GUARANTEE_RE = re.compile(
     r"(?i)\b(guaranteed\s+(apr|interest\s+rate|approval|loan\s+approval)|100%\s+guaranteed\s+approval|we\s+guarantee\s+this\s+rate)\b"
 )
 _CIF_MENTION_RE = re.compile(r"\bCIF\d{5}\b", re.IGNORECASE)
-_INLINE_CITATION_BRACKET_RE = re.compile(r"\[([A-Za-z]{2,15}-[A-Za-z0-9-]+\s*\|[^\]]+)\]")
-_SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Za-z]{2,15}-[A-Za-z0-9-]+)\s*\|(.+)$")
-_BARE_CITATION_RE = re.compile(r"\[([A-Za-z]{2,15}-[A-Za-z0-9-]{2,})\]")
+_INLINE_CITATION_BRACKET_RE = re.compile(
+    r"(?:\[([A-Za-z]{2,15}(?:-[A-Za-z0-9-]+|\s+[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+)*)\s*\|[^\]]+)\]"
+    r"|\(([A-Za-z]{2,15}(?:-[A-Za-z0-9-]+|\s+[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+)*)\s*\|[^)]+)\))"
+)
+_SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Za-z]{2,15}(?:[-\s]+[A-Za-z0-9-]+)+)\s*\|(.+)$")
+_BARE_CITATION_RE = re.compile(
+    r"(?:\[([A-Z]{2,15}(?:-[A-Z0-9]{1,})+|(?!(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)[A-Z]{2,15}(?:\s+[A-Z]{2,15})+(?:\s+[A-Z0-9-]{2,})+)\]"
+    r"|\(((?:POL|PROD|FAQ|DOC|FEE|POLICY|GUIDE|BROCHURE|FAKE|REF|SPEC|CIRC|NOTICE|ADDENDUM|SCHEDULE|REG)(?:(?:-[A-Z0-9]{1,})+|(?:\s+[A-Z]{2,15})*(?:\s+[A-Z0-9-]{2,})+))\))"
+)
 _CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _CITED_PAGE_RE = re.compile(r"\bp\.(\d+)\b", re.IGNORECASE)
-_CLAIM_AMOUNT_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)([kKmM])?(?![A-Za-z0-9])")
+_CLAIM_AMOUNT_RE = re.compile(
+    r"(?:\$(\d[\d,]*(?:\.\d+)?)([kKmM])?(?![A-Za-z0-9])"
+    r"|\b(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\s+(\d[\d,]*(?:\.\d+)?)([kKmM])?(?![A-Za-z0-9])"
+    r"|(?<![\w.])(\d[\d,]*(?:\.\d+)?)([kKmM])?\s+(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)"
+)
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)%")
 _DELTA_PHRASE_RE = re.compile(
     r"(?i)\b(increas(?:e|ed|ing)|decreas(?:e|ed|ing)|differ(?:ence|s)|higher|lower|more\s+than|less\s+than|rose|dropped|reduced|change(?:d)?\s+by|by\s+\$|by\s+\d)\b"
 )
 _JSON_MONEY_VALUE_RE = re.compile(
-    r'"(?:balance|amount|original_amount|converted_amount|credit_limit)"\s*:\s*"?(-?\d[\d,]*(?:\.\d+)?)"?'
+    r'"(?:balance|available_balance|pending_amount|minimum_due|statement_balance|amount|original_amount|converted_amount|credit_limit|rate|inverse_rate)"\s*:\s*"?(-?\d[\d,]*(?:\.\d+)?)"?'
 )
 _ZERO_FEE_TEXT_RE = re.compile(
     r"(?i)(?:(?<!\w)\$0(?:\.00)?\b"
@@ -382,9 +392,18 @@ def detect_voluntary_abstention(
     answer_text: str,
     *,
     has_verified_citations: bool = False,
+    has_partial_success: bool = False,
 ) -> bool:
     """Return True when the assistant explicitly abstains or states an unoffered service without grounded citations."""
     if not answer_text or not answer_text.strip():
+        return False
+    has_concrete_partial = has_verified_citations or bool(
+        re.search(
+            r"(\$\d|\d+%|\b(?:ACC|CRD|TXN)-[A-Za-z0-9-]+|\b(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\s+\d)",
+            answer_text,
+        )
+    )
+    if has_partial_success and has_concrete_partial:
         return False
     if _EXPLICIT_ABSTAIN_RE.search(answer_text):
         return True
@@ -407,9 +426,11 @@ def _normalize_numeric_token(raw: str, *, kind: Literal["$", "%"], multiplier: f
 def _extract_numeric_claims(text: str) -> set[str]:
     claims: set[str] = set()
     for m in _CLAIM_AMOUNT_RE.finditer(text):
-        suffix = (m.group(2) or "").lower()
+        num = m.group(1) or m.group(3) or m.group(5)
+        suffix = (m.group(2) or m.group(4) or m.group(6) or "").lower()
         mult = 1_000.0 if suffix == "k" else (1_000_000.0 if suffix == "m" else 1.0)
-        claims.add(_normalize_numeric_token(m.group(1), kind="$", multiplier=mult))
+        if num:
+            claims.add(_normalize_numeric_token(num, kind="$", multiplier=mult))
     for m in _CLAIM_PERCENT_RE.finditer(text):
         claims.add(_normalize_numeric_token(m.group(1), kind="%"))
     return claims
@@ -441,6 +462,7 @@ def verify_citations(
     *,
     abstained: bool = False,
     tool_output_texts: list[str] | None = None,
+    has_partial_success: bool = False,
 ) -> CitationVerificationResult:
     """Programmatically verify inline citations (ID, version, effective date, section, page) and grounded numeric claims.
 
@@ -520,7 +542,11 @@ def verify_citations(
                 page_ok = (cited_page is None) or (isinstance(entry_page, int) and entry_page == cited_page)
                 entry_sec = str(entry.get("section", "")).strip().lower()
                 sec_ok = bool(section_parts) and all(
-                    len(part) >= 3 and (part.lower() in entry_sec or entry_sec in part.lower())
+                    len(part.strip()) >= 4
+                    and (
+                        re.search(rf"(?<!\w){re.escape(part.strip().lower())}(?!\w)", entry_sec) is not None
+                        or re.search(rf"(?<!\w){re.escape(entry_sec)}(?!\w)", part.strip().lower()) is not None
+                    )
                     for part in section_parts
                 )
                 if ver_ok and date_ok and page_ok and sec_ok:
@@ -543,7 +569,7 @@ def verify_citations(
         return raw_part.strip()
 
     def _check_bracket(match: re.Match[str]) -> str:
-        inner = match.group(1)
+        inner = match.group(1) or match.group(2) or ""
         sub_parts = [p.strip() for p in inner.split(";") if p.strip()]
         kept: list[str] = []
         for sub in sub_parts:
@@ -557,8 +583,10 @@ def verify_citations(
         return match.group(0)
 
     def _check_bare(match: re.Match[str]) -> str:
-        cited_id = match.group(1).upper()
-        if cited_id == "UNVERIFIED_CITATION_REMOVED" or cited_id.startswith(("ACC-", "TXN-", "CRD-", "CIF")):
+        cited_id = (match.group(1) or match.group(2) or "").upper()
+        if cited_id == "UNVERIFIED_CITATION_REMOVED" or cited_id.startswith(
+            ("ACC-", "TXN-", "CRD-", "CIF", "ISO-", "SHA-", "PCI-", "UTF-")
+        ):
             return match.group(0)
         if cited_id in allowed_by_doc:
             return match.group(0)
@@ -577,10 +605,11 @@ def verify_citations(
     effective_abstained = abstained or detect_voluntary_abstention(
         cleaned_text,
         has_verified_citations=has_verified_inline,
+        has_partial_success=has_partial_success,
     )
 
-    # On abstained turns or when no RAG documents were retrieved, stop after stripping fake tags
-    if effective_abstained or not retrieved_citations:
+    # On abstained turns or when neither RAG docs nor MCP tool outputs were retrieved, stop after stripping fake tags
+    if effective_abstained or (not retrieved_citations and not tool_output_texts):
         return CitationVerificationResult(
             text=cleaned_text,
             verified_doc_ids=verified,
@@ -613,6 +642,8 @@ def verify_citations(
         evidence_claims = _extract_numeric_claims(evidence_blob)
         for m_val in _JSON_MONEY_VALUE_RE.findall(evidence_blob):
             evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
+        if '"rate"' in evidence_blob:
+            evidence_claims.add("$1")
         if _ZERO_FEE_TEXT_RE.search(evidence_blob):
             evidence_claims.add("$0")
         if _ZERO_PCT_TEXT_RE.search(evidence_blob):

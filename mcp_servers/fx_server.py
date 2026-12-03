@@ -236,10 +236,12 @@ async def _lookup_rate(base: str, target: str) -> tuple[Decimal, Decimal, dateti
     if base == target:
         identity = Decimal("1.000000")
         live_enabled = env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
-        if base == "AED":
-            source = FX_PEGGED_REFERENCE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
+        if base == "AED" and live_enabled:
+            source = FX_PEGGED_REFERENCE_SOURCE
+        elif live_enabled:
+            source = "Horizon Sandbox FX Desk (Identity 1:1)"
         else:
-            source = FX_LIVE_SOURCE if live_enabled else FX_SYNTHETIC_SOURCE
+            source = FX_SYNTHETIC_SOURCE
         if simulate_stale:
             stale_ts = now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
             return identity, identity, stale_ts, source, True, False
@@ -392,9 +394,10 @@ async def convert_currency(
         src_quant, src_dp = _quant_for_currency(src)
         dst_quant, dst_dp = _quant_for_currency(dst)
         original_q = dec_amount.quantize(src_quant, rounding=ROUND_HALF_UP)
-        if original_q <= Decimal("0"):
+        if dec_amount.normalize() != original_q.normalize() or original_q <= Decimal("0"):
             raise ToolError(
-                f"INVALID_AMOUNT: amount '{amount}' is below the minimum minor unit ({src_quant}) for {src}."
+                f"INVALID_AMOUNT: amount '{amount}' exceeds allowed minor-unit precision "
+                f"({src_dp} decimal places, min {src_quant}) for {src}."
             )
 
         rate, raw_ratio, ts, source, is_stale, cache_hit = await _lookup_rate(src, dst)

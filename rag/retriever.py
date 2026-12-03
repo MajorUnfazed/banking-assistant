@@ -87,6 +87,7 @@ _DENSE_QUERY_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(?:\b(late|miss(?:ed)?|overdue)\b.*\b(pay|payment|bill|card|emi)\b|\b(pay|payment|bill|card|emi)\b.*\b(late|miss(?:ed)?|overdue)\b)"), "late payment fee penalty grace period"),
     (re.compile(r"(?i)\b(women|female)\b.*\b(loan|education|discount|concession)\b"), "female student concession education loan"),
     (re.compile(r"(?i)\b(travel(?:l?ing)?|abroad|overseas)\b.*\b(card|notify|notice|use)\b"), "travel notice card abroad foreign transaction"),
+    (re.compile(r"(?i)\b(christmas|thanksgiving|easter|memorial\s+day|independence\s+day|labor\s+day|new\s+year)\b"), "federal holiday branch hours closed"),
     (re.compile(r"(?i)\bfdic\b"), "deposit insurance policy coverage limit"),
 )
 
@@ -515,6 +516,14 @@ class BankingRAGRetriever:
                 if any(alias in q_lower for alias in aliases):
                     combined += 0.06
 
+            if (
+                "debit card" in q_lower
+                and "credit card" not in q_lower
+                and "credit card" in prod_name.lower()
+                and "debit" not in prod_name.lower()
+            ):
+                combined = max(0.0, combined - 0.12)
+
             prelim.append((cid, min(1.0, combined), d_sim, b_norm))
 
         prelim.sort(key=lambda item: item[1], reverse=True)
@@ -640,11 +649,14 @@ class BankingRAGRetriever:
         self,
         candidates: list[RetrievedChunk],
         rolled_by_prod: dict[str, set[str]],
+        query: str = "",
     ) -> list[RetrievedChunk]:
         """Prefer rolled-forward UPCOMING versions when they cover the queried topic, while preserving un-amended sections."""
         if not rolled_by_prod or not candidates:
             return candidates
 
+        q_lower = query.lower()
+        topic_qualifiers = ("incoming", "recall", "cancellation", "investigation", "limit", "limits")
         suppressed_prods: set[str] = set()
         for prod, upcoming_cids in rolled_by_prod.items():
             up_matches = [c for c in candidates if c.chunk_id in upcoming_cids]
@@ -656,9 +668,16 @@ class BankingRAGRetriever:
             best_up = up_matches[0]
             best_old = old_matches[0] if old_matches else None
             best_old_hybrid = best_old.hybrid_score if best_old is not None else 0.0
-            # Preserve un-amended sections of an older ACTIVE doc if CrossEncoder scores it much higher
-            # (e.g. POL-WIRE-002's Recall Fee section when POL-WIRE-003 only amends domestic/intl fees)
-            old_clearly_better = (
+            up_blob = "\n".join(c.text.lower() for c in up_matches)
+            old_covers_unamended_topic = bool(q_lower) and any(
+                re.search(rf"\b{kw}\b", q_lower)
+                and not re.search(rf"\b{kw}\b", up_blob)
+                and any(re.search(rf"\b{kw}\b", old_c.text.lower()) for old_c in old_matches[:3])
+                for kw in topic_qualifiers
+            )
+            # Preserve un-amended sections of an older ACTIVE doc if it covers an un-amended topic
+            # or CrossEncoder scores it much higher (e.g. POL-WIRE-002's Recall Fee vs POL-WIRE-003).
+            old_clearly_better = old_covers_unamended_topic or (
                 best_old is not None
                 and best_up.rerank_score is not None
                 and best_old.rerank_score is not None
@@ -708,10 +727,15 @@ class BankingRAGRetriever:
                     or seg_lower in item.product_name.lower()
                 ):
                     bonus += 0.08
-                if item.product_category == "cards" and any(
-                    tok.split()[0] in f"{item.product_name} {item.section}".lower() for tok in tier_tokens
-                ):
-                    bonus += 0.07
+                if item.product_category == "cards" and tier_tokens:
+                    item_meta_l = f"{item.product_name} {item.section}".lower()
+                    for tok in tier_tokens:
+                        tok_words = [
+                            w for w in re.findall(r"[a-z]+", tok.lower()) if w not in {"horizon", "card", "bank"}
+                        ]
+                        if tok_words and all(w in item_meta_l for w in tok_words):
+                            bonus += 0.07
+                            break
                 boosted.append(
                     RetrievedChunk(**{**item.__dict__, "score": min(1.0, item.score + bonus)})
                     if bonus > 0.0
@@ -742,7 +766,7 @@ class BankingRAGRetriever:
                     allowed_ids=prod_ids,
                     n_results=3,
                     chroma_where=prod_where,
-                    use_reranker=False,
+                    use_reranker=True,
                 )
                 if per_prod and per_prod[0].chunk_id not in picked_ids:
                     primary_picks.append(per_prod[0])
@@ -997,7 +1021,9 @@ class BankingRAGRetriever:
             chroma_where=chroma_where,
             use_reranker=True,
         )
-        active_candidates = self._apply_roll_forward_precedence(active_candidates, rolled_by_prod)
+        active_candidates = self._apply_roll_forward_precedence(
+            active_candidates, rolled_by_prod, query=query
+        )
         active_candidates = self._apply_personalization_and_comparison(
             query,
             active_candidates,
@@ -1044,15 +1070,33 @@ class BankingRAGRetriever:
             (c.rerank_score for c in active_candidates[:3] if c.rerank_score is not None),
             default=None,
         )
-        reranker_rejected = (
+        valid_conv_rescue = (
+            best_active is not None
+            and best_active.dense_score >= 0.43
+            and best_active.bm25_score >= 0.60
+            and (best_ce_logit is None or best_ce_logit >= -4.8)
+        )
+        comparison_ce_rejected = (
+            multi_product_comparison
+            and best_active is not None
+            and best_ce_logit is not None
+            and best_ce_logit < -4.5
+            and best_active.bm25_score < 0.70
+        )
+        reranker_rejected = comparison_ce_rejected or (
             not multi_product_comparison
             and not exact_phrase_rescue
+            and not valid_conv_rescue
             and best_active is not None
             and best_ce_logit is not None
             and best_ce_logit < settings.rag_reranker_min_logit
             and best_active.dense_score < 0.62
         )
-        effective_active_threshold = 0.36 if multi_product_comparison else self.ACTIVE_RELEVANCE_THRESHOLD
+        effective_active_threshold = (
+            0.36
+            if multi_product_comparison
+            else (0.45 if valid_conv_rescue else self.ACTIVE_RELEVANCE_THRESHOLD)
+        )
         below_threshold = (
             best_active is None
             or best_active.score < effective_active_threshold

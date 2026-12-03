@@ -15,7 +15,6 @@ Usage:
 import argparse
 import asyncio
 import os
-import sqlite3
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -33,6 +32,7 @@ ensure_env()
 
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
+from backend.db import delete_chat_messages_after, get_last_chat_message_id  # noqa: E402
 from backend.main import create_app  # noqa: E402
 from backend.mcp_client import MCPClientManager  # noqa: E402
 from backend.orchestrator import _has_real_llm_key  # noqa: E402
@@ -93,6 +93,9 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             login_data = login_resp.json()
             token = login_data["access_token"]
             headers = {"Authorization": f"Bearer {token}"}
+            me_resp = await client.get("/api/auth/me", headers=headers)
+            me_data = me_resp.json()
+            me_cust = me_data.get("customer", me_data)
             retail_fx = await client.post(
                 "/api/admin/fx-mode",
                 headers=headers,
@@ -112,33 +115,20 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                     f"- `POST /api/admin/fx-mode` (anonymous) -> **HTTP {unauth_fx.status_code}** (`{unauth_fx.json()['detail']}`)",
                     f"- `POST /api/admin/fx-mode` (authenticated retail customer without `X-Admin-Key`) -> **HTTP {retail_fx.status_code}** (`{retail_fx.json()['detail']}`)",
                     f"- `POST /api/auth/login` (`CIF10001`) -> **HTTP {login_resp.status_code}** (`{login_data['customer']['full_name']}`, Segment: `{login_data['customer']['segment']}`, Masked Mobile: `{login_data['customer']['masked_mobile']}`)",
+                    f"- `GET /api/auth/me` (Bearer JWT verification) -> **HTTP {me_resp.status_code}** (`cif_number={me_cust.get('cif_number')}`, `segment={me_cust.get('segment')}`, `accounts={len(me_data.get('accounts', []))}`, `cards={len(me_data.get('cards', []))}`)",
                     "",
                 ]
             )
-
-            def _snapshot_last_msg_id(sid: str) -> int:
-                with sqlite3.connect(str(settings.get_database_path())) as conn:
-                    row = conn.execute(
-                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE session_id = ?", (sid,)
-                    ).fetchone()
-                    return int(row[0]) if row else 0
-
-            def _rollback_failed_turn(sid: str, before_id: int) -> None:
-                with sqlite3.connect(str(settings.get_database_path())) as conn:
-                    conn.execute(
-                        "DELETE FROM chat_messages WHERE session_id = ? AND id > ?", (sid, before_id)
-                    )
-                    conn.commit()
 
             turn_counter = 0
 
             async def _ask(title: str, prompt: str, *, custom_session_id: str | None = None) -> dict[str, Any]:
                 nonlocal turn_counter
                 if not use_deterministic and turn_counter > 0:
-                    await asyncio.sleep(4.0)  # Gentle RPM pacing for free-tier live LLM API
+                    await asyncio.sleep(5.0)  # Gentle RPM pacing for free-tier live LLM API
                 turn_counter += 1
                 target_sid = custom_session_id or session_id
-                before_id = _snapshot_last_msg_id(target_sid)
+                before_id = get_last_chat_message_id(target_sid)
                 resp = await client.post(
                     "/api/chat",
                     headers=headers,
@@ -150,8 +140,8 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                 # so multi-turn session history is NEVER contaminated by fallback formatting/IDs!
                 if not use_deterministic and data.get("llm_provider") == "deterministic-fallback":
                     retried = True
-                    _rollback_failed_turn(target_sid, before_id)
-                    await asyncio.sleep(8.0)
+                    delete_chat_messages_after(target_sid, before_id)
+                    await asyncio.sleep(10.0)
                     resp = await client.post(
                         "/api/chat",
                         headers=headers,

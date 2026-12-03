@@ -406,3 +406,81 @@ def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metad
     )
     assert 'page="3"' in xml
     assert 'citation="[FAQ-RETAIL-001 | v1.1 | Dormancy | p.3 | Effective 2026-06-15]"' in xml
+
+
+def test_round6_guardrails_citations_iso_amounts_sections_and_partial_abstention() -> None:
+    """Verify space/paren citation stripping, safe banking parentheticals, >=4-char sections, ISO amounts, and partial success."""
+    retrieved = [
+        {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "Domestic Wire Transfers",
+            "page": None,
+            "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers.",
+        }
+    ]
+
+    # 1. Space-delimited and parenthesized fake citations stripped while safe banking acronyms preserved
+    for fake in (
+        "The fee is $20.00 [POL WIRE 999 | v1.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        "The fee is $20.00 [POL WIRE 999].",
+        "The fee is $20.00 (POL-WIRE-999 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01).",
+        "The fee is $20.00 (POL-WIRE-999).",
+    ):
+        res = verify_citations(fake, retrieved, abstained=False)
+        assert res.hallucinated_doc_ids, f"Failed to flag hallucinated citation in: {fake}"
+        assert "POL-WIRE-999" not in res.text and "POL WIRE 999" not in res.text
+        assert "**Verified Sources:**" not in res.text
+
+    safe_parens = verify_citations(
+        "Converted using standard (ISO-4217) rules and verified (SHA-256) with $20.00 fee (USD 20.00) "
+        "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert not safe_parens.hallucinated_doc_ids
+    assert "(ISO-4217)" in safe_parens.text and "(SHA-256)" in safe_parens.text and "(USD 20.00)" in safe_parens.text
+
+    # 2. >=4-char word-aligned section check rejects 3-char 'tra' and partial prefix 'tran', accepts 'Transfers'
+    for bad_sec in ("tra", "tran"):
+        sec_fail = verify_citations(
+            f"The fee is $20.00 [POL-WIRE-002 | v2.0 | {bad_sec} | Effective 2026-07-01].",
+            retrieved,
+            abstained=False,
+        )
+        assert "CITATION_METADATA_MISMATCH" in sec_fail.flags
+    sec_ok = verify_citations(
+        "The fee is $20.00 [POL-WIRE-002 | v2.0 | Transfers | Effective 2026-07-01].",
+        retrieved,
+        abstained=False,
+    )
+    assert "CITATIONS_VERIFIED" in sec_ok.flags
+
+    # 3. ISO currency numeric verification runs on tool_output_texts even when retrieved_citations is empty
+    fx_json = '{"from_currency":"USD","to_currency":"AED","original_amount":"5420.75","converted_amount":"19907.70","rate":"3.6725"}'
+    iso_bad = verify_citations(
+        "Your balance is USD 9999.",
+        [],
+        abstained=False,
+        tool_output_texts=[fx_json],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in iso_bad.flags
+    assert "$9999" in iso_bad.unverified_claims
+
+    iso_ok = verify_citations(
+        "Your balance USD 5,420.75 equals AED 19,907.70 at rate 1 USD = 3.6725 AED.",
+        [],
+        abstained=False,
+        tool_output_texts=[fx_json],
+    )
+    assert iso_ok.unverified_claims == ()
+
+    # 4. Partial composite balance + FX outage is NOT falsely classified as full voluntary abstention
+    partial_msg = (
+        "Your checking balance in ACC-A2 is $1,820.00. However, the live FX rate provider "
+        "is currently unavailable, so I cannot convert it to EUR right now."
+    )
+    assert detect_voluntary_abstention(partial_msg, has_partial_success=True) is False
+    assert detect_voluntary_abstention("FX rate provider is currently unavailable.", has_partial_success=False) is True

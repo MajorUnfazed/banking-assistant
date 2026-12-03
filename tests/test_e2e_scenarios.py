@@ -601,3 +601,45 @@ async def test_per_ip_login_rate_limit_blocks_credential_stuffing_across_account
             )
             assert blocked.status_code == 429
             assert "network" in blocked.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_round6_deterministic_fx_companion_rag_and_sanitized_account_error() -> None:
+    """Verify compound direct FX + policy queries invoke companion RAG and format_account_error sanitizes Pydantic errors."""
+    from backend.deterministic_fallback import format_account_error
+    from backend.mcp_client import MCPToolResult
+
+    noisy_err = MCPToolResult(
+        server="account",
+        tool_name="get_recent_transactions",
+        ok=False,
+        data=None,
+        error_code="INVALID_PARAMS",
+        error_message=(
+            "1 validation error for get_recent_transactions\n"
+            "limit\n"
+            "  Input should be greater than or equal to 1 [type=greater_than_equal, input_value=-5, input_type=int]\n"
+            "For further information visit https://errors.pydantic.dev/2.10/v/greater_than_equal"
+        ),
+        latency_ms=1.0,
+    )
+    formatted_err = format_account_error(noisy_err, "transactions")
+    assert "errors.pydantic.dev" not in formatted_err
+    assert "type=" not in formatted_err
+    assert "greater than or equal to 1" in formatted_err
+
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            resp = await client.post(
+                "/api/chat",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": "Convert 500 USD to EUR and what is the retail international wire fee?"},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            servers = {ev["server"] for ev in data["tool_events"]}
+            assert {"fx", "rag"}.issubset(servers)
+            assert "EUR" in data["answer"]
+            assert any(c["document_id"] == "POL-WIRE-002" for c in data["citations"])
