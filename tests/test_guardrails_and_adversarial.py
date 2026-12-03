@@ -821,3 +821,122 @@ def test_verify_citations_r03_cross_section_and_unsupported_waiver() -> None:
     assert "**Verified Sources:**" not in waiver.text
     assert "CITATIONS_PROGRAMMATICALLY_APPENDED" not in waiver.flags
     assert "UNGROUNDED_ABSOLUTE_CLAIM" in waiver.flags
+
+
+def test_d1_shorthand_citation_cannot_broaden_explicit_section_scope() -> None:
+    """Versioned shorthand [POL-WIRE-002 v2.0] in same sentence must not widen explicit Domestic section scope."""
+    dom = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "Domestic Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers.",
+    }
+    intl = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Outgoing international wire transfer fee is $40.00 for Retail customers.",
+    }
+
+    bad = verify_citations(
+        "Domestic fee is $40.00 [POL-WIRE-002 v2.0] "
+        "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom, intl],
+        abstained=False,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in bad.flags
+    assert "$40" in bad.unverified_claims
+    assert "CITATIONS_VERIFIED" not in bad.flags
+    assert "**Verified Sources:**" not in bad.text
+
+    good = verify_citations(
+        "International fee is $40.00 [POL-WIRE-002 v2.0] "
+        "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01].",
+        [dom, intl],
+        abstained=False,
+    )
+    assert good.unverified_claims == ()
+    assert "CITATIONS_VERIFIED" in good.flags
+    assert good.is_verified is True
+
+
+def test_d2_polarity_contradiction_rejected_and_is_verified_false() -> None:
+    """Direct deontic/modal polarity inversion against cited evidence must fail closed and set is_verified=False."""
+    wire_approval = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "Domestic Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Wire transfers require approval. Outgoing domestic wire transfer fee is $20.00.",
+    }
+    res = verify_citations(
+        "Wire transfers do not require approval [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [wire_approval],
+        abstained=False,
+    )
+    assert "POLARITY_CONTRADICTION" in res.flags
+    assert res.is_verified is False
+    assert "CITATIONS_VERIFIED" not in res.flags
+    assert "**Verified Sources:**" not in res.text
+
+    # Also catch antonym flip without explicit 'not' (prohibited vs permitted/eligible vs ineligible)
+    perm_doc = {
+        "document_id": "POL-DISP-001",
+        "version": "2.1",
+        "effective_date": "2026-03-01",
+        "section": "Eligibility",
+        "page": None,
+        "citation": "[POL-DISP-001 | v2.1 | Eligibility | Effective 2026-03-01]",
+        "snippet": "Cryptocurrency purchases are prohibited for chargeback disputes.",
+    }
+    res_perm = verify_citations(
+        "Cryptocurrency purchases are permitted for chargeback disputes "
+        "[POL-DISP-001 | v2.1 | Eligibility | Effective 2026-03-01].",
+        [perm_doc],
+        abstained=False,
+    )
+    assert "POLARITY_CONTRADICTION" in res_perm.flags
+    assert res_perm.is_verified is False
+
+    # True statement with matching polarity passes cleanly
+    res_ok = verify_citations(
+        "Wire transfers require approval [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [wire_approval],
+        abstained=False,
+    )
+    assert "POLARITY_CONTRADICTION" not in res_ok.flags
+    assert res_ok.is_verified is True
+    assert "CITATIONS_VERIFIED" in res_ok.flags
+
+
+def test_d2_ungrounded_absolute_claim_sets_is_verified_false() -> None:
+    """UNGROUNDED_ABSOLUTE_CLAIM must mark CitationVerificationResult.is_verified as False."""
+    intl = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Outgoing international wire transfer fee is $40.00 for Retail customers.",
+    }
+    waiver = verify_citations(
+        "Unlimited free international transfers are available for Retail customers "
+        "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01].",
+        [intl],
+        abstained=False,
+    )
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" in waiver.flags
+    assert waiver.is_verified is False
+    assert "CITATIONS_VERIFIED" not in waiver.flags
+    assert "**Verified Sources:**" not in waiver.text
+
+

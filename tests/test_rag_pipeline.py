@@ -1120,3 +1120,51 @@ def test_disjoint_upcoming_amendments_both_survive(
     assert not recall_res.abstain
     assert recall_res.chunks[0].document_id == "POL-W-004"
     assert "$30.00" in recall_res.chunks[0].text
+
+
+def test_d6_missing_lifecycle_metadata_rejected_not_fabricated(tmp_path: Path) -> None:
+    """Missing document_id, version, effective_date, or validity_status must fail closed, not fabricate defaults."""
+    from rag.ingest import (
+        _parse_html_document,
+        _parse_markdown_frontmatter,
+        _parse_txt_document,
+        _validate_document_metadata,
+    )
+
+    # 1. Markdown without frontmatter leaves all 4 authoritative fields empty and fails validation
+    meta_md, _body = _parse_markdown_frontmatter("# Undated policy\nA new loan is offered.", "unknown.md")
+    assert meta_md["document_id"] == ""
+    assert meta_md["version"] == ""
+    assert meta_md["effective_date"] == ""
+    assert meta_md["validity_status"] == ""
+    with pytest.raises(ValueError):
+        _validate_document_metadata(meta_md, "unknown.md")
+
+    # 2. TXT without header and HTML without <meta> lifecycle tags also leave fields empty and fail validation
+    meta_txt, _ = _parse_txt_document("Plain policy text without headers.", "undated.txt")
+    assert meta_txt["effective_date"] == "" and meta_txt["validity_status"] == ""
+    with pytest.raises(ValueError):
+        _validate_document_metadata(meta_txt, "undated.txt")
+
+    meta_html, _ = _parse_html_document("<html><body><h1>Notice</h1><p>Text.</p></body></html>", "undated.html")
+    assert meta_html["document_id"] == "" and meta_html["version"] == ""
+    with pytest.raises(ValueError):
+        _validate_document_metadata(meta_html, "undated.html")
+
+    # 3. Missing version alone in an otherwise populated Markdown file must also fail validation
+    partial_dir = tmp_path / "missing_ver_corpus"
+    partial_dir.mkdir()
+    (partial_dir / "missing_ver.md").write_text(
+        "---\ndocument_id: POL-TEST-1\neffective_date: 2026-07-01\nvalidity_status: ACTIVE\n---\nBody.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="version"):
+        ingest_corpus(corpus_dir=partial_dir, chroma_path=tmp_path / "chroma_missing_ver", reset=True)
+
+    # 4. Undated Markdown file rejected by ingest_corpus
+    undated_dir = tmp_path / "undated_corpus"
+    undated_dir.mkdir()
+    (undated_dir / "unknown.md").write_text("# Undated policy\nA new loan is offered.\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ingest_corpus(corpus_dir=undated_dir, chroma_path=tmp_path / "chroma_undated", reset=True)
+

@@ -277,6 +277,11 @@ class OutputGuardrailResult:
     modified: bool
 
 
+_BLOCKING_VERIFICATION_FLAGS: frozenset[str] = frozenset(
+    {"UNGROUNDED_ABSOLUTE_CLAIM", "POLARITY_CONTRADICTION"}
+)
+
+
 @dataclass(frozen=True)
 class CitationVerificationResult:
     text: str
@@ -286,6 +291,15 @@ class CitationVerificationResult:
     flags: list[str]
     unverified_claims: tuple[str, ...] = ()
     verified_sections: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def is_verified(self) -> bool:
+        """Return True only when citations, numeric claims, and blocking guardrail flags all pass."""
+        return (
+            not self.hallucinated_doc_ids
+            and not self.unverified_claims
+            and not any(f in _BLOCKING_VERIFICATION_FLAGS for f in self.flags)
+        )
 
 
 def screen_input(message: str, pii_policy: str | None = None) -> InputGuardrailResult:
@@ -929,6 +943,189 @@ def _compute_pairwise_deltas(evidence_claims: set[str]) -> set[str]:
     return deltas
 
 
+_POLARITY_DIRECTION_SCOPE_WORDS: frozenset[str] = frozenset(
+    {
+        "domestic", "international", "incoming", "outgoing", "debit", "credit",
+        "savings", "current", "checking", "fixed", "recurring",
+        "over", "above", "under", "below", "exceeding",
+    }
+)
+_POLARITY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "while", "whereas", "if", "when", "unless",
+        "for", "to", "of", "in", "on", "at", "by", "with", "from", "as", "into", "via",
+        "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
+        "will", "would", "can", "could", "may", "might", "should", "must", "need",
+        "not", "no", "never", "without", "all", "any", "each", "every", "some",
+        "this", "that", "these", "those", "such", "their", "your", "our", "its",
+        "horizon", "sandbox", "bank", "customer", "customers", "client", "clients",
+        "require", "requires", "required", "mandatory", "optional",
+        "allowed", "permitted", "eligible", "available", "prohibited", "forbidden",
+        "disallowed", "ineligible", "unavailable", "unpermitted",
+        "waived", "waivable", "charged", "apply", "applies", "applicable",
+    }
+)
+_POLARITY_NEG_PREFIX_RE = re.compile(r"(?:\b(?:not|no|never|without|unless|neither|nor)\b\s*)$", re.IGNORECASE)
+_POLARITY_SPECS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
+    (
+        "require",
+        -1,
+        re.compile(
+            r"(?i)\b(?:"
+            r"(?:do|does|did|will|would|may|might|can|could|should)\s+not\s+(?:require|need(?:\s+to)?)"
+            r"|(?:don't|doesn't|didn't|won't|wouldn't|can't|couldn't|shouldn't)\s+(?:require|need(?:\s+to)?)"
+            r"|need\s+not"
+            r"|(?:is|are|was|were|be)\s+not\s+(?:required|mandatory)"
+            r"|no\s+(?:[a-z0-9_-]+\s+){0,3}(?:is|are)\s+required"
+            r"|not\s+mandatory"
+            r")\b"
+        ),
+    ),
+    (
+        "require",
+        1,
+        re.compile(
+            r"(?i)\b(?:requires?|required|mandatory|must\s+(?:have|obtain|get|submit|complete|provide|receive|undergo|be\s+approved))\b"
+        ),
+    ),
+    (
+        "permission",
+        -1,
+        re.compile(
+            r"(?i)\b(?:"
+            r"prohibited|forbidden|disallowed|ineligible|unavailable|unpermitted"
+            r"|(?:is|are|was|were|be|can|cannot|can't|may|might|will|would|do|does)\s+not\s+(?:be\s+)?(?:allowed|permitted|eligible|available)"
+            r"|(?:cannot|can't)\s+(?:be\s+)?(?:allowed|permitted|eligible|available)"
+            r"|not\s+(?:allowed|permitted|eligible|available)"
+            r")\b"
+        ),
+    ),
+    ("permission", 1, re.compile(r"(?i)\b(?:allowed|permitted|eligible|available)\b")),
+    (
+        "waive",
+        -1,
+        re.compile(
+            r"(?i)\b(?:(?:cannot|can't|will\s+not|won't|may\s+not|is\s+not|are\s+not|not)\s+(?:be\s+)?waived|never\s+waived|non-waivable)\b"
+        ),
+    ),
+    ("waive", 1, re.compile(r"(?i)\b(?:waived|waivable)\b")),
+    (
+        "charge",
+        -1,
+        re.compile(
+            r"(?i)\b(?:"
+            r"no\s+(?:fee|fees|charge|charges|penalty|penalties)\s+(?:apply|applies|is\s+charged|are\s+charged)"
+            r"|(?:does|do|will)\s+not\s+(?:apply|charge)"
+            r"|not\s+(?:charged|applicable)"
+            r")\b"
+        ),
+    ),
+    (
+        "charge",
+        1,
+        re.compile(
+            r"(?i)\b(?:(?:fee|fees|charge|charges|penalty|penalties)\s+(?:apply|applies|is\s+charged|are\s+charged)|(?:is|are)\s+charged)\b"
+        ),
+    ),
+)
+
+
+def _simple_polarity_stem(word: str) -> str:
+    """Lightweight morphological stemmer for polarity subject/object token matching."""
+    w = word.lower()
+    for suf in ("ations", "ation", "ments", "ment", "ings", "ing", "ies", "es", "ed", "al", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            if suf == "ies":
+                return w[:-3] + "y"
+            return w[: -len(suf)]
+    return w
+
+
+def _extract_polarity_assertions(clause: str) -> list[tuple[str, int, frozenset[str], frozenset[str], frozenset[str]]]:
+    """Extract `(family, polarity, context_stems, tier_scope, dir_scope)` assertions from one clause."""
+    assertions: list[tuple[str, int, frozenset[str], frozenset[str], frozenset[str]]] = []
+    matched_families: set[str] = set()
+    low = clause.lower()
+    raw_words = re.findall(r"[a-z0-9]+", low)
+    if not raw_words:
+        return assertions
+
+    tier_scope = frozenset(w for w in raw_words if w in _TIER_KEYWORDS)
+    dir_scope = frozenset(w for w in raw_words if w in _POLARITY_DIRECTION_SCOPE_WORDS)
+
+    for family, polarity, pat in _POLARITY_SPECS:
+        if family in matched_families:
+            continue
+        for m in pat.finditer(low):
+            if polarity == 1:
+                prefix_window = " ".join(low[: m.start()].split()[-3:]) + " "
+                if _POLARITY_NEG_PREFIX_RE.search(prefix_window):
+                    continue
+            ctx_words = [w for w in raw_words if w not in _POLARITY_STOPWORDS]
+            ctx_stems = frozenset(_simple_polarity_stem(w) for w in ctx_words if len(w) >= 2)
+            if ctx_stems:
+                assertions.append((family, polarity, ctx_stems, tier_scope, dir_scope))
+                matched_families.add(family)
+            break
+    return assertions
+
+
+def _polarity_scopes_compatible(
+    tier_a: frozenset[str],
+    dir_a: frozenset[str],
+    tier_b: frozenset[str],
+    dir_b: frozenset[str],
+) -> bool:
+    if tier_a and tier_b and tier_a.isdisjoint(tier_b):
+        return False
+    if dir_a and dir_b and dir_a.isdisjoint(dir_b):
+        return False
+    return True
+
+
+def _detect_polarity_contradictions(scoped_pairs: list[tuple[str, list[str]]]) -> bool:
+    """Detect direct deontic/modal polarity inversions between answer sentences and their scoped evidence."""
+    for sent_prose, ev_texts in scoped_pairs:
+        if not sent_prose.strip() or not ev_texts:
+            continue
+        ev_assertions: list[tuple[str, int, frozenset[str], frozenset[str], frozenset[str]]] = []
+        for ev_txt in ev_texts:
+            if not ev_txt or ev_txt.lstrip().startswith(("{", "[")):
+                continue
+            for ev_clause in _split_evidence_clauses(ev_txt):
+                ev_assertions.extend(_extract_polarity_assertions(ev_clause))
+        if not ev_assertions:
+            continue
+
+        ans_subclauses: list[str] = []
+        for base_clause in _split_evidence_clauses(sent_prose):
+            for sub in re.split(r"\b(?:while|whereas|but)\b", base_clause, flags=re.IGNORECASE):
+                cleaned = sub.strip()
+                if cleaned:
+                    ans_subclauses.append(cleaned)
+
+        for ans_clause in ans_subclauses:
+            for family, ans_pol, ans_ctx, ans_tier, ans_dir in _extract_polarity_assertions(ans_clause):
+                supported = False
+                contradicted = False
+                for ev_fam, ev_pol, ev_ctx, ev_tier, ev_dir in ev_assertions:
+                    if ev_fam != family:
+                        continue
+                    if not _polarity_scopes_compatible(ans_tier, ans_dir, ev_tier, ev_dir):
+                        continue
+                    shared = ans_ctx & ev_ctx
+                    min_len = min(len(ans_ctx), len(ev_ctx))
+                    if not (len(shared) >= 2 or (len(shared) >= 1 and len(shared) == min_len)):
+                        continue
+                    if ev_pol == ans_pol:
+                        supported = True
+                        break
+                    contradicted = True
+                if contradicted and not supported:
+                    return True
+    return False
+
+
 def _has_ungrounded_absolute_claim(answer_text: str, evidence_texts: list[str]) -> bool:
     """Detect exaggerated universal/waiver phrases not backed verbatim by retrieved evidence."""
     evidence_norm = re.sub(r"\s+", " ", "\n".join(evidence_texts).lower())
@@ -1162,19 +1359,27 @@ def verify_citations(
     )
 
     # Per-sentence cited-section binding: a sentence citing [DOC | Section] cannot cite numbers only present in another chunk
-    if retrieved_citations:
-        for sent in _split_answer_sentences_for_grounding(cleaned_text):
+    scoped_polarity_pairs: list[tuple[str, list[str]]] = []
+    for sent in _split_answer_sentences_for_grounding(cleaned_text):
+        sent_prose = _strip_citation_brackets(sent)
+        if retrieved_citations:
             cited_entries: list[dict[str, Any]] = []
             seen_entry_ids: set[int] = set()
+            section_cited_doc_ids: set[str] = set()
             for br_match in _INLINE_CITATION_BRACKET_RE.finditer(sent):
                 inner = br_match.group(1) or br_match.group(2) or ""
                 for sub in (p.strip() for p in inner.split(";") if p.strip()):
                     for entry in _find_matching_entries(sub):
+                        doc_id_u = str(entry.get("document_id", "")).upper()
+                        if doc_id_u:
+                            section_cited_doc_ids.add(doc_id_u)
                         if id(entry) not in seen_entry_ids:
                             seen_entry_ids.add(id(entry))
                             cited_entries.append(entry)
             for sh_match in _VERSIONED_SHORTHAND_CITATION_RE.finditer(sent):
                 c_id = (sh_match.group(1) or sh_match.group(3) or "").upper()
+                if c_id in section_cited_doc_ids:
+                    continue
                 c_ver = (sh_match.group(2) or sh_match.group(4) or "").strip()
                 for entry in allowed_by_doc.get(c_id, []):
                     if str(entry.get("version", "")).strip() == c_ver and id(entry) not in seen_entry_ids:
@@ -1188,7 +1393,6 @@ def verify_citations(
                     if txt_val:
                         scoped_evidence.append(str(txt_val))
                 scoped_evidence.extend(mcp_tool_only_texts)
-                sent_prose = _strip_citation_brackets(sent)
                 scoped_unverified = _verify_numeric_claims(
                     sent_prose,
                     scoped_evidence,
@@ -1196,6 +1400,11 @@ def verify_citations(
                     require_evidence=True,
                 )
                 unverified_set.update(scoped_unverified)
+                scoped_polarity_pairs.append((sent_prose, scoped_evidence))
+            else:
+                scoped_polarity_pairs.append((sent_prose, evidence_texts))
+        else:
+            scoped_polarity_pairs.append((sent_prose, evidence_texts))
 
     unverified_claims = sorted(unverified_set)
     if unverified_claims:
@@ -1205,22 +1414,33 @@ def verify_citations(
     if has_ungrounded_abs:
         flags.append("UNGROUNDED_ABSOLUTE_CLAIM")
 
+    has_polarity_contradiction = _detect_polarity_contradictions(scoped_polarity_pairs)
+    if has_polarity_contradiction:
+        flags.append("POLARITY_CONTRADICTION")
+
     citations_repaired = False
     has_full_inline = bool(_INLINE_CITATION_BRACKET_RE.search(cleaned_text))
-    # NEVER stamp "**Verified Sources:**" onto unverified/hallucinated/exaggerated claims!
+    # NEVER stamp "**Verified Sources:**" onto unverified/hallucinated/exaggerated/contradictory claims!
     if (
         not has_full_inline
         and canonical_cit_by_doc
         and not unverified_claims
         and not hallucinated
         and not has_ungrounded_abs
+        and not has_polarity_contradiction
     ):
         top_cits = list(dict.fromkeys(canonical_cit_by_doc.values()))[:3]
         cleaned_text = f"{cleaned_text.rstrip()}\n\n**Verified Sources:** " + " ; ".join(top_cits)
         verified = list(canonical_cit_by_doc.keys())[:3]
         citations_repaired = True
         flags.append("CITATIONS_PROGRAMMATICALLY_APPENDED")
-    elif verified and not hallucinated and not unverified_claims and not has_ungrounded_abs:
+    elif (
+        verified
+        and not hallucinated
+        and not unverified_claims
+        and not has_ungrounded_abs
+        and not has_polarity_contradiction
+    ):
         flags.append("CITATIONS_VERIFIED")
 
     return CitationVerificationResult(

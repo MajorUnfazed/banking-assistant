@@ -743,6 +743,58 @@ class BankingOrchestrator:
                     used_category_filter=bool(cat_arg),
                 )
 
+            if hasattr(self._retriever, "check_query_grounding"):
+                orig_ungrounded = await asyncio.to_thread(
+                    self._retriever.check_query_grounding,
+                    user_message,
+                )
+                if orig_ungrounded is not None:
+                    ooc_notice = f"No active Horizon Sandbox Bank policy covers '{orig_ungrounded}'."
+                    ooc_res = RetrievalResult(
+                        query=user_message,
+                        chunks=[],
+                        obsolete_chunks=[],
+                        abstain=True,
+                        abstain_reason="INSUFFICIENT_EVIDENCE",
+                        superseded_notice=ooc_notice,
+                        conflict_detected=False,
+                        is_comparison=False,
+                        latency_ms=0.0,
+                        as_of_date=fn_args.get("as_of_date"),
+                    )
+                    local_events.append(
+                        {
+                            "tool_name": "search_banking_knowledge",
+                            "server": "rag",
+                            "status": "stale",
+                            "latency_ms": 0.0,
+                            "summary": f"Abstained (INSUFFICIENT_EVIDENCE) for {orig_ungrounded}",
+                        }
+                    )
+                    local_flags.append("OOC_USER_QUERY_BLOCKED")
+                    ooc_payload = json.dumps(
+                        {
+                            "abstain": True,
+                            "abstain_reason": "INSUFFICIENT_EVIDENCE",
+                            "superseded_notice": ooc_notice,
+                            "message": ooc_notice,
+                            "chunks": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    return _ToolCallOutcome(
+                        tool_call_id=tc.id,
+                        tool_payload=ooc_payload,
+                        rag_result=ooc_res,
+                        mcp_result=None,
+                        active_citations=local_active,
+                        obsolete_citations=local_obsolete,
+                        evidence_texts=local_evidence,
+                        tool_events=local_events,
+                        flags=local_flags,
+                        used_category_filter=bool(cat_arg),
+                    )
+
             rag_res, payload = await asyncio.to_thread(
                 self._run_rag_tool,
                 str(fn_args.get("query") or user_message),
@@ -972,11 +1024,11 @@ class BankingOrchestrator:
                 has_partial_success=has_partial_success,
             )
 
-        # If skip-RAG OR post-RAG verification caught hallucinated citations or ungrounded numbers,
+        # If skip-RAG OR post-RAG verification caught hallucinated citations, ungrounded claims, or blocking flags,
         # give the LLM ONE grounded revision turn with verified XML sources (omitting `tools`/`tool_choice`)
         needs_grounded_revision = (
             not abstained
-            and (cit_check.hallucinated_doc_ids or cit_check.unverified_claims)
+            and not cit_check.is_verified
             and (forced_rag_payload is not None or had_active_rag or had_non_rag_success)
         )
         if needs_grounded_revision:
@@ -1030,7 +1082,7 @@ class BankingOrchestrator:
                         )
                     cit_check = revised_check
                     abstained = rev_abstained
-                    if not revised_check.hallucinated_doc_ids and not revised_check.unverified_claims:
+                    if revised_check.is_verified:
                         flags.append("GROUNDED_REVISION_APPLIED")
             except Exception as exc:
                 logger.warning("Grounded revision turn failed (%s); applying fail-closed output gate.", exc)
@@ -1039,8 +1091,7 @@ class BankingOrchestrator:
             if cf not in flags:
                 flags.append(cf)
 
-        is_verified = (not cit_check.hallucinated_doc_ids) and (not cit_check.unverified_claims)
-        if not is_verified:
+        if not cit_check.is_verified:
             return self._build_fail_closed_unverified_response(
                 mcp_tool_summaries=mcp_tool_summaries,
                 evidence_texts=evidence_texts,
@@ -1102,8 +1153,7 @@ class BankingOrchestrator:
         for cf in cit_check.flags:
             if cf not in flags:
                 flags.append(cf)
-        is_verified = (not cit_check.hallucinated_doc_ids) and (not cit_check.unverified_claims)
-        if not is_verified:
+        if not cit_check.is_verified:
             return self._build_fail_closed_unverified_response(
                 mcp_tool_summaries=mcp_tool_summaries,
                 evidence_texts=evidence_texts,
@@ -1327,6 +1377,7 @@ class BankingOrchestrator:
             history=history,
             correlation_id=correlation_id,
             customer_context=customer_context,
+            session_token=session_token,
         )
 
     async def _run_deterministic(
@@ -1339,6 +1390,9 @@ class BankingOrchestrator:
         customer_context: dict[str, Any] | None = None,
         session_token: str | None = None,
     ) -> OrchestratorResponse:
+        mcp_evidence_texts: list[str] = []
+        mcp_summaries: list[str] = []
+
         async def _bound_mcp(
             tool_name: str,
             arguments: dict[str, Any],
@@ -1346,7 +1400,7 @@ class BankingOrchestrator:
             corr_id: str,
             tool_events_out: list[dict[str, Any]],
         ) -> tuple[MCPToolResult, str]:
-            return await self._run_mcp_tool(
+            res, payload = await self._run_mcp_tool(
                 tool_name,
                 arguments,
                 bound_cif,
@@ -1354,6 +1408,10 @@ class BankingOrchestrator:
                 tool_events_out,
                 session_token=session_token,
             )
+            if res.ok and res.data is not None:
+                mcp_evidence_texts.append(json.dumps(res.data, ensure_ascii=False))
+                mcp_summaries.append(_format_mcp_summary(res.tool_name, res.data))
+            return res, payload
 
         answer, citations, tool_events, abstained, flags = await run_deterministic_fallback(
             cif_number=cif_number,
@@ -1364,6 +1422,28 @@ class BankingOrchestrator:
             run_rag_fn=self._run_rag_tool,
             run_mcp_fn=_bound_mcp,
         )
+        citation_verified = True
+        if citations and not abstained:
+            cit_check = verify_citations(
+                answer,
+                citations,
+                abstained=False,
+                tool_output_texts=mcp_evidence_texts,
+                has_partial_success=any(ev.get("server") in {"account", "fx"} for ev in tool_events),
+            )
+            for cf in cit_check.flags:
+                if cf not in flags:
+                    flags.append(cf)
+            citation_verified = cit_check.is_verified
+            if not citation_verified:
+                return self._build_fail_closed_unverified_response(
+                    mcp_tool_summaries=mcp_summaries,
+                    evidence_texts=mcp_evidence_texts,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used="deterministic-fallback",
+                )
+            answer = cit_check.text
         return OrchestratorResponse(
             answer=answer,
             citations=citations,
@@ -1371,7 +1451,7 @@ class BankingOrchestrator:
             abstained=abstained,
             guardrail_flags=flags,
             llm_provider="deterministic-fallback",
-            citation_verified=True,
+            citation_verified=citation_verified,
         )
 
     async def handle_turn(

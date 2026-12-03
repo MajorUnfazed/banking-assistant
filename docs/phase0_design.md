@@ -1,7 +1,7 @@
 # Architecture, Technical Design & Contracts — Phases 1 & 2
 
 **Project:** Horizon Sandbox Bank — Intelligent Conversational Banking Assistant  
-**Updated:** 2026-12-03 (Synchronized with Round 9 post-remediation Phases 1 & 2 implementation)
+**Updated:** 2026-12-04 (Synchronized with Round 10 final polish `D1`–`D7` implementation)
 
 ---
 
@@ -10,7 +10,7 @@
 ```
 shared/                         # Low-level core (no imports from backend/rag/mcp_servers)
 ├── config.py                   # Validated pydantic-settings (RAG_REFERENCE_DATE="today" default; pinned "2026-12-02" in sandbox eval/tests), role-scoped secrets (HORIZON_SERVICE_ROLE / HORIZON_SETTINGS_NO_ENV_FILE)
-├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + parent-hash MCP delegation, logout retry check, dot/Amex/context PII masking, CIF audit pseudonymization
+├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + parent-hash MCP delegation, logout retry check, value-validated JSON/audit key exemptions (_is_safe_exempt_field_value), dot/Amex/context PII masking, CIF audit pseudonymization
 └── fx_state.py                 # PID+UUID atomic runtime FX stale/outage override store
 
 data/                           # Synthetic SQLite ledger & multi-format public policy corpus
@@ -19,23 +19,23 @@ data/                           # Synthetic SQLite ledger & multi-format public 
 └── corpus/                     # 27 files: 18 .md, 1 .html (with <table>), 1 .txt, 7 .pdf (71 token-bounded chunks)
 
 rag/                            # Phase 1 — Hybrid Neural-Reranked Temporal RAG Pipeline
-├── ingest.py                   # YAML (strict ValueError)/HTML-table/PDF/TXT parsers, CHUNKER_VERSION="v2.4", strict <=240-token cap (header <=80 + binary word split), metadata+text content_hash, amends_topics, Path.resolve() release & unconditional HNSW cleanup
+├── ingest.py                   # YAML (strict ValueError)/HTML-table/PDF/TXT parsers (zero fabricated lifecycle defaults; required document_id/version/effective_date/validity_status), CHUNKER_VERSION="v2.4", strict <=240-token cap (header <=80 + binary word split), metadata+text content_hash, amends_topics, Path.resolve() release & unconditional HNSW cleanup
 ├── bm25.py                     # Pure-Python BM25Okapi inverted index with stemming, banking synonyms (incl. dispute acknowledgment/written) & coverage
 ├── temporal.py                 # Temporal intent extraction (ISO, DMY, multi-date MDY/DMY/Month-Year diffs, extract_version_diff_upper_date()) & all-status effective-date bounds
 ├── grounding.py                # Corpus-driven OOC entity grounding & clause-level topic-scoped active numeric/time/duration conflict detector
-└── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, strong_ce_rescue, & amends_topics metadata roll-forward
+└── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, strong_ce_rescue, check_query_grounding(), & amends_topics metadata roll-forward
 
 mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio Servers
-├── fx_server.py                # Live ECB/Frankfurter API (strict base=USD, non-missing non-future date <=5d, FX_LIVE_STALE_OBSERVATION_SOURCE, 24h max warm stale cache) + PEGGED_CURRENCIES={"AED"} attribution, pre-rounding Decimal ISO-4217, 3 tools
+├── fx_server.py                # Live ECB/Frankfurter API (strict base=USD, USD==1 rates check, strict YYYY-MM-DD non-future UTC date <=5d, FX_LIVE_STALE_OBSERVATION_SOURCE, 24h max warm stale cache) + PEGGED_CURRENCIES={"AED"} attribution, pre-rounding Decimal ISO-4217, 3 tools
 └── account_server.py           # DB-exists pre-check + strict ?mode=ro SQLite, split-key + parent-session-revoked (pth) MCP JWT verify, decrypts all financial/PII columns, Python literal merchant_query filter, 4 read-only tools
 
 backend/                        # FastAPI Boundary & Agent Orchestration
 ├── main.py                     # Modular route groups, lifespan ensure_db_schema_migrated(), retry-resilient 503 logout revocation, pseudonymized audit logs, synchronized canonical account (10/60s) + per-IP (25/60s) rate limits w/ Retry-After
-├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading, step-0 OOC lock, final-step grounded revision + fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate
+├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading across all fallbacks, pre-rewrite check_query_grounding() OOC guard, final-step revision + cit_check.is_verified fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate (incl. _run_deterministic RAG)
 ├── deterministic_fallback.py   # Modular real-tool composite multi-tool fallback engine (strict requested_type account matching, companion RAG, sanitized errors)
 ├── mcp_client.py               # Least-privilege per-server allowlisted subprocess env (_build_fx_mcp_env / _build_account_mcp_env), parent-bound MCP JWT minting, _PersistentServerWorker
-├── guardrails.py               # Input screening (email, dot/Amex PAN, lower IN_PAN, context acct), strip_model_thoughts(), Decimal/signed/multi-tier/cited-section verify_citations(), waiver auto-append guard
-├── db.py                       # WAL SQLite queries, transactional ensure_db_schema_migrated() + VACUUM, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
+├── guardrails.py               # Input screening, strip_model_thoughts(), deterministic 3-layer verify_citations() (authenticity + shorthand section isolation, Decimal/signed/multi-tier/cited-section numeric grounding, POLARITY_CONTRADICTION & UNGROUNDED_ABSOLUTE_CLAIM via .is_verified — non-NLI)
+├── db.py                       # SQLite queries, transactional ensure_db_schema_migrated() + logical VACUUM/WAL compaction, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
 ├── schemas.py                  # Pydantic v2 REST request/response contracts
 └── audit.py                    # Pseudonymized & masked JSONL API audit logger (logs/audit.jsonl)
 
@@ -52,7 +52,7 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ### 2.1 Multi-Format Ingestion & Token-Aware Chunking (`rag/ingest.py`)
 - **Formats:** `.md` (PyYAML `yaml.safe_load` frontmatter, `##` & `###` section paths), `.html`/`.htm` (BeautifulSoup stripping `script/style/nav/footer`, preserving `h1..h6`/non-`<section>` blocks and lowercase `<meta>` tags, deduplicating nested `<section>` tags, converting `<table>` into atomic pipe-delimited rows, and preserving `<dl>`/`<div>`/`<p>`/`<li>`), `.txt` (strict `document_id` / multi-key header threshold + paragraph/section split), and `.pdf` (`pypdf` with generic repeated running header/footer removal, generic ALL-CAPS & numbered multi-section-per-page splitting, and expanded compound-prefix-safe soft-hyphen unwrapping), discovered recursively via `rglob("*")`.
 - **Token Budget (`<= 240` tokens incl. contextual header):** `all-MiniLM-L6-v2` silently truncates inputs exceeding `256` WordPiece tokens. `_chunk_section_text_tokens()` and `_hard_cap_chunk()` cap headers (`<= 80` tokens via `_cap_header_prefix()`), measure exact tokenizer length of `header_prefix + body`, split strictly on sentence/bullet boundaries (`max_tokens=200`, `overlap_tokens=30`), and binary-search character slices on unbroken tokens (`_split_long_word_by_tokens()`). Verified invariant across all **71** chunks: **`max_tokens = 224 <= 240` (zero truncated chunks)**.
-- **Honest Page Metadata, Strict YAML & Lifecycle Validation:** PDF chunks store real 1-based page numbers (`page >= 1`, `.gitattributes` `binary` preserving xref offsets); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Malformed Markdown YAML frontmatter AND invalid `document_id` / `validity_status` / ISO `effective_date` / `expiry_date < effective_date` raise `ValueError` at ingest time (and `is_chunk_effective_on()` fails closed on unknown statuses or invalid dates). Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions coexist cleanly.
+- **Honest Page Metadata, Strict YAML & Lifecycle Validation:** PDF chunks store real 1-based page numbers (`page >= 1`, `.gitattributes` `binary` preserving xref offsets); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Parsers leave omitted lifecycle metadata empty (`""`) with zero fabricated defaults, and `_validate_document_metadata()` raises `ValueError` at ingest time for missing/invalid `document_id`, `version`, `validity_status`, ISO `effective_date`, or `expiry_date < effective_date` (while `is_chunk_effective_on()` fails closed on unknown statuses or invalid dates). Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions coexist cleanly.
 - **Idempotent Incremental Sync & Lifecycle:** Each chunk stores metadata-inclusive `content_hash` (canonical JSON over `{text, deterministic metadata}` excluding `ingested_at`/`content_hash`), `amends_topics`, `source_path`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts metadata-only or text changes cleanly (auto-resetting on chunker or model drift); `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes, **`CHUNKER_VERSION = "v2.4"`**, and **`embedding_model`**; `delete_document()` deletes by `document_id` and cleans both `source_path` and `source` keys (with legacy basename fallback for nested subdirectories) in the manifest; `_release_chroma_system()` matches via `Path.resolve()` equality and `_cleanup_orphaned_hnsw_dirs()` runs on **both** `reset=True` and `reset=False` (verified single UUID directory).
 
 ### 2.2 Hybrid Retrieval & Neural Reranking (`Chroma HNSW` + `BM25Okapi` + `RRF` + `CrossEncoder`) (`rag/bm25.py`, `rag/grounding.py`, `rag/retriever.py`)
@@ -70,7 +70,7 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 
 ## 3. SQLite Schema & Application-Level Encryption at Rest (`data/seed_db.py`, WAL Mode + Foreign Keys)
 
-> **Encryption-at-Rest Boundary:** **All** sensitive PII, financial, and chat columns (`customers.full_name`, `customers.email`, `customers.mobile_number`, `accounts.account_number`, `accounts.balance`, `cards.credit_limit`, `transactions.amount`, `transactions.merchant`, `chat_messages.content`, and `chat_messages.metadata_json`) are Fernet-encrypted (`enc:v1:` prefix) using `CARD_ENCRYPTION_KEY`, paired with an HMAC-SHA256 `email_hash` blind index on `customers` and Fernet-encrypted `cards.encrypted_card_number`. `ensure_db_schema_migrated()` upgrades legacy SQLite databases transactionally and compacts freed/WAL pages via `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`. Full-database/volume encryption (SQLCipher or KMS volumes) remains an infrastructure deployment layer outside the local sandbox.
+> **Encryption-at-Rest Boundary:** **All** sensitive PII, financial, and chat columns (`customers.full_name`, `customers.email`, `customers.mobile_number`, `accounts.account_number`, `accounts.balance`, `cards.credit_limit`, `transactions.amount`, `transactions.merchant`, `chat_messages.content`, and `chat_messages.metadata_json`) are Fernet-encrypted (`enc:v1:` prefix) using `CARD_ENCRYPTION_KEY`, paired with an HMAC-SHA256 `email_hash` blind index on `customers` and Fernet-encrypted `cards.encrypted_card_number`. `ensure_db_schema_migrated()` upgrades legacy SQLite databases transactionally and performs logical SQLite compaction via `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` when legacy plaintext rows are migrated (clearing freed/WAL SQLite pages inside the DB file; logical database compaction rather than full-disk forensic erasure). Full-database/volume encryption (SQLCipher or KMS volumes) remains an infrastructure deployment layer outside the local sandbox.
 
 ```sql
 CREATE TABLE customers (
@@ -175,7 +175,7 @@ sequenceDiagram
 | `GET /api/auth/me` | Bearer JWT | — | `MeResponse` | Decrypted & masked profile, accounts, encrypted-at-rest masked cards |
 | `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists normalized UTC SHA-256 hash to `revoked_tokens` (fail-closed `503` on persistence failure with retry resilience via `verify_cif_token_for_logout()`) |
 | `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, decrypts `enc:v1:` messages & `metadata_json`, latest-N chronological order |
-| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Screen input, parent-bound MCP delegation, step-0 OOC lock + final-step revision + `FAIL_CLOSED_UNVERIFIED_OUTPUT`, cited-section Decimal/signed `verify_citations()`, `verify_output()` |
+| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Screen input, parent-bound MCP delegation across all fallbacks, pre-rewrite `check_query_grounding()` OOC guard + final-step revision + `cit_check.is_verified` (`FAIL_CLOSED_UNVERIFIED_OUTPUT`), deterministic 3-layer `verify_citations()` (authenticity + shorthand isolation, Decimal/signed numeric grounding, deterministic polarity/absolute checks; non-NLI), `verify_output()` |
 | `GET /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | — | `FxModeResponse` | Returns `401` anonymous, `403` missing/wrong `X-Admin-Key` or unset `ADMIN_API_KEY` |
 | `POST /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, pseudonymizes CIF in audit |
 

@@ -68,6 +68,7 @@ CURRENCY_MINOR_UNITS: dict[str, int] = {
 }
 
 _ISO_4217_RE = re.compile(r"^[A-Z]{3}$")
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _STRICT_AMOUNT_RE = re.compile(r"^(?:(?:\d{1,3}(?:,\d{3})+)|\d+)(?:\.\d+)?$")
 _RATE_QUANT = Decimal("0.000001")
 
@@ -158,15 +159,26 @@ def _quant_for_currency(code: str) -> tuple[Decimal, int]:
     return quant, decimals
 
 
-def _is_obs_date_fresh(obs_date_str: str | None, today_utc: date) -> bool:
-    """Return True when `obs_date_str` is valid ISO YYYY-MM-DD, not future (> +1d), and <= MAX_FX_OBSERVATION_AGE_DAYS old."""
-    if not obs_date_str:
-        return False
+def _parse_strict_obs_date(raw_date: object) -> tuple[str, date] | None:
+    """Parse strict `YYYY-MM-DD` string date; return `(clean_str, parsed_date)` or None."""
+    if not isinstance(raw_date, str):
+        return None
+    obs_clean = raw_date.strip()
+    if not _STRICT_ISO_DATE_RE.fullmatch(obs_clean):
+        return None
     try:
-        parsed_obs = date.fromisoformat(obs_date_str)
+        return obs_clean, date.fromisoformat(obs_clean)
     except ValueError:
+        return None
+
+
+def _is_obs_date_fresh(obs_date_str: str | None, today_utc: date) -> bool:
+    """Return True when `obs_date_str` is strict ISO YYYY-MM-DD, not future (> today UTC), and <= MAX_FX_OBSERVATION_AGE_DAYS old."""
+    parsed = _parse_strict_obs_date(obs_date_str)
+    if parsed is None:
         return False
-    if parsed_obs > today_utc + timedelta(days=1):
+    _, parsed_obs = parsed
+    if parsed_obs > today_utc:
         return False
     return (today_utc - parsed_obs).days <= MAX_FX_OBSERVATION_AGE_DAYS
 
@@ -211,11 +223,11 @@ async def _fetch_live_usd_rates(
             raise ValueError(f"Unexpected FX base currency: {payload.get('base')!r}")
 
         raw_obs_date = payload.get("date")
-        if raw_obs_date is None or not str(raw_obs_date).strip():
-            raise ValueError("Live FX payload missing required 'date' field")
-        observation_date = str(raw_obs_date).strip()
-        parsed_obs = date.fromisoformat(observation_date)
-        if parsed_obs > now.date() + timedelta(days=1):
+        parsed = _parse_strict_obs_date(raw_obs_date)
+        if parsed is None:
+            raise ValueError(f"Live FX payload missing or invalid strict YYYY-MM-DD 'date': {raw_obs_date!r}")
+        observation_date, parsed_obs = parsed
+        if parsed_obs > now.date():
             raise ValueError(f"Future FX observation date rejected: {observation_date}")
 
         obs_stale = (now.date() - parsed_obs).days > MAX_FX_OBSERVATION_AGE_DAYS
@@ -229,7 +241,7 @@ async def _fetch_live_usd_rates(
         merged["USD"] = Decimal("1.000000")
         live_syms: set[str] = {"USD"}
         for code, val in raw_rates.items():
-            code_u = str(code).upper()
+            code_u = str(code).strip().upper()
             if code_u in USD_BASE_RATES:
                 try:
                     dec_val = Decimal(str(val))
@@ -237,6 +249,10 @@ async def _fetch_live_usd_rates(
                     raise ValueError(f"Non-numeric live FX rate for {code_u}: {val!r}") from exc
                 if not dec_val.is_finite() or dec_val <= Decimal("0"):
                     raise ValueError(f"Invalid non-positive live FX rate for {code_u}: {val!r}")
+                if code_u == "USD":
+                    if dec_val != Decimal("1"):
+                        raise ValueError(f"Invalid USD base normalization in FX payload: {dec_val}")
+                    continue
                 merged[code_u] = dec_val
                 live_syms.add(code_u)
         if len(live_syms) <= 1:

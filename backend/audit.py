@@ -11,6 +11,7 @@ from typing import Any
 from shared.config import settings
 from shared.security import (
     MaskingFilter,
+    _is_safe_exempt_field_value,
     mask_cif_for_audit,
     mask_cifs_in_audit_text,
     mask_payload,
@@ -53,9 +54,14 @@ def log_audit_event(
         else settings.resolve_path(override or settings.audit_log_path)
     )
     masked_payload = mask_payload(payload)
+    safe_corr_id = (
+        correlation_id
+        if _is_safe_exempt_field_value("correlation_id", correlation_id)
+        else mask_sensitive_text(correlation_id)
+    )
     record: dict[str, Any] = {
         "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "correlation_id": correlation_id,
+        "correlation_id": safe_corr_id,
         "cif_number": mask_cif_for_audit(cif_number),
         "event_type": event_type,
         "tools_called": list(tools_called),

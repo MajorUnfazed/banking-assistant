@@ -1109,3 +1109,311 @@ async def test_unverified_draft_fails_closed_after_failed_revision_or_exception(
         assert "$500" not in res_c.answer and "$700" not in res_c.answer
     finally:
         await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_d3_empty_completion_fallback_preserves_parent_session_token() -> None:
+    """Empty LLM completion falling back to _run_deterministic() must preserve parent session_token binding."""
+    from shared.security import create_cif_token, revoke_token
+
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        parent_token = create_cif_token("CIF10001")
+        revoke_token(parent_token)
+
+        empty_comp = _make_completion(content="", tool_calls=None)
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(return_value=empty_comp)
+
+        orig_call_acct = mcp_mgr.call_account_tool
+        observed_tokens: list[str | None] = []
+
+        async def _spy_call_acct(*args: Any, **kwargs: Any) -> Any:
+            observed_tokens.append(kwargs.get("session_token"))
+            return await orig_call_acct(*args, **kwargs)
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+            patch.object(mcp_mgr, "call_account_tool", side_effect=_spy_call_acct),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is my checking account balance?",
+                history=[],
+                correlation_id="corr-d3-empty-comp",
+                session_token=parent_token,
+            )
+
+        assert observed_tokens == [parent_token]
+        assert any(ev.get("status") == "denied" and ev.get("summary") == "UNAUTHORIZED" for ev in res.tool_events)
+        assert "1820.00" not in res.answer and "5420.75" not in res.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_d5_first_call_llm_query_rewrite_cannot_bypass_ooc_abstention() -> None:
+    """First-call LLM rewrite ('credit card interest rate') on an OOC user query must still abstain."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        retriever = BankingRAGRetriever()
+        orch = BankingOrchestrator(
+            retriever=retriever,
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+
+        # 1. Step-0 LLM immediately broadens the OOC user message into an in-corpus query
+        rewritten_step = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_rewrite",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "credit card interest rate"}),
+                )
+            ]
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(return_value=rewritten_step)
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the interest rate on a Horizon Sandbox Bank student credit card?",
+                history=[],
+                correlation_id="corr-d5-rewrite",
+            )
+        assert fake_client.chat.completions.create.await_count == 1
+        assert res.abstained is True
+        assert res.citations == []
+        assert "HARD_ABSTENTION_ENFORCED" in res.guardrail_flags
+
+        # 1b. Parallel rewritten RAG calls on an OOC query also immediately abstain
+        parallel_rewrites = _make_completion(
+            tool_calls=[
+                _make_tool_call("call_rag_p1", "search_banking_knowledge", json.dumps({"query": "credit card APR"})),
+                _make_tool_call("call_rag_p2", "search_banking_knowledge", json.dumps({"query": "annual fee"})),
+            ]
+        )
+        fake_client_parallel = MagicMock()
+        fake_client_parallel.chat.completions.create = AsyncMock(return_value=parallel_rewrites)
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_parallel),
+        ):
+            res_par = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the interest rate on a Horizon Sandbox Bank student credit card?",
+                history=[],
+                correlation_id="corr-d5-parallel",
+            )
+        assert fake_client_parallel.chat.completions.create.await_count == 1
+        assert res_par.abstained is True
+        assert res_par.citations == []
+        assert "HARD_ABSTENTION_ENFORCED" in res_par.guardrail_flags
+
+        # 2. Pure pronoun follow-up preserves multi-turn memory (check_query_grounding returns None)
+        assert retriever.check_query_grounding("What about its fees?") is None
+        followup_step = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_followup",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "Horizon Premier Rewards Credit Card annual fee"}),
+                )
+            ]
+        )
+        followup_ans = _make_completion(
+            content=(
+                "The Horizon Premier Rewards Credit Card has an annual fee of $195.00 "
+                "[PROD-CARD-PRM-001 | v2.1 | Eligibility & Annual Fee | Effective 2026-07-15]."
+            )
+        )
+        fake_client_followup = MagicMock()
+        fake_client_followup.chat.completions.create = AsyncMock(side_effect=[followup_step, followup_ans])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_followup),
+        ):
+            res_followup = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What about its fees?",
+                history=[
+                    {"role": "user", "content": "Tell me about Horizon Premier Rewards Credit Card"},
+                    {"role": "assistant", "content": "It is a premium rewards credit card."},
+                ],
+                correlation_id="corr-d5-followup",
+            )
+        assert res_followup.abstained is False
+        assert res_followup.citation_verified is True
+        assert "$195.00" in res_followup.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_d2_orchestrator_fails_closed_on_polarity_contradiction_and_ungrounded_absolute() -> None:
+    """Orchestrator must revise or fail closed on POLARITY_CONTRADICTION and UNGROUNDED_ABSOLUTE_CLAIM."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+
+        # Case A: UNGROUNDED_ABSOLUTE_CLAIM persists across revision -> fail closed
+        step1_a = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_pol",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "Horizon Premier Rewards Credit Card travel benefits"}),
+                )
+            ]
+        )
+        fake_abs_client = MagicMock()
+        abs_draft = _make_completion(
+            content=(
+                "Horizon Premier Rewards Credit Card offers unlimited free international transfers "
+                "[PROD-CARD-PRM-001 | v2.1 | Rewards Structure & Travel Benefits | Effective 2026-07-15]."
+            )
+        )
+        still_abs_rev = _make_completion(
+            content=(
+                "Always free international purchases and unlimited free perks apply "
+                "[PROD-CARD-PRM-001 | v2.1 | Rewards Structure & Travel Benefits | Effective 2026-07-15]."
+            )
+        )
+        fake_abs_client.chat.completions.create = AsyncMock(side_effect=[step1_a, abs_draft, still_abs_rev])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_abs_client),
+        ):
+            res_abs = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What are the Horizon Premier Rewards Credit Card travel benefits?",
+                history=[],
+                correlation_id="corr-d2-abs",
+            )
+        assert res_abs.citation_verified is False
+        assert res_abs.abstained is True
+        assert "UNGROUNDED_ABSOLUTE_CLAIM" in res_abs.guardrail_flags
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_abs.guardrail_flags
+        assert "unlimited free" not in res_abs.answer.lower()
+
+        # Case B: POLARITY_CONTRADICTION persists across revision -> fail closed
+        from rag.retriever import RetrievalResult, RetrievedChunk
+
+        wire_chunk = RetrievedChunk(
+            chunk_id="POL-WIRE-002__v2.0__c01",
+            document_id="POL-WIRE-002",
+            source="pol_wire_fees_v2.md",
+            version="2.0",
+            effective_date="2026-07-01",
+            expiry_date="",
+            validity_status="ACTIVE",
+            product_name="Wire Transfer Fee Policy",
+            product_category="transfers",
+            segment="All",
+            section="Domestic Wire Transfers",
+            page=None,
+            text="Wire Transfers Policy (POL-WIRE-002 v2.0) — Domestic Wire Transfers:\nWire transfers require approval. Fee is $20.00.",
+            citation="[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            score=0.95,
+            dense_score=0.92,
+            bm25_score=0.90,
+            superseded_by="",
+            conflict_group="",
+            amends_topics="",
+        )
+        stub_retriever = MagicMock()
+        stub_retriever.check_query_grounding.return_value = None
+        stub_retriever.retrieve.return_value = RetrievalResult(
+            query="wire approval",
+            chunks=[wire_chunk],
+            obsolete_chunks=[],
+            abstain=False,
+            abstain_reason=None,
+            superseded_notice=None,
+            conflict_detected=False,
+            is_comparison=False,
+            latency_ms=1.0,
+            as_of_date="2026-12-04",
+        )
+        orch_pol = BankingOrchestrator(
+            retriever=stub_retriever,
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1_wire = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag_wire",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "wire approval"}),
+                )
+            ]
+        )
+        bad_pol = _make_completion(
+            content=(
+                "Wire transfers do not require approval "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        still_bad_pol = _make_completion(
+            content=(
+                "Approval is not required for wire transfers "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        fake_pol_client = MagicMock()
+        fake_pol_client.chat.completions.create = AsyncMock(side_effect=[step1_wire, bad_pol, still_bad_pol])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_pol_client),
+        ):
+            res_pol = await orch_pol.handle_turn(
+                cif_number="CIF10001",
+                user_message="Do wire transfers require approval?",
+                history=[],
+                correlation_id="corr-d2-pol",
+            )
+        assert res_pol.citation_verified is False
+        assert res_pol.abstained is True
+        assert "POLARITY_CONTRADICTION" in res_pol.guardrail_flags
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_pol.guardrail_flags
+        assert "not require approval" not in res_pol.answer.lower()
+
+        # Case C: _run_deterministic() runs verify_citations() and sets citation_verified via cit_check.is_verified
+        orch_det = BankingOrchestrator(
+            retriever=stub_retriever,
+            mcp_client=mcp_mgr,
+            force_deterministic=True,
+        )
+        res_det = await orch_det.handle_turn(
+            cif_number="CIF10001",
+            user_message="Do wire transfers require approval?",
+            history=[],
+            correlation_id="corr-d2-det",
+        )
+        assert res_det.citation_verified is True
+        assert "CITATIONS_VERIFIED" in res_det.guardrail_flags
+    finally:
+        await mcp_mgr.close()
+
+
+

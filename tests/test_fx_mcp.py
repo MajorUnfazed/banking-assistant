@@ -465,3 +465,41 @@ async def test_fx_rejects_missing_date_future_date_and_wrong_base(monkeypatch: p
         _r_exp, _raw, _ts, src_exp, is_stale_exp, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
         assert src_exp == fx_server.FX_OFFLINE_FALLBACK_SOURCE
         assert is_stale_exp is True
+
+
+@pytest.mark.asyncio
+async def test_d7_rejects_corrupted_usd_base_rate_compact_date_and_tomorrow_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject non-unit USD in rates map, compact YYYYMMDD dates, and tomorrow (+1d) future dates."""
+    from datetime import UTC, datetime, timedelta
+
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    today = datetime.now(UTC).date()
+    today_iso = today.isoformat()
+    tomorrow_iso = (today + timedelta(days=1)).isoformat()
+    compact_today = today.strftime("%Y%m%d")
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    for bad_payload in (
+        {"base": "USD", "date": today_iso, "rates": {"USD": 2, "EUR": 0.90}},
+        {"base": "USD", "date": compact_today, "rates": {"EUR": 0.90}},
+        {"base": "USD", "date": tomorrow_iso, "rates": {"EUR": 0.90}},
+    ):
+        fx_server.clear_fx_cache()
+        bad_resp = MagicMock()
+        bad_resp.raise_for_status = MagicMock()
+        bad_resp.json.return_value = bad_payload
+        mock_client.get = AsyncMock(return_value=bad_resp)
+        with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+            rate, _raw, _ts, src, is_stale, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+            assert src == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+            assert is_stale is True
+            assert rate == fx_server.USD_BASE_RATES["EUR"]
+            assert ("USD", "EUR") not in fx_server._RATE_CACHE
+            assert fx_server._LIVE_TABLE_CACHE is None
+

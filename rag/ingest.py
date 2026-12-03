@@ -141,12 +141,12 @@ def compute_file_hash(file_path: Path) -> str:
 def _default_meta(filename: str) -> dict[str, str]:
     stem = Path(filename).stem
     return {
-        "document_id": stem.upper(),
+        "document_id": "",
         "source": filename,
-        "version": "1.0",
-        "effective_date": "2026-01-01",
+        "version": "",
+        "effective_date": "",
         "expiry_date": "",
-        "validity_status": "ACTIVE",
+        "validity_status": "",
         "product_name": stem.replace("_", " ").title(),
         "product_category": "policy",
         "segment": "All",
@@ -179,7 +179,7 @@ def _parse_markdown_frontmatter(raw_text: str, filename: str) -> tuple[dict[str,
         if not isinstance(loaded, dict):
             raise ValueError(f"Malformed Markdown YAML frontmatter in {filename}: expected mapping")
         for key, val in loaded.items():
-            meta[str(key).strip()] = _stringify_meta_value(val)
+            meta[str(key).strip().lower()] = _stringify_meta_value(val)
     return meta, body.strip()
 
 
@@ -481,7 +481,7 @@ def _parse_pdf_document(file_path: Path) -> tuple[dict[str, str], list[tuple[str
     for pair in subject.split(";"):
         if "=" in pair:
             k, v = pair.split("=", 1)
-            meta[k.strip()] = v.strip()
+            meta[k.strip().lower()] = v.strip()
 
     raw_pages = [page.extract_text() or "" for page in reader.pages]
 
@@ -814,6 +814,10 @@ def _validate_document_metadata(meta: dict[str, Any], source_name: str) -> None:
     doc_id = str(meta.get("document_id", "") or "").strip()
     if not doc_id:
         raise ValueError(f"Missing required document_id in '{source_name}'.")
+
+    version = str(meta.get("version", "") or "").strip()
+    if not version:
+        raise ValueError(f"Missing required version in '{source_name}'.")
 
     status = str(meta.get("validity_status", "") or "").strip().upper()
     if status not in ALLOWED_VALIDITY_STATUSES:

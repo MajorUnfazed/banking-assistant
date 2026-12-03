@@ -1006,6 +1006,117 @@ class BankingRAGRetriever:
 
         return (" ".join(notice_parts) if notice_parts else None), relevant_superseded[:2]
 
+    def check_query_grounding(self, query: str) -> str | None:
+        """Return the ungrounded product/entity phrase if query asks about an out-of-corpus offering, else None."""
+        self._ensure_index_loaded()
+        if self._cached_count == 0 or not query or not query.strip():
+            return None
+
+        today = settings.get_reference_date()
+        inferred_date, is_version_diff = extract_temporal_intent(query, today=today)
+        if is_version_diff:
+            return None
+
+        ref_date = inferred_date or today
+        is_historical_or_future = ref_date != today
+        has_point_in_time_bound = inferred_date is not None
+        eligible_ids, inactive_ids, rolled_by_prod = self._partition_temporal_ids(
+            cat_filter=None,
+            ref_date=ref_date,
+            today=today,
+            include_inactive=False,
+            is_historical_or_future=is_historical_or_future,
+            has_point_in_time_bound=has_point_in_time_bound,
+            max_version_diff_year=None,
+            max_version_diff_date=None,
+        )
+        if not eligible_ids:
+            return None
+
+        active_candidates = self._hybrid_search(
+            query,
+            allowed_ids=eligible_ids,
+            n_results=15,
+            chroma_where=None,
+            use_reranker=True,
+        )
+        active_candidates = self._apply_roll_forward_precedence(
+            active_candidates, rolled_by_prod, query=query
+        )
+        best_active = active_candidates[0] if active_candidates else None
+
+        if inactive_ids:
+            inactive_candidates = self._hybrid_search(
+                query,
+                allowed_ids=inactive_ids,
+                n_results=5,
+                chroma_where=None,
+                use_reranker=False,
+            )
+            best_inactive = inactive_candidates[0] if inactive_candidates else None
+            expired_bm25_floor = 0.15 if self._cached_count <= 5 else 0.30
+            if any(
+                c.validity_status == "CONFLICTING" and c.score >= 0.30
+                for c in inactive_candidates
+            ):
+                return None
+            if (
+                best_inactive is not None
+                and best_inactive.validity_status == "EXPIRED"
+                and best_inactive.dense_score >= 0.50
+                and best_inactive.bm25_score >= expired_bm25_floor
+                and best_inactive.score >= self.INACTIVE_MATCH_THRESHOLD
+                and (best_active is None or best_inactive.score > best_active.score)
+            ):
+                return None
+
+        eligible_vocab: set[str] = set()
+        eligible_texts: list[str] = []
+        for cid in eligible_ids:
+            eligible_vocab.update(self._chunk_vocab.get(cid, ()))
+            eligible_texts.append(self._cached_docs.get(cid, ""))
+        alias_vocab = self._build_alias_vocab(eligible_vocab)
+
+        def _check_single_query(q_text: str, precomputed: list[RetrievedChunk] | None = None) -> str | None:
+            cands = precomputed
+            if cands is None:
+                cands = self._hybrid_search(
+                    q_text,
+                    allowed_ids=eligible_ids,
+                    n_results=15,
+                    chroma_where=None,
+                    use_reranker=True,
+                )
+                cands = self._apply_roll_forward_precedence(cands, rolled_by_prod, query=q_text)
+            return check_corpus_entity_grounding(
+                q_text,
+                cands[:5],
+                eligible_vocab,
+                corpus_chunk_texts=eligible_texts,
+                corpus_segments=self._corpus_segments,
+                alias_vocab=alias_vocab,
+            )
+
+        ooc_entity = _check_single_query(query, precomputed=active_candidates)
+        if ooc_entity is None:
+            return None
+
+        # Composite multi-clause queries (e.g., Account MCP + RAG policy) can crowd one clause's product out of top-4;
+        # confirm OOC at sub-clause granularity before blocking.
+        sub_clauses = [
+            p.strip()
+            for p in re.split(r"\b(?:and|also|plus)\b|[;?]", query, flags=re.IGNORECASE)
+            if len(p.strip().split()) >= 2
+        ]
+        if len(sub_clauses) >= 2:
+            for sub_q in sub_clauses:
+                sub_ooc = _check_single_query(sub_q)
+                if sub_ooc is not None:
+                    return sub_ooc
+            return None
+
+        return ooc_entity
+
     def retrieve(
         self,
         query: str,

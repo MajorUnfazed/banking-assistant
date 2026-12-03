@@ -625,3 +625,49 @@ def test_ensure_env_replaces_placeholders_and_handles_missing_example(
     assert len(loaded_rep.jwt_secret) == 64
     Fernet(loaded_rep.card_encryption_key.encode("utf-8"))
     assert "LLM_API_KEY=real-user-api-key-123" in repaired_env.read_text(encoding="utf-8")
+
+
+def test_d4_protected_json_keys_do_not_exempt_pii_values(tmp_path: Path) -> None:
+    """Protected JSON/audit keys must only exempt valid numeric or safe-ID values, never raw PII."""
+    # 1. String masking on raw JSON with PII smuggled under protected keys
+    poisoned_json = '{"amount":"4111111111111111","session_id":"x@example.test","balance":"5420.75"}'
+    masked_json = mask_sensitive_text(poisoned_json)
+    assert "4111111111111111" not in masked_json
+    assert "****-****-****-1111" in masked_json
+    assert "x@example.test" not in masked_json
+    assert "[REDACTED_EMAIL]" in masked_json
+    assert '"balance":"5420.75"' in masked_json
+
+    # 2. Valid monetary & identifier values remain intact
+    safe_json = '{"amount":"5420.75","balance":"-480.00","rate":"0.920000","session_id":"sess-abc-123"}'
+    assert mask_sensitive_text(safe_json) == safe_json
+
+    # 3. Structured audit logging via log_audit_event() masks PII inside protected payload keys
+    audit_file = tmp_path / "d4_audit.jsonl"
+    log_audit_event(
+        correlation_id="corr-d4-test",
+        cif_number="CIF10001",
+        event_type="d4_probe",
+        tools_called=[],
+        latency_ms=1.0,
+        guardrail_flags=[],
+        payload={
+            "amount": "4111111111111111",
+            "session_id": "x@example.test",
+            "account_id": "ACCT-1001-8842",
+            "valid_amount": "5420.75",
+            "balance": "1820.00",
+            "trace_id": "trace-safe-01",
+        },
+        audit_path=audit_file,
+    )
+    raw_audit = audit_file.read_text(encoding="utf-8")
+    assert "4111111111111111" not in raw_audit
+    assert "x@example.test" not in raw_audit
+    assert "ACCT-1001-8842" not in raw_audit
+    assert "****-****-****-1111" in raw_audit
+    assert "[REDACTED_EMAIL]" in raw_audit
+    assert "ACCT-****-8842" in raw_audit
+    assert '"balance": "1820.00"' in raw_audit
+    assert '"trace_id": "trace-safe-01"' in raw_audit
+

@@ -56,25 +56,63 @@ EMAIL_PATTERN = re.compile(
     r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
 )
 _PII_ENC_PREFIX = "enc:v1:"
-_PROTECTED_JSON_ID_PATTERN = re.compile(
-    r'("(?:correlation_id|session_id|trace_id|jti|original_amount|converted_amount|balance|amount|credit_limit|rate)"\s*:\s*")([^"]+)(")'
-)
-
-_SAFE_NUMERIC_OR_ID_KEYS = frozenset(
+_MONETARY_EXEMPT_KEYS = frozenset(
     {
-        "correlation_id",
-        "session_id",
-        "trace_id",
-        "jti",
-        "original_amount",
-        "converted_amount",
-        "balance",
         "amount",
-        "credit_limit",
+        "balance",
         "rate",
+        "inverse_rate",
+        "converted_amount",
+        "original_amount",
+        "credit_limit",
+        "fee",
     }
 )
+_IDENTIFIER_EXEMPT_KEYS = frozenset(
+    {
+        "session_id",
+        "correlation_id",
+        "trace_id",
+        "jti",
+        "account_id",
+        "transaction_id",
+        "card_id",
+    }
+)
+_SAFE_MONETARY_VALUE_RE = re.compile(r"^-?\d{1,12}(?:\.\d{1,6})?$")
+_SAFE_IDENTIFIER_VALUE_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_EXEMPT_FIELD_NAMES_ALT = "|".join(sorted(_MONETARY_EXEMPT_KEYS | _IDENTIFIER_EXEMPT_KEYS))
+_PROTECTED_JSON_ID_PATTERN = re.compile(
+    rf'("({_EXEMPT_FIELD_NAMES_ALT})"\s*:\s*")([^"]+)(")',
+    re.IGNORECASE,
+)
 _SECRET_KEY_FRAGMENTS = ("password", "secret", "auth_token", "api_key", "encrypted_card")
+
+
+def _is_safe_exempt_field_value(key: str, value: str) -> bool:
+    """Return True only when a protected field value matches its strict non-PII format."""
+    key_l = key.strip().lower()
+    val_s = value.strip()
+    if not val_s:
+        return False
+    if key_l in _MONETARY_EXEMPT_KEYS:
+        return bool(_SAFE_MONETARY_VALUE_RE.fullmatch(val_s))
+    if key_l in _IDENTIFIER_EXEMPT_KEYS:
+        if not _SAFE_IDENTIFIER_VALUE_RE.fullmatch(val_s):
+            return False
+        if (
+            "@" in val_s
+            or CARD_PATTERN.search(val_s)
+            or AMEX_CARD_PATTERN.search(val_s)
+            or ACCT_PATTERN.search(val_s)
+            or SSN_PATTERN.search(val_s)
+            or AADHAAR_PATTERN.search(val_s)
+            or EMAIL_PATTERN.search(val_s)
+            or IN_PAN_PATTERN.search(val_s)
+        ):
+            return False
+        return True
+    return False
 
 
 def _get_fernet() -> Fernet:
@@ -177,9 +215,11 @@ def mask_sensitive_text(text: str) -> str:
     placeholders: list[str] = []
 
     def _stash_protected(match: re.Match[str]) -> str:
+        if not _is_safe_exempt_field_value(match.group(2), match.group(3)):
+            return match.group(0)
         idx = len(placeholders)
         placeholders.append(match.group(0))
-        return f"__PROTECTED_FIELD_{idx}__"
+        return f"\x01PROTECTED_FIELD_{idx}\x02"
 
     working = _PROTECTED_JSON_ID_PATTERN.sub(_stash_protected, text)
     masked = EMAIL_PATTERN.sub("[REDACTED_EMAIL]", working)
@@ -194,7 +234,7 @@ def mask_sensitive_text(text: str) -> str:
     masked = MOBILE_OR_RAW_ACCT_PATTERN.sub(r"******\1", masked)
 
     for idx, original in enumerate(placeholders):
-        masked = masked.replace(f"__PROTECTED_FIELD_{idx}__", original)
+        masked = masked.replace(f"\x01PROTECTED_FIELD_{idx}\x02", original)
     return masked
 
 
@@ -208,7 +248,7 @@ def mask_payload(value: Any) -> Any:
             key_lower = str(k).lower()
             if any(secret_key in key_lower for secret_key in _SECRET_KEY_FRAGMENTS):
                 sanitized[k] = "[REDACTED_SECRET]"
-            elif key_lower in _SAFE_NUMERIC_OR_ID_KEYS and isinstance(v, str):
+            elif isinstance(v, str) and _is_safe_exempt_field_value(key_lower, v):
                 sanitized[k] = v
             else:
                 sanitized[k] = mask_payload(v)
