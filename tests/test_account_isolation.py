@@ -354,3 +354,45 @@ async def test_chat_history_strictly_isolated_between_cifs() -> None:
             )
             assert hist_1.status_code == 200
             assert len(hist_1.json()["messages"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_subprocess_env_least_privilege(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.mcp_client import _build_account_mcp_env, _build_fx_mcp_env
+
+    monkeypatch.setenv("LLM_API_KEY", "secret-llm-api-key")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "secret-fallback-llm-key")
+    monkeypatch.setenv("ADMIN_API_KEY", "secret-admin-api-key")
+    monkeypatch.setenv("JWT_SECRET", "z" * 64)
+
+    fx_env = _build_fx_mcp_env()
+    for forbidden in (
+        "LLM_API_KEY",
+        "LLM_FALLBACK_API_KEY",
+        "ADMIN_API_KEY",
+        "JWT_SECRET",
+        "MCP_JWT_SECRET",
+        "CARD_ENCRYPTION_KEY",
+        "DATABASE_PATH",
+    ):
+        assert forbidden not in fx_env
+    assert fx_env["HORIZON_SETTINGS_NO_ENV_FILE"] == "1"
+    assert fx_env["HORIZON_SERVICE_ROLE"] == "fx_mcp"
+
+    acct_env = _build_account_mcp_env()
+    for forbidden in ("LLM_API_KEY", "LLM_FALLBACK_API_KEY", "ADMIN_API_KEY", "JWT_SECRET"):
+        assert forbidden not in acct_env
+    assert acct_env["HORIZON_SETTINGS_NO_ENV_FILE"] == "1"
+    assert acct_env["HORIZON_SERVICE_ROLE"] == "account_mcp"
+    assert "MCP_JWT_SECRET" in acct_env and "CARD_ENCRYPTION_KEY" in acct_env
+
+    # Both isolated FastMCP stdio subprocesses still start and serve real tool calls cleanly
+    mgr = MCPClientManager()
+    await mgr.start()
+    try:
+        fx_res = await mgr.call_fx_tool("get_exchange_rate", {"base_currency": "USD", "target_currency": "EUR"}, "r9-lp-fx")
+        assert fx_res.ok is True
+        acct_res = await mgr.call_account_tool("get_account_balance", {}, "CIF10001", "r9-lp-acct")
+        assert acct_res.ok is True
+    finally:
+        await mgr.close()

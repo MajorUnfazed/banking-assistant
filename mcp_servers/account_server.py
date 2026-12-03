@@ -189,8 +189,27 @@ def _require_verified_cif(ctx: Context | None, tool_name: str) -> tuple[str, str
     return verified_cif, trace_id if trace_id != "-" else jwt_trace_id
 
 
-def _fmt_decimal(value: str) -> str:
-    return f"{Decimal(value):.2f}"
+def _fmt_decimal(raw: str) -> str:
+    return f"{Decimal(decrypt_pii_field(raw)):.2f}"
+
+
+def _row_to_transaction_item(
+    row: sqlite3.Row,
+    *,
+    decrypted_merchant: str | None = None,
+) -> TransactionItem:
+    return TransactionItem(
+        transaction_id=row["transaction_id"],
+        account_id=row["account_id"],
+        masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
+        amount=_fmt_decimal(row["amount"]),
+        currency=row["currency"],
+        tx_type=row["tx_type"],
+        category=row["category"],
+        merchant=decrypted_merchant if decrypted_merchant is not None else decrypt_pii_field(row["merchant"]),
+        status=row["status"],
+        created_at=row["created_at"],
+    )
 
 
 def _validate_iso_date(raw: str | None, field_name: str) -> str | None:
@@ -400,63 +419,64 @@ def get_recent_transactions(
             if status:
                 where_clauses.append("t.status = ?")
                 params.append(status)
-            if merchant_query and merchant_query.strip():
-                escaped_merchant = (
-                    merchant_query.strip()
-                    .lower()
-                    .replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
-                )
-                where_clauses.append("LOWER(t.merchant) LIKE ? ESCAPE '\\'")
-                params.append(f"%{escaped_merchant}%")
 
             where_sql = " AND ".join(where_clauses)
+            merchant_needle = merchant_query.strip().lower() if merchant_query and merchant_query.strip() else ""
 
-            count_row = conn.execute(
-                f"""
-                SELECT COUNT(*) AS cnt
-                FROM transactions t
-                JOIN accounts a ON a.account_id = t.account_id
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchone()
-            total_matching = int(count_row["cnt"]) if count_row is not None else 0
+            if merchant_needle:
+                # Merchants are Fernet-encrypted at rest, so filter in Python after decryption.
+                candidate_rows = conn.execute(
+                    f"""
+                    SELECT t.transaction_id, t.account_id, a.account_number, t.amount,
+                           t.currency, t.tx_type, t.category, t.merchant, t.status, t.created_at
+                    FROM transactions t
+                    JOIN accounts a ON a.account_id = t.account_id
+                    WHERE {where_sql}
+                    ORDER BY t.created_at DESC, t.transaction_id DESC
+                    """,
+                    params,
+                ).fetchall()
+                matched_pairs: list[tuple[sqlite3.Row, str]] = []
+                for row in candidate_rows:
+                    dec_merchant = decrypt_pii_field(row["merchant"])
+                    if merchant_needle in dec_merchant.lower():
+                        matched_pairs.append((row, dec_merchant))
+                total_matching = len(matched_pairs)
+                page_pairs = matched_pairs[offset : offset + limit]
+                txns = [
+                    _row_to_transaction_item(row, decrypted_merchant=dec_merchant)
+                    for row, dec_merchant in page_pairs
+                ]
+            else:
+                count_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt
+                    FROM transactions t
+                    JOIN accounts a ON a.account_id = t.account_id
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchone()
+                total_matching = int(count_row["cnt"]) if count_row is not None else 0
 
-            rows = conn.execute(
-                f"""
-                SELECT t.transaction_id, t.account_id, a.account_number, t.amount,
-                       t.currency, t.tx_type, t.category, t.merchant, t.status, t.created_at
-                FROM transactions t
-                JOIN accounts a ON a.account_id = t.account_id
-                WHERE {where_sql}
-                ORDER BY t.created_at DESC, t.transaction_id DESC
-                LIMIT ? OFFSET ?
-                """,
-                [*params, limit, offset],
-            ).fetchall()
+                rows = conn.execute(
+                    f"""
+                    SELECT t.transaction_id, t.account_id, a.account_number, t.amount,
+                           t.currency, t.tx_type, t.category, t.merchant, t.status, t.created_at
+                    FROM transactions t
+                    JOIN accounts a ON a.account_id = t.account_id
+                    WHERE {where_sql}
+                    ORDER BY t.created_at DESC, t.transaction_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, limit, offset],
+                ).fetchall()
+                txns = [_row_to_transaction_item(row) for row in rows]
         except sqlite3.Error as exc:
             logger.error("SQLite failure in get_recent_transactions: %s", exc)
             raise ToolError("ACCOUNT_SERVICE_UNAVAILABLE: Account data service temporarily unavailable.") from exc
         finally:
             conn.close()
-
-        txns = [
-            TransactionItem(
-                transaction_id=row["transaction_id"],
-                account_id=row["account_id"],
-                masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
-                amount=_fmt_decimal(row["amount"]),
-                currency=row["currency"],
-                tx_type=row["tx_type"],
-                category=row["category"],
-                merchant=row["merchant"],
-                status=row["status"],
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
         log_mcp_audit_event(
             server="account",
             tool_name="get_recent_transactions",
@@ -548,18 +568,7 @@ def check_transaction_status(
             latency_ms=(time.perf_counter() - started) * 1000.0,
             metadata={"transaction_id": cleaned_id, "tx_status": row["status"]},
         )
-        return TransactionItem(
-            transaction_id=row["transaction_id"],
-            account_id=row["account_id"],
-            masked_account_number=mask_account_number(decrypt_pii_field(row["account_number"])),
-            amount=_fmt_decimal(row["amount"]),
-            currency=row["currency"],
-            tx_type=row["tx_type"],
-            category=row["category"],
-            merchant=row["merchant"],
-            status=row["status"],
-            created_at=row["created_at"],
-        )
+        return _row_to_transaction_item(row)
     except ToolError as exc:
         if not str(exc).startswith(UNIFORM_ACCESS_ERROR):
             log_mcp_audit_event(

@@ -32,10 +32,12 @@ mcp = FastMCP(
 FX_SYNTHETIC_SOURCE = "Horizon Sandbox FX Desk (Synthetic)"
 FX_PEGGED_REFERENCE_SOURCE = "Horizon Sandbox FX Desk (USD-Pegged / Reference)"
 FX_LIVE_SOURCE = "European Central Bank via Frankfurter API (Live)"
+FX_LIVE_STALE_OBSERVATION_SOURCE = "Frankfurter / ECB Live Feed (Stale Observation)"
 FX_LIVE_STALE_SOURCE = "European Central Bank via Frankfurter API (Cached Stale Fallback)"
 FX_OFFLINE_FALLBACK_SOURCE = f"{FX_SYNTHETIC_SOURCE} (Offline Fallback)"
 PEGGED_CURRENCIES: frozenset[str] = frozenset({"AED"})
 MAX_FX_OBSERVATION_AGE_DAYS: int = 5  # Covers weekends + ECB public holidays
+MAX_STALE_CACHE_AGE_SECONDS: int = 86_400  # 24 hours max warm-cache stale age
 
 # Reference synthetic rates quoted as units per 1.000000 USD (also used for pegged AED / offline fallback)
 USD_BASE_RATES: dict[str, Decimal] = {
@@ -69,10 +71,10 @@ _ISO_4217_RE = re.compile(r"^[A-Z]{3}$")
 _STRICT_AMOUNT_RE = re.compile(r"^(?:(?:\d{1,3}(?:,\d{3})+)|\d+)(?:\.\d+)?$")
 _RATE_QUANT = Decimal("0.000001")
 
-# In-memory TTL cache: (base, target) -> (rate_6dp, raw_ratio, fetched_at_utc, source_label)
-_RATE_CACHE: dict[tuple[str, str], tuple[Decimal, Decimal, datetime, str]] = {}
-# Cached live USD base table: (rates_dict, live_symbols_set, fetched_at_utc)
-_LIVE_TABLE_CACHE: tuple[dict[str, Decimal], set[str], datetime] | None = None
+# In-memory TTL cache: (base, target) -> (rate_6dp, raw_ratio, fetched_at_utc, source_label, observation_date_str)
+_RATE_CACHE: dict[tuple[str, str], tuple[Decimal, Decimal, datetime, str, str]] = {}
+# Cached live USD base table: (rates_dict, live_symbols_set, fetched_at_utc, observation_date_str)
+_LIVE_TABLE_CACHE: tuple[dict[str, Decimal], set[str], datetime, str] | None = None
 
 
 class ExchangeRateOutput(BaseModel):
@@ -156,11 +158,24 @@ def _quant_for_currency(code: str) -> tuple[Decimal, int]:
     return quant, decimals
 
 
+def _is_obs_date_fresh(obs_date_str: str | None, today_utc: date) -> bool:
+    """Return True when `obs_date_str` is valid ISO YYYY-MM-DD, not future (> +1d), and <= MAX_FX_OBSERVATION_AGE_DAYS old."""
+    if not obs_date_str:
+        return False
+    try:
+        parsed_obs = date.fromisoformat(obs_date_str)
+    except ValueError:
+        return False
+    if parsed_obs > today_utc + timedelta(days=1):
+        return False
+    return (today_utc - parsed_obs).days <= MAX_FX_OBSERVATION_AGE_DAYS
+
+
 async def _fetch_live_usd_rates(
     now: datetime,
     ttl_seconds: int,
 ) -> tuple[dict[str, Decimal], set[str], datetime, str, bool, str | None, bool]:
-    """Fetch live USD base rates from Frankfurter/ECB API with observation-date check, TTL cache, and fallback.
+    """Fetch live USD base rates from Frankfurter/ECB API with strict contract validation, caching, and fallback.
 
     Returns `(rates_map, live_symbols, timestamp_utc, source_label, is_stale, observation_date_str, obs_stale)`.
     """
@@ -171,9 +186,9 @@ async def _fetch_live_usd_rates(
         return dict(USD_BASE_RATES), set(), now, FX_SYNTHETIC_SOURCE, False, None, False
 
     if _LIVE_TABLE_CACHE is not None and ttl_seconds > 0:
-        cached_table, cached_live_syms, cached_ts = _LIVE_TABLE_CACHE
-        if (now - cached_ts).total_seconds() < ttl_seconds:
-            return cached_table, cached_live_syms, cached_ts, FX_LIVE_SOURCE, False, None, False
+        cached_table, cached_live_syms, cached_ts, cached_obs_date = _LIVE_TABLE_CACHE
+        if (now - cached_ts).total_seconds() < ttl_seconds and _is_obs_date_fresh(cached_obs_date, now.date()):
+            return cached_table, cached_live_syms, cached_ts, FX_LIVE_SOURCE, False, cached_obs_date, False
 
     api_url = os.environ.get("FX_API_URL", settings.fx_api_url)
     try:
@@ -188,23 +203,27 @@ async def _fetch_live_usd_rates(
             resp.raise_for_status()
             payload = resp.json()
 
+        if not isinstance(payload, dict):
+            raise ValueError("Live FX payload must be a JSON object")
+
+        payload_base = str(payload.get("base", "")).strip().upper()
+        if payload_base != "USD":
+            raise ValueError(f"Unexpected FX base currency: {payload.get('base')!r}")
+
+        raw_obs_date = payload.get("date")
+        if raw_obs_date is None or not str(raw_obs_date).strip():
+            raise ValueError("Live FX payload missing required 'date' field")
+        observation_date = str(raw_obs_date).strip()
+        parsed_obs = date.fromisoformat(observation_date)
+        if parsed_obs > now.date() + timedelta(days=1):
+            raise ValueError(f"Future FX observation date rejected: {observation_date}")
+
+        obs_stale = (now.date() - parsed_obs).days > MAX_FX_OBSERVATION_AGE_DAYS
+        obs_ts = datetime(parsed_obs.year, parsed_obs.month, parsed_obs.day, tzinfo=UTC) if obs_stale else now
+
         raw_rates = payload.get("rates")
         if not isinstance(raw_rates, dict) or not raw_rates:
             raise ValueError("Live FX payload missing 'rates' object")
-
-        raw_obs_date = payload.get("date")
-        observation_date: str | None = None
-        obs_stale = False
-        obs_ts = now
-        if raw_obs_date is not None:
-            observation_date = str(raw_obs_date).strip()
-            try:
-                parsed_obs = date.fromisoformat(observation_date)
-                if (now.date() - parsed_obs).days > MAX_FX_OBSERVATION_AGE_DAYS:
-                    obs_stale = True
-                    obs_ts = datetime(parsed_obs.year, parsed_obs.month, parsed_obs.day, tzinfo=UTC)
-            except ValueError:
-                obs_stale = True
 
         merged: dict[str, Decimal] = dict(USD_BASE_RATES)
         merged["USD"] = Decimal("1.000000")
@@ -229,9 +248,9 @@ async def _fetch_live_usd_rates(
                 observation_date,
                 MAX_FX_OBSERVATION_AGE_DAYS,
             )
-            return merged, live_syms, obs_ts, FX_LIVE_STALE_SOURCE, True, observation_date, True
+            return merged, live_syms, obs_ts, FX_LIVE_STALE_OBSERVATION_SOURCE, True, observation_date, True
 
-        _LIVE_TABLE_CACHE = (merged, live_syms, now)
+        _LIVE_TABLE_CACHE = (merged, live_syms, now, observation_date)
         return merged, live_syms, now, FX_LIVE_SOURCE, False, observation_date, False
     except Exception as exc:
         logger.warning(
@@ -240,9 +259,20 @@ async def _fetch_live_usd_rates(
             exc,
         )
         if _LIVE_TABLE_CACHE is not None:
-            cached_table, cached_live_syms, cached_ts = _LIVE_TABLE_CACHE
-            return cached_table, cached_live_syms, cached_ts, FX_LIVE_STALE_SOURCE, True, None, False
-        # Cold-cache offline fallback MUST be flagged stale and NEVER cached as a fresh live rate
+            cached_table, cached_live_syms, cached_ts, cached_obs_date = _LIVE_TABLE_CACHE
+            if (now - cached_ts).total_seconds() <= MAX_STALE_CACHE_AGE_SECONDS:
+                return (
+                    cached_table,
+                    cached_live_syms,
+                    cached_ts,
+                    FX_LIVE_STALE_SOURCE,
+                    True,
+                    cached_obs_date,
+                    False,
+                )
+            logger.warning("Warm FX cache exceeded %ds max stale age; discarding stale table.", MAX_STALE_CACHE_AGE_SECONDS)
+            _LIVE_TABLE_CACHE = None
+        # Cold-cache or expired-stale offline fallback MUST be flagged stale and NEVER cached fresh
         return dict(USD_BASE_RATES), set(), now, FX_OFFLINE_FALLBACK_SOURCE, True, None, False
 
 
@@ -274,16 +304,20 @@ async def _lookup_rate_with_meta(
             return identity, identity, stale_ts, source, True, False, None
         return identity, identity, now, source, False, False, None
 
+    live_enabled = env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
     key = (base, target)
     cached = _RATE_CACHE.get(key)
     if cached is not None:
-        cached_rate, cached_raw, cached_ts, cached_source = cached
+        cached_rate, cached_raw, cached_ts, cached_source, cached_obs_date = cached
         age = (now - cached_ts).total_seconds()
-        if ttl_seconds > 0 and age < ttl_seconds and not simulate_stale:
+        obs_ok = (not live_enabled) or _is_obs_date_fresh(cached_obs_date, now.date())
+        if ttl_seconds > 0 and age < ttl_seconds and obs_ok and not simulate_stale:
             return cached_rate, cached_raw, cached_ts, cached_source, False, True, None
-        if simulate_stale:
+        if simulate_stale and age <= MAX_STALE_CACHE_AGE_SECONDS:
             stale_ts = cached_ts if age > ttl_seconds else now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
             return cached_rate, cached_raw, stale_ts, cached_source, True, True, None
+        if not obs_ok or age > MAX_STALE_CACHE_AGE_SECONDS:
+            _RATE_CACHE.pop(key, None)
 
     rates_table, live_syms, fetched_ts, source, live_stale, obs_date_str, obs_stale = (
         await _fetch_live_usd_rates(now, ttl_seconds)
@@ -293,7 +327,7 @@ async def _lookup_rate_with_meta(
 
     # Attribute missing symbols accurately: only PEGGED_CURRENCIES use FX_PEGGED_REFERENCE_SOURCE;
     # any missing non-pegged currency (e.g. EUR/GBP/JPY omitted from partial feed) uses stale offline fallback!
-    if source in {FX_LIVE_SOURCE, FX_LIVE_STALE_SOURCE} and missing_syms:
+    if source in {FX_LIVE_SOURCE, FX_LIVE_STALE_SOURCE, FX_LIVE_STALE_OBSERVATION_SOURCE} and missing_syms:
         if missing_syms.issubset(PEGGED_CURRENCIES):
             if source == FX_LIVE_SOURCE and not obs_stale:
                 source = FX_PEGGED_REFERENCE_SOURCE
@@ -323,7 +357,7 @@ async def _lookup_rate_with_meta(
         return rate, raw_ratio, ts, source, True, False, custom_warning
 
     if not live_stale and not obs_stale and ttl_seconds > 0:
-        _RATE_CACHE[key] = (rate, raw_ratio, fetched_ts, source)
+        _RATE_CACHE[key] = (rate, raw_ratio, fetched_ts, source, obs_date_str or "")
     return rate, raw_ratio, fetched_ts, source, live_stale, False, custom_warning
 
 

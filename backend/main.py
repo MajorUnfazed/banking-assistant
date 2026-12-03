@@ -2,11 +2,12 @@
 
 import asyncio
 import hmac
+import math
 import os
 import re
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,11 +19,13 @@ from fastapi.responses import JSONResponse
 from backend.audit import log_audit_event
 from backend.db import (
     authenticate_customer,
+    ensure_db_schema_migrated,
     get_chat_history,
     get_customer_accounts,
     get_customer_cards,
     get_customer_profile,
     list_chat_sessions,
+    resolve_canonical_account_key,
     save_chat_message,
 )
 from backend.guardrails import screen_input, verify_output
@@ -49,9 +52,11 @@ from shared.security import (
     correlation_id_var,
     create_cif_token,
     get_logger,
+    mask_cif_for_audit,
     mask_sensitive_text,
     revoke_token,
     verify_cif_token,
+    verify_cif_token_for_logout,
 )
 
 logger = get_logger("banking_api")
@@ -59,6 +64,7 @@ logger = get_logger("banking_api")
 _LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
 _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS = 25
 _LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_MAX_RATE_LIMIT_BUCKETS = 1024
 _CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
@@ -71,12 +77,14 @@ def create_app(
     """Create and wire the Banking Assistant FastAPI app with RAG, FastMCP clients, and auth guards."""
     mcp_mgr = mcp_client or MCPClientManager()
     rag_retriever = retriever
-    account_login_failures: dict[str, deque[float]] = defaultdict(deque)
-    ip_login_failures: dict[str, deque[float]] = defaultdict(deque)
+    account_login_failures: dict[str, deque[tuple[float, str]]] = {}
+    ip_login_failures: dict[str, deque[tuple[float, str]]] = {}
+    login_rate_limit_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal rag_retriever
+        ensure_db_schema_migrated()
         if rag_retriever is None:
             rag_retriever = BankingRAGRetriever()
         orchestrator = BankingOrchestrator(
@@ -152,7 +160,7 @@ def create_app(
             correlation_id_var.reset(token)
 
     _register_health_and_admin_routes(app)
-    _register_auth_routes(app, account_login_failures, ip_login_failures)
+    _register_auth_routes(app, account_login_failures, ip_login_failures, login_rate_limit_lock)
     _register_chat_routes(app)
     return app
 
@@ -167,6 +175,29 @@ def require_auth(authorization: str | None = Header(default=None)) -> tuple[str,
     token = authorization.split(" ", 1)[1].strip()
     try:
         cif = verify_cif_token(token)
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session token has expired. Please sign in again.",
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or revoked session token.",
+        ) from exc
+    return cif, token
+
+
+def require_logout_auth(authorization: str | None = Header(default=None)) -> tuple[str, str]:
+    """Verify session Bearer JWT for logout retries without blocking on local-only revocation cache."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer token.",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        cif, _exp = verify_cif_token_for_logout(token)
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -200,43 +231,68 @@ def require_admin_auth(
     return auth
 
 
-def _evict_stale_buckets(store: dict[str, deque[float]], now: float) -> None:
-    if len(store) <= 512:
+def _prune_rate_bucket(
+    store: dict[str, deque[tuple[float, str]]],
+    key: str,
+    now: float,
+) -> deque[tuple[float, str]] | None:
+    dq = store.get(key)
+    if dq is None:
+        return None
+    while dq and (now - dq[0][0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+        dq.popleft()
+    if not dq:
+        store.pop(key, None)
+        return None
+    return dq
+
+
+def _evict_stale_buckets(store: dict[str, deque[tuple[float, str]]], now: float) -> None:
+    if len(store) < _MAX_RATE_LIMIT_BUCKETS:
         return
-    stale_keys = [
-        k for k, dq in store.items() if not dq or (now - dq[-1]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS
-    ]
-    for k in stale_keys:
-        store.pop(k, None)
+    for key in list(store.keys()):
+        _prune_rate_bucket(store, key, now)
+    if len(store) >= _MAX_RATE_LIMIT_BUCKETS:
+        oldest = sorted(store.items(), key=lambda item: item[1][-1][0])
+        for key, _ in oldest[: len(store) - _MAX_RATE_LIMIT_BUCKETS + 1]:
+            store.pop(key, None)
 
 
-def _check_login_rate_limit(
-    account_login_failures: dict[str, deque[float]],
-    ip_login_failures: dict[str, deque[float]],
+def _check_and_reserve_login_attempt(
+    account_login_failures: dict[str, deque[tuple[float, str]]],
+    ip_login_failures: dict[str, deque[tuple[float, str]]],
     client_host: str,
     account_key: str,
-) -> None:
+    attempt_id: str,
+) -> tuple[float, str]:
     now = time.monotonic()
     _evict_stale_buckets(account_login_failures, now)
     _evict_stale_buckets(ip_login_failures, now)
 
-    ip_attempts = ip_login_failures[client_host]
-    while ip_attempts and (now - ip_attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
-        ip_attempts.popleft()
-    if len(ip_attempts) >= _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS:
+    ip_attempts = _prune_rate_bucket(ip_login_failures, client_host, now)
+    if ip_attempts is not None and len(ip_attempts) >= _LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS:
+        retry_after = max(1, min(60, math.ceil(_LOGIN_RATE_LIMIT_WINDOW_SECONDS - (now - ip_attempts[0][0]))))
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed login attempts from this network. Please wait 60 seconds and try again.",
+            headers={"Retry-After": str(retry_after)},
         )
 
-    attempts = account_login_failures[account_key]
-    while attempts and (now - attempts[0]) > _LOGIN_RATE_LIMIT_WINDOW_SECONDS:
-        attempts.popleft()
-    if len(attempts) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many failed login attempts. Please wait 60 seconds and try again.",
-        )
+    if account_key:
+        attempts = _prune_rate_bucket(account_login_failures, account_key, now)
+        if attempts is not None and len(attempts) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+            retry_after = max(1, min(60, math.ceil(_LOGIN_RATE_LIMIT_WINDOW_SECONDS - (now - attempts[0][0]))))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Please wait 60 seconds and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    entry = (now, attempt_id)
+    ip_login_failures.setdefault(client_host, deque()).append(entry)
+    if account_key:
+        account_login_failures.setdefault(account_key, deque()).append(entry)
+    return entry
 
 
 def _register_health_and_admin_routes(app: FastAPI) -> None:
@@ -273,7 +329,7 @@ def _register_health_and_admin_routes(app: FastAPI) -> None:
         request: Request,
         auth: tuple[str, str] = Depends(require_admin_auth),
     ) -> FxModeResponse:
-        cif, _token = auth
+        cif, session_token = auth
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         set_fx_runtime_flags(simulate_stale=body.simulate_stale, simulate_outage=body.simulate_outage)
         log_audit_event(
@@ -293,27 +349,36 @@ def _register_health_and_admin_routes(app: FastAPI) -> None:
 
 def _register_auth_routes(
     app: FastAPI,
-    account_login_failures: dict[str, deque[float]],
-    ip_login_failures: dict[str, deque[float]],
+    account_login_failures: dict[str, deque[tuple[float, str]]],
+    ip_login_failures: dict[str, deque[tuple[float, str]]],
+    login_rate_limit_lock: asyncio.Lock,
 ) -> None:
-    """Register login (PBKDF2 + rate-limited), profile, and token-revoking logout routes."""
+    """Register login (PBKDF2 + canonical synchronized rate limit), profile, and logout routes."""
 
     @app.post("/api/auth/login", response_model=LoginResponse)
     async def login(body: LoginRequest, request: Request) -> LoginResponse:
         started = time.perf_counter()
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         client_host = request.client.host if request.client else "local"
-        account_key = (body.identifier or "").strip().lower()
-        _check_login_rate_limit(account_login_failures, ip_login_failures, client_host, account_key)
+        raw_id = (body.identifier or "").strip()
+        account_key = await asyncio.to_thread(resolve_canonical_account_key, raw_id)
+        async with login_rate_limit_lock:
+            reserved_entry = _check_and_reserve_login_attempt(
+                account_login_failures,
+                ip_login_failures,
+                client_host,
+                account_key,
+                attempt_id=f"{cid}-{uuid.uuid4().hex[:6]}",
+            )
 
-        customer = await asyncio.to_thread(authenticate_customer, body.identifier or "", body.password)
+        customer = await asyncio.to_thread(authenticate_customer, raw_id, body.password)
         if customer is None:
-            now_fail = time.monotonic()
-            account_login_failures[account_key].append(now_fail)
-            ip_login_failures[client_host].append(now_fail)
-            raw_id = (body.identifier or "").strip()
             audit_cif = raw_id.upper() if re.fullmatch(r"CIF\d{5}", raw_id, re.IGNORECASE) else "ANONYMOUS"
-            masked_id = mask_sensitive_text(raw_id) if raw_id else ""
+            masked_id = (
+                mask_cif_for_audit(raw_id)
+                if re.fullmatch(r"CIF\d{5}", raw_id, re.IGNORECASE)
+                else (mask_sensitive_text(raw_id) if raw_id else "")
+            )
             log_audit_event(
                 correlation_id=cid,
                 cif_number=audit_cif,
@@ -328,9 +393,19 @@ def _register_auth_routes(
                 detail="Invalid CIF/email or password.",
             )
 
-        account_login_failures.pop(account_key, None)
-        account_login_failures.pop(customer["cif_number"].lower(), None)
-        account_login_failures.pop(customer["email"].strip().lower(), None)
+        async with login_rate_limit_lock:
+            ip_dq = ip_login_failures.get(client_host)
+            if ip_dq is not None:
+                try:
+                    ip_dq.remove(reserved_entry)
+                except ValueError:
+                    pass
+                if not ip_dq:
+                    ip_login_failures.pop(client_host, None)
+            if account_key:
+                account_login_failures.pop(account_key, None)
+            account_login_failures.pop(customer["cif_number"].lower(), None)
+            account_login_failures.pop(customer["email"].strip().lower(), None)
         cif = customer["cif_number"]
         token = create_cif_token(cif)
         accounts = get_customer_accounts(cif)
@@ -364,13 +439,13 @@ def _register_auth_routes(
         )
 
     @app.post("/api/auth/logout", response_model=LogoutResponse)
-    async def logout(request: Request, auth: tuple[str, str] = Depends(require_auth)) -> LogoutResponse:
+    async def logout(request: Request, auth: tuple[str, str] = Depends(require_logout_auth)) -> LogoutResponse:
         cif, token = auth
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         try:
             revoke_token(token)
         except RevocationPersistenceError as exc:
-            logger.error("Logout revocation persistence failed for %s: %s", cif, exc)
+            logger.error("Logout revocation persistence failed for %s: %s", mask_cif_for_audit(cif), exc)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Unable to persist session revocation; please retry.",
@@ -428,7 +503,7 @@ def _register_chat_routes(app: FastAPI) -> None:
         auth: tuple[str, str] = Depends(require_auth),
     ) -> ChatResponse:
         started = time.perf_counter()
-        cif, _token = auth
+        cif, session_token = auth
         cid = getattr(request.state, "correlation_id", f"corr-{uuid.uuid4().hex[:12]}")
         session_id = (body.session_id or "").strip() or f"sess-{uuid.uuid4().hex[:10]}"
 
@@ -495,6 +570,7 @@ def _register_chat_routes(app: FastAPI) -> None:
             history=history_turns,
             correlation_id=cid,
             customer_context=customer_context,
+            session_token=session_token,
         )
         all_flags.extend(orch_res.guardrail_flags)
 

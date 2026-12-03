@@ -5,7 +5,7 @@ import hmac
 import os
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from cryptography.fernet import Fernet
 from pydantic import Field, field_validator, model_validator
@@ -26,8 +26,17 @@ def _is_placeholder(value: str) -> bool:
     return any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES)
 
 
+def _service_role() -> str:
+    return os.environ.get("HORIZON_SERVICE_ROLE", "api").strip().lower() or "api"
+
+
 class Settings(BaseSettings):
     """Application settings loaded from `.env` and environment variables."""
+
+    def __init__(self, **values: Any) -> None:
+        if "_env_file" not in values and os.environ.get("HORIZON_SETTINGS_NO_ENV_FILE") == "1":
+            values["_env_file"] = None
+        super().__init__(**values)
 
     model_config = SettingsConfigDict(
         env_file=str(PROJECT_ROOT / ".env"),
@@ -46,11 +55,11 @@ class Settings(BaseSettings):
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     rag_reranker_enabled: bool = True
     rag_reranker_min_logit: float = -3.5
-    rag_reference_date: str = "2026-12-02"
+    rag_reference_date: str = "today"
 
-    jwt_secret: str
+    jwt_secret: str = ""
     mcp_jwt_secret: str | None = None
-    card_encryption_key: str
+    card_encryption_key: str = ""
     admin_api_key: str | None = None
     jwt_expire_minutes: int = Field(default=60, ge=1, le=1440)
     mcp_jwt_expire_minutes: int = Field(default=2, ge=1, le=15)
@@ -85,8 +94,10 @@ class Settings(BaseSettings):
     @field_validator("jwt_secret")
     @classmethod
     def validate_jwt_secret(cls, value: str) -> str:
-        """Reject empty, placeholder, or short (<32 char) JWT signing keys."""
+        """Reject empty, placeholder, or short (<32 char) JWT signing keys unless scoped MCP role."""
         cleaned = value.strip()
+        if not cleaned and _service_role() in {"fx_mcp", "account_mcp"}:
+            return ""
         if len(cleaned) < 32 or _is_placeholder(cleaned):
             raise ValueError(
                 "JWT_SECRET must be at least 32 characters and not a placeholder value. "
@@ -132,8 +143,10 @@ class Settings(BaseSettings):
     @field_validator("card_encryption_key")
     @classmethod
     def validate_card_encryption_key(cls, value: str) -> str:
-        """Reject placeholder keys and validate Fernet key syntax."""
+        """Reject placeholder keys and validate Fernet key syntax unless FX MCP role."""
         cleaned = value.strip()
+        if not cleaned and _service_role() == "fx_mcp":
+            return ""
         if not cleaned or _is_placeholder(cleaned):
             raise ValueError(
                 "CARD_ENCRYPTION_KEY must be a valid Fernet key, not a placeholder. "
@@ -147,8 +160,20 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_distinct_jwt_secrets(self) -> "Settings":
-        """Reject explicitly configured MCP_JWT_SECRET equal to JWT_SECRET to enforce domain separation."""
-        if self.mcp_jwt_secret and self.mcp_jwt_secret == self.jwt_secret:
+        """Enforce role-scoped required secrets and JWT domain separation."""
+        role = _service_role()
+        if role == "account_mcp":
+            if not self.card_encryption_key:
+                raise ValueError("CARD_ENCRYPTION_KEY is required for Account MCP role.")
+            if not self.mcp_jwt_secret and not self.jwt_secret:
+                raise ValueError("MCP_JWT_SECRET (or JWT_SECRET) is required for Account MCP role.")
+        elif role != "fx_mcp":
+            if not self.jwt_secret:
+                raise ValueError("JWT_SECRET must be configured for backend API service.")
+            if not self.card_encryption_key:
+                raise ValueError("CARD_ENCRYPTION_KEY must be configured for backend API service.")
+
+        if self.mcp_jwt_secret and self.jwt_secret and self.mcp_jwt_secret == self.jwt_secret:
             raise ValueError("MCP_JWT_SECRET must be distinct from JWT_SECRET when explicitly configured.")
         return self
 
@@ -156,6 +181,8 @@ class Settings(BaseSettings):
         """Return dedicated MCP signing secret, or domain-separated HMAC key derived from jwt_secret."""
         if self.mcp_jwt_secret:
             return self.mcp_jwt_secret
+        if not self.jwt_secret:
+            raise ValueError("MCP_JWT_SECRET or JWT_SECRET is required to verify/sign MCP tokens.")
         return hmac.new(
             self.jwt_secret.encode("utf-8"),
             b"horizon-account-mcp-jwt-signing-key-v1",
@@ -190,13 +217,18 @@ class Settings(BaseSettings):
     def get_reference_date(self) -> date:
         """Return the effective current reference date for temporal RAG evaluation.
 
-        Defaults to the deterministic sandbox date (`2026-12-02`) so corpora and tests remain
-        reproducible across wall-clock drift; set `RAG_REFERENCE_DATE=today` for live system dates.
+        Defaults to `'today'` so live deployments track wall-clock dates; set
+        `RAG_REFERENCE_DATE=2026-12-02` for reproducible sandbox tests and evaluations.
         """
         raw = os.environ.get("RAG_REFERENCE_DATE", self.rag_reference_date).strip()
         if not raw or raw.lower() == "today":
             return date.today()
-        return date.fromisoformat(raw)
+        try:
+            return date.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid RAG_REFERENCE_DATE '{raw}': expected 'today' or an ISO YYYY-MM-DD date."
+            ) from exc
 
     def get_cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""

@@ -7,11 +7,16 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from backend.db import get_chat_history, save_chat_message
+from backend.db import (
+    delete_chat_messages_after,
+    get_chat_history,
+    get_last_chat_message_id,
+    save_chat_message,
+)
 from backend.main import create_app
 from rag.retriever import BankingRAGRetriever, RetrievalResult, RetrievedChunk
 from shared.config import settings
-from shared.security import RevocationPersistenceError, create_cif_token
+from shared.security import RevocationPersistenceError, clear_revoked_tokens_cache, create_cif_token
 
 
 async def _login_token(client: AsyncClient, identifier: str = "CIF10001", password: str = "demo123") -> str:
@@ -736,3 +741,106 @@ async def test_chat_messages_encrypted_at_rest() -> None:
             msgs = hist.json()["messages"]
             assert len(msgs) == 2
             assert secret_phrase in msgs[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_metadata_json_encrypted_at_rest() -> None:
+    sess = "sess-r9-meta-enc"
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            resp = await client.post(
+                "/api/chat",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": "What is the domestic wire fee?", "session_id": sess},
+            )
+            assert resp.status_code == 200
+
+            conn = sqlite3.connect(settings.get_database_path())
+            try:
+                rows = conn.execute(
+                    "SELECT metadata_json FROM chat_messages WHERE session_id = ? AND role = 'assistant'",
+                    (sess,),
+                ).fetchall()
+            finally:
+                conn.close()
+
+            assert len(rows) == 1
+            stored_meta = rows[0][0]
+            assert stored_meta is not None and stored_meta.startswith("enc:v1:")
+            assert "POL-WIRE-002" not in stored_meta
+            assert "citations" not in stored_meta
+
+            hist = await client.get(
+                f"/api/chat/history?session_id={sess}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert hist.status_code == 200
+            assistant_meta = hist.json()["messages"][1]["metadata"]
+            assert any(c["document_id"] == "POL-WIRE-002" for c in assistant_meta["citations"])
+
+
+@pytest.mark.asyncio
+async def test_login_rate_limit_canonical_cif_and_email_alias_share_bucket() -> None:
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for _ in range(5):
+                r1 = await client.post("/api/auth/login", json={"identifier": "CIF10001", "password": "wrong"})
+                assert r1.status_code == 401
+            for _ in range(5):
+                r2 = await client.post("/api/auth/login", json={"identifier": "aarav@sandbox.bank", "password": "wrong"})
+                assert r2.status_code == 401
+
+            blocked_email = await client.post(
+                "/api/auth/login",
+                json={"identifier": "aarav@sandbox.bank", "password": "demo123"},
+            )
+            assert blocked_email.status_code == 429
+            assert "retry-after" in {k.lower() for k in blocked_email.headers}
+
+
+@pytest.mark.asyncio
+async def test_logout_retry_succeeds_after_transient_persistence_failure() -> None:
+    app = create_app(force_deterministic=True)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            token = await _login_token(client, "CIF10001")
+            orig_connect = sqlite3.connect
+
+            def _fail_rw_connect(database: object, *args: object, **kwargs: object):
+                if "mode=ro" not in str(database):
+                    raise sqlite3.OperationalError("transient read-only failure")
+                return orig_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+            with patch("shared.security.sqlite3.connect", side_effect=_fail_rw_connect):
+                out_503 = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+                assert out_503.status_code == 503
+
+            # Token is immediately rejected for normal API endpoints via process-local cache
+            me_blocked = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            assert me_blocked.status_code == 401
+
+            # Retrying logout once DB write recovers persists revocation durably and returns HTTP 200
+            out_200 = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+            assert out_200.status_code == 200
+
+            clear_revoked_tokens_cache()
+            me_after = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            assert me_after.status_code == 401
+            repeat_logout = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+            assert repeat_logout.status_code == 401
+
+
+def test_demo_rollback_scoped_by_cif_prevents_cross_customer_deletion() -> None:
+    sess = "sess-r9-collision"
+    save_chat_message("CIF10001", sess, "user", "cif1 initial prompt")
+    cp = get_last_chat_message_id("CIF10001", sess)
+    save_chat_message("CIF10001", sess, "assistant", "cif1 fallback row to rollback")
+    save_chat_message("CIF10002", sess, "user", "cif2 protected message")
+
+    deleted = delete_chat_messages_after("CIF10001", sess, cp)
+    assert deleted == 1
+    assert [m["content"] for m in get_chat_history("CIF10001", sess)] == ["cif1 initial prompt"]
+    assert [m["content"] for m in get_chat_history("CIF10002", sess)] == ["cif2 protected message"]

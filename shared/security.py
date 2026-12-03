@@ -36,13 +36,18 @@ _revocation_lock = threading.Lock()
 _mcp_audit_lock = threading.Lock()
 
 # Canonical ordered masking patterns shared by logging, audit, and guardrails
-CARD_PATTERN = re.compile(r"(?<!\d)(?:\d{4}[-\s]?){3}(\d{4})(?!\d|\.\d)")
-ACCT_PATTERN = re.compile(r"\bACCT-\d{4}-(\d{4})\b")
+CARD_PATTERN = re.compile(r"(?<!\d)(?:\d{4}[-\s.]?){3}(\d{4})(?!\d|\.\d)")
+AMEX_CARD_PATTERN = re.compile(r"(?<!\d)3[47]\d{2}[-\s.]?\d{6}[-\s.]?\d(\d{4})(?!\d|\.\d)")
+ACCT_PATTERN = re.compile(r"\bACCT-\d{4}-(\d{4})\b", re.IGNORECASE)
 SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-(\d{4})\b")
 AADHAAR_PATTERN = re.compile(r"(?<![\d-])\b\d{4}[-\s]\d{4}[-\s](\d{4})\b(?![-\s]\d)")
-IN_PAN_PATTERN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+IN_PAN_PATTERN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b", re.IGNORECASE)
 US_PHONE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:\+?\d{1,3}[-\s])?(?:\(\d{3}\)|\d{3})[-\s]\d{3}[-\s](\d{4})(?![A-Za-z0-9_]|\.\d)"
+)
+CONTEXT_RAW_ACCT_PATTERN = re.compile(
+    r"\b((?:account|acct|a/c|iban)(?:\s*(?:number|no\.?|#|id|is|:))*?(?:\s+|[:#]\s*))(\d{4,12})(\d{4})\b",
+    re.IGNORECASE,
 )
 MOBILE_OR_RAW_ACCT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:\+?\d{1,3}[-\s])?\d{6,10}(\d{4})(?![A-Za-z0-9_]|\.\d|\s+(?:USD|EUR|GBP|INR|JPY|CAD|AUD|SGD|CHF|AED)\b)"
@@ -110,11 +115,40 @@ def decrypt_pii_field(value: str) -> str:
     return _get_fernet().decrypt(raw_token).decode("utf-8")
 
 
+def is_pii_encrypted(value: str | None) -> bool:
+    """Return True when a column value already carries the active PII encryption prefix."""
+    return isinstance(value, str) and value.startswith(_PII_ENC_PREFIX)
+
+
 def compute_email_blind_index(email: str) -> str:
     """Compute a deterministic HMAC-SHA256 blind index for case-insensitive email lookup."""
     key = settings.get_fernet_key().encode("utf-8")
     normalized = email.strip().lower().encode("utf-8")
     return hmac.new(key, normalized, hashlib.sha256).hexdigest()
+
+
+def mask_cif_for_audit(cif_number: str | None) -> str:
+    """Pseudonymize a customer CIF for audit logs (e.g., CIF10001 -> CIF***01#a1b2c3d4)."""
+    raw = (cif_number or "").strip()
+    if not raw or raw.upper() == "ANONYMOUS":
+        return "ANONYMOUS"
+    if re.fullmatch(r"CIF\d{5}", raw, re.IGNORECASE):
+        norm = raw.upper()
+        fernet_key = settings.get_fernet_key()
+        tag = hmac.new(
+            fernet_key.encode("utf-8"),
+            f"audit-cif:{norm}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:8]
+        return f"CIF***{norm[-2:]}#{tag}"
+    return mask_sensitive_text(raw)
+
+
+def mask_cifs_in_audit_text(text: str) -> str:
+    """Pseudonymize any raw `CIF#####` mentions inside serialized audit records."""
+    if not text:
+        return text
+    return re.sub(r"\bCIF\d{5}\b", lambda m: mask_cif_for_audit(m.group(0)), text, flags=re.IGNORECASE)
 
 
 def mask_account_number(account_number: str) -> str:
@@ -150,11 +184,13 @@ def mask_sensitive_text(text: str) -> str:
     working = _PROTECTED_JSON_ID_PATTERN.sub(_stash_protected, text)
     masked = EMAIL_PATTERN.sub("[REDACTED_EMAIL]", working)
     masked = CARD_PATTERN.sub(r"****-****-****-\1", masked)
+    masked = AMEX_CARD_PATTERN.sub(r"****-******-*\1", masked)
     masked = ACCT_PATTERN.sub(r"ACCT-****-\1", masked)
     masked = SSN_PATTERN.sub(r"***-**-\1", masked)
     masked = AADHAAR_PATTERN.sub(r"****-****-\1", masked)
     masked = IN_PAN_PATTERN.sub("[REDACTED_PAN]", masked)
     masked = US_PHONE_PATTERN.sub(r"******\1", masked)
+    masked = CONTEXT_RAW_ACCT_PATTERN.sub(r"\1****\3", masked)
     masked = MOBILE_OR_RAW_ACCT_PATTERN.sub(r"******\1", masked)
 
     for idx, original in enumerate(placeholders):
@@ -270,7 +306,8 @@ def dummy_password_verify() -> None:
     )
 
 
-def _token_fingerprint(token: str) -> str:
+def hash_token(token: str) -> str:
+    """Return the SHA-256 hex digest used as the revocation table primary key."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -305,12 +342,12 @@ def revoke_token(
     expires_at_ts: int | float | None = None,
 ) -> None:
     """Revoke a JWT both in-memory and durably in SQLite (fail-closed on persistence failure)."""
-    fp = _token_fingerprint(token)
+    fp = hash_token(token)
     now = datetime.now(UTC)
+    max_exp_dt = now + timedelta(days=30)
     exp_dt: datetime
     if expires_at_ts is not None:
         exp_dt = datetime.fromtimestamp(float(expires_at_ts), tz=UTC)
-        expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     elif expires_at is None:
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
@@ -321,12 +358,16 @@ def revoke_token(
                 exp_dt = now + timedelta(hours=2)
         except jwt.PyJWTError:
             exp_dt = now + timedelta(hours=2)
-        expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     else:
         try:
-            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            exp_dt = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
         except ValueError:
             exp_dt = now + timedelta(hours=2)
+
+    if exp_dt > max_exp_dt:
+        exp_dt = max_exp_dt
+    normalized_expires_at = exp_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     with _revocation_lock:
         _prune_revoked_cache_locked(now.timestamp())
@@ -347,7 +388,7 @@ def revoke_token(
                 INSERT OR REPLACE INTO revoked_tokens (token_hash, expires_at, revoked_at)
                 VALUES (?, ?, ?)
                 """,
-                (fp, expires_at, now_iso),
+                (fp, normalized_expires_at, now_iso),
             )
             conn.commit()
         finally:
@@ -357,15 +398,7 @@ def revoke_token(
         raise RevocationPersistenceError(f"Failed to persist token revocation: {exc}") from exc
 
 
-def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
-    """Check both process-local cache and persisted SQLite revocation store (strict fail-closed)."""
-    fp = _token_fingerprint(token)
-    now_ts = datetime.now(UTC).timestamp()
-    with _revocation_lock:
-        _prune_revoked_cache_locked(now_ts)
-        if fp in _revoked_tokens:
-            return True
-
+def _is_hash_persisted_revoked(fp: str, db_path: Path | None = None) -> bool:
     target_db = _resolve_revocation_db(db_path)
     if not target_db.exists():
         get_logger("horizon.security").warning("Revocation DB does not exist at %s (fail-closed)", target_db)
@@ -389,10 +422,45 @@ def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
         return True
 
 
+def is_token_persisted_revoked(token: str, db_path: Path | None = None) -> bool:
+    """Check durable SQLite revocation status only (strict fail-closed, ignoring local retry cache)."""
+    return _is_hash_persisted_revoked(hash_token(token), db_path=db_path)
+
+
+def is_token_hash_revoked(token_hash: str, db_path: Path | None = None) -> bool:
+    """Fail-closed revocation check by SHA-256 token hash across local cache and SQLite."""
+    now_ts = datetime.now(UTC).timestamp()
+    with _revocation_lock:
+        _prune_revoked_cache_locked(now_ts)
+        if token_hash in _revoked_tokens:
+            return True
+    return _is_hash_persisted_revoked(token_hash, db_path=db_path)
+
+
+def is_token_revoked(token: str, db_path: Path | None = None) -> bool:
+    """Check both process-local cache and persisted SQLite revocation store (strict fail-closed)."""
+    return is_token_hash_revoked(hash_token(token), db_path=db_path)
+
+
 def clear_revoked_tokens_cache() -> None:
     """Clear the process-local revoked token set (used by isolated test fixtures)."""
     with _revocation_lock:
         _revoked_tokens.clear()
+
+
+def _decode_session_jwt(token: str) -> tuple[str, int]:
+    payload = jwt.decode(
+        token,
+        settings.jwt_secret,
+        algorithms=["HS256"],
+        options={"require": ["exp", "iat", "sub", "jti"]},
+    )
+    if payload.get("typ") != "session":
+        raise jwt.InvalidTokenError("Invalid session token type")
+    cif_number = payload.get("sub")
+    if not cif_number or not isinstance(cif_number, str):
+        raise jwt.InvalidTokenError("Token missing CIF subject")
+    return cif_number, int(payload["exp"])
 
 
 def create_cif_token(cif_number: str, expires_minutes: int | None = None) -> str:
@@ -409,37 +477,54 @@ def create_cif_token(cif_number: str, expires_minutes: int | None = None) -> str
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 
-def verify_cif_token(token: str, db_path: Path | None = None) -> str:
-    """Verify a user session JWT including required claims, type, and persisted revocation."""
+def verify_cif_token_with_exp(token: str, db_path: Path | None = None) -> tuple[str, int]:
+    """Verify a user session JWT and return `(cif_number, exp_timestamp)`."""
     if not token or is_token_revoked(token, db_path=db_path):
         raise jwt.InvalidTokenError("Token is missing or revoked")
-    payload = jwt.decode(
-        token,
-        settings.jwt_secret,
-        algorithms=["HS256"],
-        options={"require": ["exp", "iat", "sub", "jti"]},
-    )
-    if payload.get("typ") != "session":
-        raise jwt.InvalidTokenError("Invalid session token type")
-    cif_number = payload.get("sub")
-    if not cif_number or not isinstance(cif_number, str):
-        raise jwt.InvalidTokenError("Token missing CIF subject")
+    return _decode_session_jwt(token)
+
+
+def verify_cif_token(token: str, db_path: Path | None = None) -> str:
+    """Verify a user session JWT including required claims, type, and persisted revocation."""
+    cif_number, _exp = verify_cif_token_with_exp(token, db_path=db_path)
     return cif_number
 
 
-def create_mcp_token(cif_number: str, trace_id: str, expires_minutes: int | None = None) -> str:
+def verify_cif_token_for_logout(token: str, db_path: Path | None = None) -> tuple[str, int]:
+    """Verify a session JWT for logout retries, rejecting only if already durably revoked in SQLite."""
+    if not token or is_token_persisted_revoked(token, db_path=db_path):
+        raise jwt.InvalidTokenError("Token is missing or already revoked")
+    return _decode_session_jwt(token)
+
+
+def create_mcp_token(
+    cif_number: str,
+    trace_id: str,
+    expires_minutes: int | None = None,
+    *,
+    parent_token_hash: str | None = None,
+    parent_exp: int | float | None = None,
+) -> str:
     """Mint a short-lived, audience-scoped HS256 MCP access JWT using a dedicated signing key."""
     ttl = settings.mcp_jwt_expire_minutes if expires_minutes is None else expires_minutes
-    now = datetime.now(UTC)
-    payload = {
+    now_ts = int(datetime.now(UTC).timestamp())
+    exp_ts = now_ts + int(ttl * 60)
+    if parent_exp is not None:
+        clamped_exp = min(exp_ts, int(parent_exp))
+        if clamped_exp <= now_ts:
+            raise jwt.ExpiredSignatureError("Parent session token has expired")
+        exp_ts = clamped_exp
+    payload: dict[str, Any] = {
         "sub": cif_number,
         "aud": "account-mcp",
         "typ": "mcp_access",
         "trace_id": trace_id,
         "jti": uuid.uuid4().hex,
-        "iat": now,
-        "exp": now + timedelta(minutes=ttl),
+        "iat": now_ts,
+        "exp": exp_ts,
     }
+    if parent_token_hash:
+        payload["pth"] = parent_token_hash
     return jwt.encode(payload, settings.get_mcp_jwt_secret(), algorithm="HS256")
 
 
@@ -459,6 +544,10 @@ def verify_mcp_token(token: str, db_path: Path | None = None) -> tuple[str, str]
         raise jwt.InvalidTokenError("MCP token missing CIF subject")
     if payload.get("typ") != "mcp_access":
         raise jwt.InvalidTokenError("Invalid MCP token type")
+    parent_hash = payload.get("pth")
+    if parent_hash is not None:
+        if not isinstance(parent_hash, str) or not parent_hash or is_token_hash_revoked(parent_hash, db_path=db_path):
+            raise jwt.InvalidTokenError("Parent session token has been revoked")
     trace_id = str(payload.get("trace_id", "-"))
     return cif_number, trace_id
 
@@ -483,13 +572,13 @@ def log_mcp_audit_event(
         "server": server,
         "tool_name": tool_name,
         "trace_id": trace_id,
-        "cif_number": cif_number or "ANONYMOUS",
+        "cif_number": mask_cif_for_audit(cif_number),
         "status": status,
         "latency_ms": round(float(latency_ms), 2),
         "error_code": error_code,
         "metadata": mask_payload(metadata or {}),
     }
-    serialized = mask_sensitive_text(json.dumps(record, ensure_ascii=False))
+    serialized = mask_cifs_in_audit_text(mask_sensitive_text(json.dumps(record, ensure_ascii=False)))
     with _mcp_audit_lock:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as fh:

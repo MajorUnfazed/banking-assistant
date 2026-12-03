@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from run_local import ensure_env  # noqa: E402
 
+os.environ.setdefault("RAG_REFERENCE_DATE", "2026-12-02")
 ensure_env()
 
 from httpx import ASGITransport, AsyncClient  # noqa: E402
@@ -128,7 +129,7 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                     await asyncio.sleep(5.0)  # Gentle RPM pacing for free-tier live LLM API
                 turn_counter += 1
                 target_sid = custom_session_id or session_id
-                before_id = get_last_chat_message_id(target_sid)
+                before_id = get_last_chat_message_id("CIF10001", target_sid)
                 resp = await client.post(
                     "/api/chat",
                     headers=headers,
@@ -140,7 +141,7 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                 # so multi-turn session history is NEVER contaminated by fallback formatting/IDs!
                 if not use_deterministic and data.get("llm_provider") == "deterministic-fallback":
                     retried = True
-                    delete_chat_messages_after(target_sid, before_id)
+                    delete_chat_messages_after("CIF10001", target_sid, before_id)
                     await asyncio.sleep(10.0)
                     resp = await client.post(
                         "/api/chat",

@@ -1017,3 +1017,106 @@ def test_pdf_xref_integrity_no_recovery_warnings(caplog: pytest.LogCaptureFixtur
     ]
     assert xref_logs == []
     assert xref_warnings == []
+
+
+def test_ingest_rejects_invalid_iso_date_and_status(tmp_path: Path) -> None:
+    from datetime import date
+
+    from rag.temporal import is_chunk_effective_on
+
+    bad_cases = [
+        (
+            "---\ndocument_id: POL-BAD-DATE\nversion: 1.0\neffective_date: '2027-02-30'\nvalidity_status: ACTIVE\nproduct_name: X\nproduct_category: policy\n---\nBody.\n",
+            "effective_date",
+        ),
+        (
+            "---\ndocument_id: POL-BAD-DATE-YAML\nversion: 1.0\neffective_date: 2027-02-30\nvalidity_status: ACTIVE\nproduct_name: X\nproduct_category: policy\n---\nBody.\n",
+            "effective_date",
+        ),
+        (
+            "---\ndocument_id: POL-BAD-EXP\nversion: 1.0\neffective_date: 2026-07-01\nexpiry_date: 2026-01-01\nvalidity_status: ACTIVE\nproduct_name: X\nproduct_category: policy\n---\nBody.\n",
+            "expiry_date",
+        ),
+        (
+            "---\ndocument_id: POL-BAD-STAT\nversion: 1.0\neffective_date: 2026-01-01\nvalidity_status: DRAFT_UNKNOWN\nproduct_name: X\nproduct_category: policy\n---\nBody.\n",
+            "validity_status",
+        ),
+        (
+            "---\ndocument_id: ''\nversion: 1.0\neffective_date: 2026-01-01\nvalidity_status: ACTIVE\nproduct_name: X\nproduct_category: policy\n---\nBody.\n",
+            "document_id",
+        ),
+    ]
+    for idx, (content, keyword) in enumerate(bad_cases):
+        cdir = tmp_path / f"bad_c_{idx}"
+        cdir.mkdir()
+        (cdir / "bad.md").write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=keyword):
+            load_and_chunk_corpus(corpus_dir=cdir)
+
+    assert (
+        is_chunk_effective_on(
+            {"validity_status": "ACTIVE", "effective_date": "2027-02-30", "expiry_date": ""},
+            ref_date=date(2026, 12, 2),
+            today=date(2026, 12, 2),
+            include_inactive=False,
+            is_historical_or_future=False,
+            has_point_in_time_bound=False,
+        )
+        is False
+    )
+    assert (
+        is_chunk_effective_on(
+            {"validity_status": "UNKNOWN_STATE", "effective_date": "2026-01-01", "expiry_date": ""},
+            ref_date=date(2026, 12, 2),
+            today=date(2026, 12, 2),
+            include_inactive=False,
+            is_historical_or_future=False,
+            has_point_in_time_bound=False,
+        )
+        is False
+    )
+
+
+def test_disjoint_upcoming_amendments_both_survive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corpus_dir = tmp_path / "disjoint_corpus"
+    chroma_dir = tmp_path / "disjoint_chroma"
+    corpus_dir.mkdir()
+
+    (corpus_dir / "v2.md").write_text(
+        "---\ndocument_id: POL-W-002\nversion: 2.0\neffective_date: 2026-07-01\nexpiry_date: ''\n"
+        "validity_status: ACTIVE\nproduct_name: Wire Transfers\nproduct_category: policy\n---\n"
+        "## Domestic Wire Fees\n- Retail outgoing domestic wire fee is $20.00.\n"
+        "## Recall Fees\n- Wire recall investigation fee is $25.00.\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "v3_jan.md").write_text(
+        "---\ndocument_id: POL-W-003\nversion: 3.0\neffective_date: 2027-01-01\nexpiry_date: ''\n"
+        "validity_status: UPCOMING\nproduct_name: Wire Transfers\nproduct_category: policy\n"
+        "amends_topics: [domestic_wire]\n---\n"
+        "## Scheduled Domestic Wire Fees\n- Retail outgoing domestic wire fee is $22.00.\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "v4_feb.md").write_text(
+        "---\ndocument_id: POL-W-004\nversion: 4.0\neffective_date: 2027-02-01\nexpiry_date: ''\n"
+        "validity_status: UPCOMING\nproduct_name: Wire Transfers\nproduct_category: policy\n"
+        "amends_topics: [recall]\n---\n"
+        "## Scheduled Recall Fees\n- Wire recall investigation fee is $30.00.\n",
+        encoding="utf-8",
+    )
+
+    ingest_corpus(corpus_dir=corpus_dir, chroma_path=chroma_dir, reset=True)
+    retriever = BankingRAGRetriever(chroma_path=chroma_dir)
+    monkeypatch.setenv("RAG_REFERENCE_DATE", "2027-03-01")
+
+    dom_res = retriever.retrieve("What is the current outgoing domestic wire fee?")
+    assert not dom_res.abstain
+    assert dom_res.chunks[0].document_id == "POL-W-003"
+    assert "$22.00" in dom_res.chunks[0].text
+
+    recall_res = retriever.retrieve("What is the current wire recall investigation fee?")
+    assert not recall_res.abstain
+    assert recall_res.chunks[0].document_id == "POL-W-004"
+    assert "$30.00" in recall_res.chunks[0].text

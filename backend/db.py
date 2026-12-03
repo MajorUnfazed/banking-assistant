@@ -15,6 +15,7 @@ from shared.security import (
     decrypt_pii_field,
     dummy_password_verify,
     encrypt_pii_field,
+    is_pii_encrypted,
     mask_account_number,
     mask_mobile,
     verify_password,
@@ -115,7 +116,7 @@ def get_customer_accounts(cif_number: str, db_path: Path | None = None) -> list[
             "masked_account_number": mask_account_number(decrypt_pii_field(row["account_number"])),
             "account_type": row["account_type"],
             "currency": row["currency"],
-            "balance": _format_decimal(row["balance"]),
+            "balance": _format_decimal(decrypt_pii_field(row["balance"])),
             "status": row["status"],
         }
         for row in rows
@@ -141,7 +142,11 @@ def get_customer_cards(cif_number: str, db_path: Path | None = None) -> list[dic
             "card_tier": row["card_tier"],
             "card_last4": row["card_last4"],
             "masked_card_number": f"****-****-****-{row['card_last4']}",
-            "credit_limit": _format_decimal(row["credit_limit"]),
+            "credit_limit": (
+                _format_decimal(decrypt_pii_field(row["credit_limit"]))
+                if row["credit_limit"] is not None
+                else None
+            ),
             "status": row["status"],
         }
         for row in rows
@@ -160,13 +165,14 @@ def save_chat_message(
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
     encrypted_content = encrypt_pii_field(content)
+    encrypted_meta = encrypt_pii_field(meta_json) if meta_json is not None else None
     with get_db_connection(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO chat_messages (cif_number, session_id, role, content, metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (cif_number, session_id, role, encrypted_content, meta_json, now_iso),
+            (cif_number, session_id, role, encrypted_content, encrypted_meta, now_iso),
         )
         conn.commit()
         return int(cursor.lastrowid)
@@ -213,7 +219,8 @@ def get_chat_history(
             ).fetchall()
     messages: list[dict[str, Any]] = []
     for row in rows:
-        meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+        decrypted_meta = decrypt_pii_field(row["metadata_json"]) if row["metadata_json"] else None
+        meta = json.loads(decrypted_meta) if decrypted_meta else {}
         messages.append(
             {
                 "id": row["id"],
@@ -254,22 +261,165 @@ def list_chat_sessions(cif_number: str, db_path: Path | None = None) -> list[dic
     ]
 
 
-def get_last_chat_message_id(session_id: str, db_path: Path | None = None) -> int:
-    """Return the latest message row ID for a session (or 0 when empty)."""
+def _migrate_plain_columns(
+    conn: sqlite3.Connection,
+    table: str,
+    pk_col: str,
+    cols: tuple[str, ...],
+) -> int:
+    """Encrypt any non-`enc:v1:` non-null text column values in one table."""
+    select_cols = ", ".join((pk_col, *cols))
+    rows = conn.execute(f"SELECT {select_cols} FROM {table}").fetchall()
+    updated = 0
+    for row in rows:
+        updates: dict[str, str] = {}
+        for col in cols:
+            val = row[col]
+            if val is not None and not is_pii_encrypted(str(val)):
+                updates[col] = encrypt_pii_field(str(val))
+        if updates:
+            set_sql = ", ".join(f"{col} = ?" for col in updates)
+            conn.execute(
+                f"UPDATE {table} SET {set_sql} WHERE {pk_col} = ?",
+                (*updates.values(), row[pk_col]),
+            )
+            updated += 1
+    return updated
+
+
+def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
+    """Idempotently migrate legacy sandbox SQLite databases in-place inside a single transaction.
+
+    Ensures `revoked_tokens` table and `customers.email_hash` exist, backfills missing
+    email blind indexes, and encrypts any unencrypted PII/financial/chat columns.
+    """
+    counts: dict[str, int] = {
+        "customers": 0,
+        "accounts": 0,
+        "cards": 0,
+        "transactions": 0,
+        "chat_messages": 0,
+    }
+    target = db_path if db_path is not None else settings.get_database_path()
+    if not target.exists():
+        return counts
+
+    with get_db_connection(target) as conn:
+        tables = {
+            row["name"]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if not tables:
+            return counts
+
+        conn.execute("BEGIN")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at)")
+
+            if "customers" in tables:
+                cust_cols = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(customers)").fetchall()
+                }
+                if "email_hash" not in cust_cols:
+                    conn.execute("ALTER TABLE customers ADD COLUMN email_hash TEXT")
+                cust_rows = conn.execute(
+                    "SELECT cif_number, full_name, email, email_hash, mobile_number FROM customers"
+                ).fetchall()
+                for row in cust_rows:
+                    dec_email = decrypt_pii_field(row["email"])
+                    expected_hash = compute_email_blind_index(dec_email)
+                    new_name = row["full_name"] if is_pii_encrypted(row["full_name"]) else encrypt_pii_field(row["full_name"])
+                    new_email = row["email"] if is_pii_encrypted(row["email"]) else encrypt_pii_field(row["email"])
+                    new_mobile = row["mobile_number"] if is_pii_encrypted(row["mobile_number"]) else encrypt_pii_field(row["mobile_number"])
+                    if (
+                        new_name != row["full_name"]
+                        or new_email != row["email"]
+                        or new_mobile != row["mobile_number"]
+                        or row["email_hash"] != expected_hash
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE customers
+                            SET full_name = ?, email = ?, email_hash = ?, mobile_number = ?
+                            WHERE cif_number = ?
+                            """,
+                            (new_name, new_email, expected_hash, new_mobile, row["cif_number"]),
+                        )
+                        counts["customers"] += 1
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_email_hash ON customers(email_hash)")
+
+            if "accounts" in tables:
+                counts["accounts"] = _migrate_plain_columns(conn, "accounts", "account_id", ("account_number", "balance"))
+            if "cards" in tables:
+                counts["cards"] = _migrate_plain_columns(conn, "cards", "card_id", ("credit_limit",))
+            if "transactions" in tables:
+                counts["transactions"] = _migrate_plain_columns(conn, "transactions", "transaction_id", ("amount", "merchant"))
+            if "chat_messages" in tables:
+                counts["chat_messages"] = _migrate_plain_columns(conn, "chat_messages", "id", ("content", "metadata_json"))
+
+            conn.commit()
+            if any(counts.values()):
+                conn.execute("VACUUM")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            conn.rollback()
+            raise
+    return counts
+
+
+def resolve_canonical_account_key(identifier: str, db_path: Path | None = None) -> str:
+    """Map a submitted CIF or email to its canonical lowercase CIF when known, else normalized identifier."""
+    cleaned = identifier.strip()
+    if not cleaned:
+        return ""
+    email_idx = compute_email_blind_index(cleaned)
+    try:
+        with get_db_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT cif_number FROM customers WHERE UPPER(cif_number) = UPPER(?) OR email_hash = ?",
+                (cleaned, email_idx),
+            ).fetchone()
+        if row is not None:
+            return str(row["cif_number"]).lower()
+    except sqlite3.Error:
+        pass
+    return cleaned.lower()
+
+
+def get_last_chat_message_id(
+    cif_number: str,
+    session_id: str,
+    db_path: Path | None = None,
+) -> int:
+    """Return the latest message row ID for a CIF and session (or 0 when empty)."""
     with get_db_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE session_id = ?",
-            (session_id,),
+            "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE cif_number = ? AND session_id = ?",
+            (cif_number, session_id),
         ).fetchone()
         return int(row[0]) if row else 0
 
 
-def delete_chat_messages_after(session_id: str, after_id: int, db_path: Path | None = None) -> int:
-    """Delete persisted messages for a session after a checkpoint ID (used for demo retry rollback)."""
+def delete_chat_messages_after(
+    cif_number: str,
+    session_id: str,
+    after_id: int,
+    db_path: Path | None = None,
+) -> int:
+    """Delete persisted messages for a CIF and session after a checkpoint ID (used for demo retry rollback)."""
     with get_db_connection(db_path) as conn:
         cur = conn.execute(
-            "DELETE FROM chat_messages WHERE session_id = ? AND id > ?",
-            (session_id, after_id),
+            "DELETE FROM chat_messages WHERE cif_number = ? AND session_id = ? AND id > ?",
+            (cif_number, session_id, after_id),
         )
         conn.commit()
         return int(cur.rowcount or 0)

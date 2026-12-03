@@ -1,7 +1,7 @@
 # Architecture, Technical Design & Contracts — Phases 1 & 2
 
 **Project:** Horizon Sandbox Bank — Intelligent Conversational Banking Assistant  
-**Updated:** 2026-12-03 (Synchronized with Round 8 post-remediation Phases 1 & 2 implementation)
+**Updated:** 2026-12-03 (Synchronized with Round 9 post-remediation Phases 1 & 2 implementation)
 
 ---
 
@@ -9,8 +9,8 @@
 
 ```
 shared/                         # Low-level core (no imports from backend/rag/mcp_servers)
-├── config.py                   # Validated pydantic-settings, distinct split JWT keys, get_fernet_key(), RAG/FX/MCP tunables
-├── security.py                 # Lazy Fernet (PAN + enc:v1: PII fields + HMAC email blind index), 600k PBKDF2, strict HS256 JWT, fail-closed SQLite revocation (RevocationPersistenceError), EMAIL_PATTERN masking, mcp_audit JSONL
+├── config.py                   # Validated pydantic-settings (RAG_REFERENCE_DATE="today" default; pinned "2026-12-02" in sandbox eval/tests), role-scoped secrets (HORIZON_SERVICE_ROLE / HORIZON_SETTINGS_NO_ENV_FILE)
+├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + parent-hash MCP delegation, logout retry check, dot/Amex/context PII masking, CIF audit pseudonymization
 └── fx_state.py                 # PID+UUID atomic runtime FX stale/outage override store
 
 data/                           # Synthetic SQLite ledger & multi-format public policy corpus
@@ -26,18 +26,18 @@ rag/                            # Phase 1 — Hybrid Neural-Reranked Temporal RA
 └── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, strong_ce_rescue, & amends_topics metadata roll-forward
 
 mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio Servers
-├── fx_server.py                # Live ECB/Frankfurter API + MAX_FX_OBSERVATION_AGE_DAYS=5 check + PEGGED_CURRENCIES={"AED"} attribution + TTL cache + fallback, pre-rounding Decimal ISO-4217, 3 tools
-└── account_server.py           # DB-exists pre-check + strict ?mode=ro SQLite, split-key MCP JWT + fail-closed revocation verify, PII account_number decryption before masking, 4 read-only tools
+├── fx_server.py                # Live ECB/Frankfurter API (strict base=USD, non-missing non-future date <=5d, FX_LIVE_STALE_OBSERVATION_SOURCE, 24h max warm stale cache) + PEGGED_CURRENCIES={"AED"} attribution, pre-rounding Decimal ISO-4217, 3 tools
+└── account_server.py           # DB-exists pre-check + strict ?mode=ro SQLite, split-key + parent-session-revoked (pth) MCP JWT verify, decrypts all financial/PII columns, Python literal merchant_query filter, 4 read-only tools
 
 backend/                        # FastAPI Boundary & Agent Orchestration
-├── main.py                     # Modular route groups, fail-closed 503 logout revocation, masked failed-login audit, global cross-IP account (10/60s) + per-IP (25/60s) rate limits
-├── orchestrator.py             # Dynamic tool-server routing, strict _parse_bool_arg(), inspect.signature temporal guard, programmatic unscoped category-miss retry + step-0 OOC lock, 1-turn grounded revision
+├── main.py                     # Modular route groups, lifespan ensure_db_schema_migrated(), retry-resilient 503 logout revocation, pseudonymized audit logs, synchronized canonical account (10/60s) + per-IP (25/60s) rate limits w/ Retry-After
+├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading, step-0 OOC lock, final-step grounded revision + fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate
 ├── deterministic_fallback.py   # Modular real-tool composite multi-tool fallback engine (strict requested_type account matching, companion RAG, sanitized errors)
-├── mcp_client.py               # FastMCP 4 stdio _PersistentServerWorker (asyncio.timeout close & done guard), fail-fast recycle, domain-first error codes
-├── guardrails.py               # Input screening (incl. PII_EMAIL), XML wrappers, strip_model_thoughts(), currency/duration/12h+ISO-UTC/tier-scoped verify_citations(), tightened detect_voluntary_abstention()
-├── db.py                       # WAL SQLite queries (email_hash blind-index login, enc:v1: PII & chat encryption/decryption, status != 'CLOSED'), latest-N chat history
+├── mcp_client.py               # Least-privilege per-server allowlisted subprocess env (_build_fx_mcp_env / _build_account_mcp_env), parent-bound MCP JWT minting, _PersistentServerWorker
+├── guardrails.py               # Input screening (email, dot/Amex PAN, lower IN_PAN, context acct), strip_model_thoughts(), Decimal/signed/multi-tier/cited-section verify_citations(), waiver auto-append guard
+├── db.py                       # WAL SQLite queries, transactional ensure_db_schema_migrated() + VACUUM, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
 ├── schemas.py                  # Pydantic v2 REST request/response contracts
-└── audit.py                    # Masked JSONL API audit logger (logs/audit.jsonl)
+└── audit.py                    # Pseudonymized & masked JSONL API audit logger (logs/audit.jsonl)
 
 eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ├── eval/rag_eval_dataset.json  # 65 labeled queries (policy, accounts, loans, cards, colloquial, temporal, comparison, OOC)
@@ -52,7 +52,7 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ### 2.1 Multi-Format Ingestion & Token-Aware Chunking (`rag/ingest.py`)
 - **Formats:** `.md` (PyYAML `yaml.safe_load` frontmatter, `##` & `###` section paths), `.html`/`.htm` (BeautifulSoup stripping `script/style/nav/footer`, preserving `h1..h6`/non-`<section>` blocks and lowercase `<meta>` tags, deduplicating nested `<section>` tags, converting `<table>` into atomic pipe-delimited rows, and preserving `<dl>`/`<div>`/`<p>`/`<li>`), `.txt` (strict `document_id` / multi-key header threshold + paragraph/section split), and `.pdf` (`pypdf` with generic repeated running header/footer removal, generic ALL-CAPS & numbered multi-section-per-page splitting, and expanded compound-prefix-safe soft-hyphen unwrapping), discovered recursively via `rglob("*")`.
 - **Token Budget (`<= 240` tokens incl. contextual header):** `all-MiniLM-L6-v2` silently truncates inputs exceeding `256` WordPiece tokens. `_chunk_section_text_tokens()` and `_hard_cap_chunk()` cap headers (`<= 80` tokens via `_cap_header_prefix()`), measure exact tokenizer length of `header_prefix + body`, split strictly on sentence/bullet boundaries (`max_tokens=200`, `overlap_tokens=30`), and binary-search character slices on unbroken tokens (`_split_long_word_by_tokens()`). Verified invariant across all **71** chunks: **`max_tokens = 224 <= 240` (zero truncated chunks)**.
-- **Honest Page Metadata, Strict YAML & Versioned IDs:** PDF chunks store real 1-based page numbers (`page >= 1`, `.gitattributes` `binary` preserving xref offsets); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Malformed Markdown YAML frontmatter raises `ValueError` rather than fabricating active defaults. Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions can coexist cleanly under a single `document_id`.
+- **Honest Page Metadata, Strict YAML & Lifecycle Validation:** PDF chunks store real 1-based page numbers (`page >= 1`, `.gitattributes` `binary` preserving xref offsets); pageless `.md`/`.html`/`.txt` chunks store `page = 0` in Chroma and expose `page = None` in `RetrievedChunk` / `CitationItem`. Malformed Markdown YAML frontmatter AND invalid `document_id` / `validity_status` / ISO `effective_date` / `expiry_date < effective_date` raise `ValueError` at ingest time (and `is_chunk_effective_on()` fails closed on unknown statuses or invalid dates). Chunk IDs include document version (`{doc_id}__v{version}__c{idx:02d}`) so multiple versions coexist cleanly.
 - **Idempotent Incremental Sync & Lifecycle:** Each chunk stores metadata-inclusive `content_hash` (canonical JSON over `{text, deterministic metadata}` excluding `ingested_at`/`content_hash`), `amends_topics`, `source_path`, `ingested_at`, `expiry_date`, `chunk_index`, and `total_chunks`. `ingest_corpus(reset=False)` deletes orphaned chunks and upserts metadata-only or text changes cleanly (auto-resetting on chunker or model drift); `needs_reingest()` checks `.corpus_manifest.json` against live corpus file hashes, **`CHUNKER_VERSION = "v2.4"`**, and **`embedding_model`**; `delete_document()` deletes by `document_id` and cleans both `source_path` and `source` keys (with legacy basename fallback for nested subdirectories) in the manifest; `_release_chroma_system()` matches via `Path.resolve()` equality and `_cleanup_orphaned_hnsw_dirs()` runs on **both** `reset=True` and `reset=False` (verified single UUID directory).
 
 ### 2.2 Hybrid Retrieval & Neural Reranking (`Chroma HNSW` + `BM25Okapi` + `RRF` + `CrossEncoder`) (`rag/bm25.py`, `rag/grounding.py`, `rag/retriever.py`)
@@ -62,15 +62,15 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 - **Abstention & Conflict Detection:** Enforces 4 abstention paths: `EMPTY_CORPUS`, `CONFLICTING_SOURCES` (pre-tagged `CONFLICTING` schedules AND sentence/clause-level, line-topic-scoped, non-zero multi-value `detect_active_numeric_conflicts()` across `$`, `%`, 12-hour `time`, and `dur:...` duration unit classes), `OBSOLETE_SOURCE_ONLY` (`EXPIRED` without active replacement), and `INSUFFICIENT_EVIDENCE` (calibrated hybrid + dense + CrossEncoder logit gate with `strong_ce_rescue` + corpus entity grounding).
 
 ### 2.3 Temporal Versioning & Deterministic Effective-Date Engine (`rag/temporal.py`, `rag/retriever.py`)
-- Uses configurable `RAG_REFERENCE_DATE` (defaults to `2026-12-02` for deterministic sandbox evaluation; set `"today"` for wall-clock production dates) and parses exact ISO `effective_date` / `expiry_date` into `datetime.date`.
+- Uses configurable `RAG_REFERENCE_DATE` (defaults to `"today"` in runtime config; pinned to `2026-12-02` in `.env.example`, `tests/conftest.py`, `eval/run_eval.py`, and `scripts/demo_midpoint.py` for deterministic sandbox evaluation) and parses exact ISO `effective_date` / `expiry_date` into `datetime.date`.
 - `extract_temporal_intent()` resolves explicit ISO dates, DMY dates (`01 July 2025`), `"before <Month> <Day>, <Year>"` / `"before <DMY>"`, `"before <Month> <Year>"`, `"before <YYYY>"` / `"after <YYYY>"`, upcoming fee/policy change intents, leap-year-aware month+year (`calendar.monthrange`), historical years (`in 2024` and `{0,8}`-span multi-word product names like `2024 Horizon Premier Rewards Credit Card annual fee`, excluding user-event clauses like `manufactured in 2020`), future years (`in 2027` -> `2027-12-31`), and bounded version-diff queries (`2024 to 2026`, `in 2024 and 2026`, `compare ...`, multi-ISO/MDY/DMY/Month-Year diffs, `v1.0 to v2.1`), while rejecting malformed `as_of_date` strings with `ValueError` (`INVALID_PARAMS`).
-- **Exact-Date Comparison Bounds, Roll-Forward & Partial-Amendment Safety:** `extract_version_diff_upper_date()` computes inclusive upper date bounds for comparison queries and enforces `effective_date <= upper` across **all** lifecycle statuses (`ACTIVE`, `UPCOMING`, `SUPERSEDED`, `EXPIRED`) in `is_chunk_effective_on()` (so `"between 2026-01-01 and 2026-03-01"` excludes July 2026 `POL-WIRE-002`). When `RAG_REFERENCE_DATE` (or `as_of_date`) moves on or past a scheduled `UPCOMING` policy's `effective_date` (e.g., `RAG_REFERENCE_DATE=2027-02-01` or historical `2027-01-15`), `POL-WIRE-003` (`2027-01-01`) automatically promotes to active policy (tie-breaking multiple `UPCOMING` schedules by latest `effective_date`) while reading `amends_topics` metadata first (before keyword fallback) to preserve un-amended sections from `POL-WIRE-002`. Both explicit `as_of_date` / inferred historical bounds and `expiry_date` bounds are strictly enforced even when `include_inactive=True`.
+- **Exact-Date Comparison Bounds, Roll-Forward & Disjoint Amendment Safety:** `extract_version_diff_upper_date()` computes inclusive upper date bounds for comparison queries and enforces `effective_date <= upper` across **all** lifecycle statuses (`ACTIVE`, `UPCOMING`, `SUPERSEDED`, `EXPIRED`) in `is_chunk_effective_on()` (so `"between 2026-01-01 and 2026-03-01"` excludes July 2026 `POL-WIRE-002`). When `RAG_REFERENCE_DATE` (or `as_of_date`) moves on or past scheduled `UPCOMING` updates, `select_latest_rolled_upcoming_ids()` keeps concurrent disjoint `amends_topics` amendments active together (superseding an earlier `UPCOMING` amendment only on full replacement or overlapping covered topics), while `_apply_roll_forward_precedence()` reads `amends_topics` first to preserve un-amended sections from `POL-WIRE-002`. Both explicit `as_of_date` / inferred historical bounds and `expiry_date` bounds are strictly enforced even when `include_inactive=True`.
 
 ---
 
 ## 3. SQLite Schema & Application-Level Encryption at Rest (`data/seed_db.py`, WAL Mode + Foreign Keys)
 
-> **Encryption-at-Rest Boundary:** All sensitive PII/PCI columns below (`customers.full_name`, `customers.email`, `customers.mobile_number`, `accounts.account_number`, `chat_messages.content`) are Fernet-encrypted (`enc:v1:` prefix with transparent legacy plaintext fallback) using `CARD_ENCRYPTION_KEY`, with an HMAC-SHA256 `email_hash` blind index on `customers` and Fernet-encrypted `cards.encrypted_card_number`. Full-database/volume encryption (e.g., SQLCipher or KMS volumes) is a production deployment layer outside the local sandbox.
+> **Encryption-at-Rest Boundary:** **All** sensitive PII, financial, and chat columns (`customers.full_name`, `customers.email`, `customers.mobile_number`, `accounts.account_number`, `accounts.balance`, `cards.credit_limit`, `transactions.amount`, `transactions.merchant`, `chat_messages.content`, and `chat_messages.metadata_json`) are Fernet-encrypted (`enc:v1:` prefix) using `CARD_ENCRYPTION_KEY`, paired with an HMAC-SHA256 `email_hash` blind index on `customers` and Fernet-encrypted `cards.encrypted_card_number`. `ensure_db_schema_migrated()` upgrades legacy SQLite databases transactionally and compacts freed/WAL pages via `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`. Full-database/volume encryption (SQLCipher or KMS volumes) remains an infrastructure deployment layer outside the local sandbox.
 
 ```sql
 CREATE TABLE customers (
@@ -89,7 +89,7 @@ CREATE TABLE accounts (
     account_number TEXT NOT NULL UNIQUE,    -- Fernet encrypted (enc:v1:...)
     account_type TEXT NOT NULL CHECK (account_type IN ('SAVINGS','CURRENT','NRE_SAVINGS','FIXED_DEPOSIT')),
     currency TEXT NOT NULL CHECK (length(currency) = 3),
-    balance TEXT NOT NULL,                  -- Exact Decimal TEXT
+    balance TEXT NOT NULL,                  -- Fernet encrypted (enc:v1:...) over Decimal string
     status TEXT NOT NULL CHECK (status IN ('ACTIVE','FROZEN','CLOSED')),
     UNIQUE (account_id, cif_number)
 );
@@ -101,7 +101,7 @@ CREATE TABLE cards (
     card_tier TEXT NOT NULL DEFAULT 'CLASSIC',
     card_last4 TEXT NOT NULL CHECK (length(card_last4) = 4),
     encrypted_card_number TEXT NOT NULL,    -- Fernet ciphertext
-    credit_limit TEXT,
+    credit_limit TEXT,                      -- Fernet encrypted (enc:v1:...) when non-null
     status TEXT NOT NULL CHECK (status IN ('ACTIVE','FROZEN','BLOCKED','CLOSED'))
 );
 
@@ -109,11 +109,11 @@ CREATE TABLE transactions (
     transaction_id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL,
     cif_number TEXT NOT NULL REFERENCES customers(cif_number),
-    amount TEXT NOT NULL,
+    amount TEXT NOT NULL,                   -- Fernet encrypted (enc:v1:...) over Decimal string
     currency TEXT NOT NULL CHECK (length(currency) = 3),
     tx_type TEXT NOT NULL CHECK (tx_type IN ('DEBIT','CREDIT')),
     category TEXT NOT NULL DEFAULT 'GENERAL',
-    merchant TEXT NOT NULL,
+    merchant TEXT NOT NULL,                 -- Fernet encrypted (enc:v1:...)
     status TEXT NOT NULL CHECK (status IN ('COMPLETED','PENDING','FAILED')),
     created_at TEXT NOT NULL,
     FOREIGN KEY (account_id, cif_number) REFERENCES accounts(account_id, cif_number)
@@ -125,7 +125,7 @@ CREATE TABLE chat_messages (
     session_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('user','assistant')),
     content TEXT NOT NULL,                  -- Fernet encrypted (enc:v1:...)
-    metadata_json TEXT,
+    metadata_json TEXT,                     -- Fernet encrypted (enc:v1:...) when non-null
     created_at TEXT NOT NULL
 );
 
@@ -171,13 +171,13 @@ sequenceDiagram
 | Method & Path | Auth | Request Body / Query | Response Model | Security & Error Controls |
 |---|---|---|---|---|
 | `GET /api/health` | Public | — | `HealthResponse` | Reports DB, RAG chunk count, FX flags, LLM config |
-| `POST /api/auth/login` | Public | `LoginRequest {identifier\|cif_number\|email (<=254), password (<=128)}` | `LoginResponse` | 600k PBKDF2 (`asyncio.to_thread`), `email_hash` blind index, timing equalization, `429` after 10/acct globally across IPs or 25/IP failures / 60s, masked failed-login audit |
+| `POST /api/auth/login` | Public | `LoginRequest {identifier\|cif_number\|email (<=254), password (<=128)}` | `LoginResponse` | 600k PBKDF2 (`asyncio.to_thread`), `email_hash` blind index, timing equalization, synchronized canonical account (10/60s across CIF/email/IPs) & IP (25/60s) `429` w/ `Retry-After`, pseudonymized audit |
 | `GET /api/auth/me` | Bearer JWT | — | `MeResponse` | Decrypted & masked profile, accounts, encrypted-at-rest masked cards |
-| `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists SHA-256 token hash to `revoked_tokens` (fail-closed `503` on persistence failure; fail-closed read rejection) |
-| `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, decrypts `enc:v1:` messages, latest-N chronological order |
-| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Guardrails (incl. `PII_EMAIL`), Async Hybrid+CrossEncoder RAG + MCP, step-0 OOC lock + 1-turn grounded revision + `FX_OUTAGE_ABSTENTION_ENFORCED`, strict currency/duration/tier-scoped `verify_citations()`, `verify_output()` |
+| `POST /api/auth/logout` | Bearer JWT | — | `LogoutResponse` | Persists normalized UTC SHA-256 hash to `revoked_tokens` (fail-closed `503` on persistence failure with retry resilience via `verify_cif_token_for_logout()`) |
+| `GET /api/chat/history` | Bearer JWT | `?session_id=&limit=50` (`1..200`) | `ChatHistoryResponse` | Strict `WHERE cif_number = ?`, decrypts `enc:v1:` messages & `metadata_json`, latest-N chronological order |
+| `POST /api/chat` | Bearer JWT | `ChatRequest {message (1..4000), session_id?}` | `ChatResponse` | Screen input, parent-bound MCP delegation, step-0 OOC lock + final-step revision + `FAIL_CLOSED_UNVERIFIED_OUTPUT`, cited-section Decimal/signed `verify_citations()`, `verify_output()` |
 | `GET /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | — | `FxModeResponse` | Returns `401` anonymous, `403` missing/wrong `X-Admin-Key` or unset `ADMIN_API_KEY` |
-| `POST /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, audits real CIF |
+| `POST /api/admin/fx-mode` | Bearer JWT + `X-Admin-Key` (Fail-Closed) | `FxModeRequest {simulate_stale, simulate_outage}` | `FxModeResponse` | Atomically updates `fx_runtime_state.json`, pseudonymizes CIF in audit |
 
 ---
 

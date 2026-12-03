@@ -7,6 +7,10 @@ from typing import Any
 
 from shared.config import settings
 
+ALLOWED_VALIDITY_STATUSES: frozenset[str] = frozenset(
+    {"ACTIVE", "EXPIRED", "SUPERSEDED", "UPCOMING", "CONFLICTING"}
+)
+
 _VERSION_DIFF_RE = re.compile(
     r"(?i)\b("
     r"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+(?:from|between)"
@@ -277,12 +281,18 @@ def is_chunk_effective_on(
     max_version_diff_date: date | None = None,
 ) -> bool:
     """Evaluate whether a chunk's temporal lifecycle window covers `ref_date` cleanly."""
-    status = str(meta.get("validity_status", "ACTIVE")).upper()
-    if status == "CONFLICTING":
+    status = str(meta.get("validity_status", "ACTIVE")).strip().upper()
+    if status not in ALLOWED_VALIDITY_STATUSES or status == "CONFLICTING":
         return False
 
-    eff = parse_iso_date(str(meta.get("effective_date", "")))
-    exp = parse_iso_date(str(meta.get("expiry_date", "")))
+    raw_eff = str(meta.get("effective_date", "") or "").strip()
+    eff = parse_iso_date(raw_eff)
+    if raw_eff and eff is None:
+        return False
+    raw_exp = str(meta.get("expiry_date", "") or "").strip()
+    exp = parse_iso_date(raw_exp)
+    if raw_exp and exp is None:
+        return False
 
     if include_inactive:
         upper = max_version_diff_date or (
@@ -341,11 +351,11 @@ def select_latest_rolled_upcoming_ids(
 ) -> tuple[set[str], dict[str, set[str]]]:
     """Tie-break multiple UPCOMING schedules per product by latest effective_date <= ref_date.
 
-    Returns `(filtered_eligible_ids, product_name -> latest_upcoming_chunk_ids)`.
-    Older ACTIVE chunks are NOT blindly stripped here so partial-amendment roll-forward can
-    fall back to un-amended sections when the upcoming amendment does not cover a queried section.
+    Keeps earlier disjoint topic amendments active concurrently: an earlier rolled amendment A
+    is superseded ONLY when a later amendment B (eff_B > eff_A) is a full-document replacement
+    (empty amends_topics) OR all of A's amended topics are covered by later amendments.
     """
-    upcoming_by_prod: dict[str, list[tuple[date, str]]] = {}
+    upcoming_by_prod: dict[str, list[tuple[date, str, set[str]]]] = {}
     for cid in eligible_ids:
         meta = metas[cid]
         if str(meta.get("validity_status", "")).upper() != "UPCOMING":
@@ -353,7 +363,12 @@ def select_latest_rolled_upcoming_ids(
         eff = parse_iso_date(str(meta.get("effective_date", "")))
         if eff is not None and eff <= ref_date:
             prod = str(meta.get("product_name", ""))
-            upcoming_by_prod.setdefault(prod, []).append((eff, cid))
+            topics = {
+                t.strip().lower()
+                for t in str(meta.get("amends_topics", "") or "").split(",")
+                if t.strip()
+            }
+            upcoming_by_prod.setdefault(prod, []).append((eff, cid, topics))
 
     if not upcoming_by_prod:
         return eligible_ids, {}
@@ -361,11 +376,23 @@ def select_latest_rolled_upcoming_ids(
     latest_by_prod: dict[str, set[str]] = {}
     stale_upcoming: set[str] = set()
     for prod, entries in upcoming_by_prod.items():
-        max_eff = max(eff for eff, _ in entries)
-        latest_cids = {cid for eff, cid in entries if eff == max_eff}
-        latest_by_prod[prod] = latest_cids
-        for eff, cid in entries:
-            if eff < max_eff:
-                stale_upcoming.add(cid)
+        surviving: set[str] = set()
+        for eff_a, cid_a, topics_a in entries:
+            later_entries = [(eff_b, topics_b) for eff_b, _, topics_b in entries if eff_b > eff_a]
+            if not later_entries:
+                surviving.add(cid_a)
+                continue
+            has_later_full_replacement = any(not topics_b for _, topics_b in later_entries)
+            if has_later_full_replacement:
+                stale_upcoming.add(cid_a)
+                continue
+            if topics_a:
+                covered_by_later = set().union(*(topics_b for _, topics_b in later_entries))
+                if topics_a.issubset(covered_by_later):
+                    stale_upcoming.add(cid_a)
+                    continue
+            surviving.add(cid_a)
+        if surviving:
+            latest_by_prod[prod] = surviving
 
     return eligible_ids - stale_upcoming, latest_by_prod

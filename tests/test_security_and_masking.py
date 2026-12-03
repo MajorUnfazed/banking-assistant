@@ -12,6 +12,13 @@ import pytest
 from cryptography.fernet import Fernet
 
 from backend.audit import log_audit_event
+from backend.db import (
+    authenticate_customer,
+    ensure_db_schema_migrated,
+    get_chat_history,
+    get_customer_accounts,
+    get_customer_cards,
+)
 from backend.guardrails import screen_input
 from run_local import ensure_env
 from shared.config import Settings, settings
@@ -29,7 +36,10 @@ from shared.security import (
     encrypt_card_number,
     encrypt_pii_field,
     hash_password,
+    hash_token,
     is_token_revoked,
+    log_mcp_audit_event,
+    mask_cif_for_audit,
     mask_sensitive_text,
     revoke_token,
     verify_cif_token,
@@ -241,7 +251,8 @@ def test_audit_logger_writes_masked_jsonl_with_intact_correlation_id(tmp_path: P
     assert len(lines) == 1
     parsed = json.loads(lines[0])
     assert parsed["correlation_id"] == "corr-123456789012"
-    assert parsed["cif_number"] == "CIF10001"
+    assert parsed["cif_number"].startswith("CIF***01#")
+    assert "CIF10001" not in lines[0]
     assert "4000-0000-0000-4242" not in lines[0]
     assert "ACCT-1001-8842" not in lines[0]
     assert "9845011223" not in lines[0]
@@ -355,3 +366,262 @@ def test_seeded_db_contains_no_plaintext_pii() -> None:
     assert len(card_rows) == 8
     for (enc_pan,) in card_rows:
         assert enc_pan.startswith("gAAAA")
+
+
+def test_seeded_db_encrypts_all_financial_and_pii_columns() -> None:
+    db_path = settings.get_database_path()
+    raw_bytes = db_path.read_bytes()
+    for sensitive in (
+        b"5420.75",
+        b"19850.40",
+        b"Apex Airlines",
+        b"Global Electronics",
+        b"5000.00",
+        b"15000.00",
+    ):
+        assert sensitive not in raw_bytes
+
+    conn = sqlite3.connect(db_path)
+    try:
+        acct_rows = conn.execute("SELECT balance FROM accounts").fetchall()
+        card_rows = conn.execute("SELECT credit_limit FROM cards").fetchall()
+        tx_rows = conn.execute("SELECT amount, merchant FROM transactions").fetchall()
+    finally:
+        conn.close()
+
+    assert len(acct_rows) == 8
+    for (bal,) in acct_rows:
+        assert str(bal).startswith("enc:v1:")
+    assert any(lim is not None for (lim,) in card_rows)
+    for (lim,) in card_rows:
+        if lim is not None:
+            assert str(lim).startswith("enc:v1:")
+    assert len(tx_rows) >= 36
+    for amt, merch in tx_rows:
+        assert str(amt).startswith("enc:v1:")
+        assert str(merch).startswith("enc:v1:")
+
+
+def test_audit_cif_is_pseudonymized(tmp_path: Path) -> None:
+    masked1 = mask_cif_for_audit("CIF10001")
+    masked2 = mask_cif_for_audit("cif10001")
+    assert masked1 == masked2
+    assert masked1.startswith("CIF***01#")
+    assert mask_cif_for_audit("ANONYMOUS") == "ANONYMOUS"
+    assert mask_cif_for_audit(None) == "ANONYMOUS"
+
+    api_log = tmp_path / "r9_audit.jsonl"
+    mcp_log = tmp_path / "r9_mcp_audit.jsonl"
+    log_audit_event(
+        correlation_id="corr-r9-cif-1",
+        cif_number="CIF10001",
+        event_type="r9_check",
+        tools_called=["get_account_balance"],
+        latency_ms=10.0,
+        guardrail_flags=[],
+        payload={"note": "CIF10001 lookup"},
+        audit_path=api_log,
+    )
+    log_mcp_audit_event(
+        server="account",
+        tool_name="get_account_balance",
+        trace_id="corr-r9-cif-1",
+        cif_number="CIF10001",
+        status="ok",
+        latency_ms=2.0,
+        log_path=mcp_log,
+    )
+    api_raw = api_log.read_text(encoding="utf-8")
+    mcp_raw = mcp_log.read_text(encoding="utf-8")
+    assert "CIF10001" not in api_raw
+    assert masked1 in api_raw
+    assert "CIF10001" not in mcp_raw
+    assert masked1 in mcp_raw
+
+
+def test_delegated_mcp_token_invalidated_on_parent_session_logout() -> None:
+    session_tok = create_cif_token("CIF10001", expires_minutes=1)
+    session_claims = jwt.decode(session_tok, options={"verify_signature": False})
+    parent_exp = int(session_claims["exp"])
+
+    child_mcp = create_mcp_token(
+        "CIF10001",
+        trace_id="trace-r9-del",
+        expires_minutes=15,
+        parent_token_hash=hash_token(session_tok),
+        parent_exp=parent_exp,
+    )
+    child_claims = jwt.decode(child_mcp, options={"verify_signature": False})
+    assert int(child_claims["exp"]) <= parent_exp
+    assert child_claims["pth"] == hash_token(session_tok)
+
+    verified_cif, verified_trace = verify_mcp_token(child_mcp)
+    assert verified_cif == "CIF10001"
+    assert verified_trace == "trace-r9-del"
+
+    revoke_token(session_tok)
+    clear_revoked_tokens_cache()
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_mcp_token(child_mcp)
+
+
+def test_pii_masking_dot_cards_amex_lowercase_pan_and_account_context() -> None:
+    cases = [
+        ("Card dot 4000.0000.0000.4242 please.", "4000.0000.0000.4242", "PII_CARD_NUMBER"),
+        ("Amex 3782-822463-10005 active?", "3782-822463-10005", "PII_CARD_NUMBER"),
+        ("My lowercase PAN is abcde1234f.", "abcde1234f", "PII_INDIAN_PAN"),
+        ("My account is 1234567890 USD right now.", "1234567890", "PII_ACCOUNT_NUMBER"),
+        ("Check acct-1001-8842 details.", "acct-1001-8842", "PII_ACCOUNT_NUMBER"),
+    ]
+    for msg, raw_secret, expected_flag in cases:
+        masked = mask_sensitive_text(msg)
+        assert raw_secret not in masked
+        scr = screen_input(msg)
+        assert expected_flag in scr.flags
+        assert raw_secret not in scr.sanitized_message
+
+    safe = "Transfer 5000000 USD tomorrow."
+    assert mask_sensitive_text(safe) == safe
+    scr_safe = screen_input(safe)
+    assert scr_safe.flags == []
+    assert scr_safe.sanitized_message == safe
+
+
+def test_legacy_db_schema_migration_upgrades_in_place(tmp_path: Path) -> None:
+    legacy_db = tmp_path / "legacy_pre_r8.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE customers (
+            cif_number TEXT PRIMARY KEY,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            mobile_number TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            segment TEXT NOT NULL
+        );
+        CREATE TABLE accounts (
+            account_id TEXT PRIMARY KEY,
+            cif_number TEXT NOT NULL,
+            account_number TEXT NOT NULL UNIQUE,
+            account_type TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            balance TEXT NOT NULL,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE cards (
+            card_id TEXT PRIMARY KEY,
+            cif_number TEXT NOT NULL,
+            card_type TEXT NOT NULL,
+            card_tier TEXT NOT NULL,
+            card_last4 TEXT NOT NULL,
+            encrypted_card_number TEXT NOT NULL,
+            credit_limit TEXT,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE transactions (
+            transaction_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            cif_number TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            tx_type TEXT NOT NULL,
+            category TEXT NOT NULL,
+            merchant TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cif_number TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            metadata_json TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?)",
+        ("CIF10001", "Aarav Menon", "aarav@sandbox.bank", "+91-9845011223", hash_password("demo123"), "Retail"),
+    )
+    conn.execute(
+        "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("ACC-A1", "CIF10001", "ACCT-1001-8842", "SAVINGS", "USD", "5420.75", "ACTIVE"),
+    )
+    conn.execute(
+        "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("CRD-101", "CIF10001", "CREDIT", "CASHBACK", "4242", encrypt_card_number("4000-0000-0000-4242"), "5000.00", "ACTIVE"),
+    )
+    conn.execute(
+        "INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("TXN-9002", "ACC-A1", "CIF10001", "-480.00", "USD", "DEBIT", "TRAVEL", "Apex Airlines", "PENDING", "2026-11-26T14:40:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO chat_messages (cif_number, session_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("CIF10001", "s-leg", "user", "legacy secret chat question", '{"topic":"legacy-secret-topic"}', "2026-11-26T14:40:00Z"),
+    )
+    conn.commit()
+    conn.close()
+
+    counts = ensure_db_schema_migrated(legacy_db)
+    assert counts == {"customers": 1, "accounts": 1, "cards": 1, "transactions": 1, "chat_messages": 1}
+    # Idempotent re-run performs zero additional updates
+    counts_again = ensure_db_schema_migrated(legacy_db)
+    assert counts_again == {"customers": 0, "accounts": 0, "cards": 0, "transactions": 0, "chat_messages": 0}
+
+    authed = authenticate_customer("aarav@sandbox.bank", "demo123", db_path=legacy_db)
+    assert authed is not None and authed["cif_number"] == "CIF10001"
+    accts = get_customer_accounts("CIF10001", db_path=legacy_db)
+    assert accts[0]["balance"] == "5420.75"
+    cards = get_customer_cards("CIF10001", db_path=legacy_db)
+    assert cards[0]["credit_limit"] == "5000.00"
+    hist = get_chat_history("CIF10001", "s-leg", db_path=legacy_db)
+    assert hist[0]["content"] == "legacy secret chat question"
+    assert hist[0]["metadata"] == {"topic": "legacy-secret-topic"}
+
+    raw_migrated = legacy_db.read_bytes()
+    for plain in (
+        b"Aarav Menon",
+        b"aarav@sandbox.bank",
+        b"ACCT-1001-8842",
+        b"5420.75",
+        b"5000.00",
+        b"Apex Airlines",
+        b"legacy secret chat question",
+        b"legacy-secret-topic",
+    ):
+        assert plain not in raw_migrated
+
+
+def test_ensure_env_replaces_placeholders_and_handles_missing_example(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_key in ("JWT_SECRET", "MCP_JWT_SECRET", "ADMIN_API_KEY", "CARD_ENCRYPTION_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # 1. Missing `.env` AND missing `.env.example` -> minimal valid template created
+    no_ex_dir = tmp_path / "no_example"
+    no_ex_dir.mkdir()
+    gen_env = ensure_env(root_dir=no_ex_dir)
+    loaded = Settings(_env_file=str(gen_env))
+    assert len(loaded.jwt_secret) == 64
+    Fernet(loaded.card_encryption_key.encode("utf-8"))
+
+    # 2. Existing `.env` with placeholder secrets -> repairs placeholders while keeping real LLM_API_KEY
+    pl_dir = tmp_path / "placeholder_env"
+    pl_dir.mkdir()
+    existing_env = pl_dir / ".env"
+    existing_env.write_text(
+        "JWT_SECRET=replace-with-random-hex-secret\n"
+        "CARD_ENCRYPTION_KEY=replace-with-fernet-key\n"
+        "LLM_API_KEY=real-user-api-key-123\n",
+        encoding="utf-8",
+    )
+    repaired_env = ensure_env(root_dir=pl_dir)
+    loaded_rep = Settings(_env_file=str(repaired_env))
+    assert len(loaded_rep.jwt_secret) == 64
+    Fernet(loaded_rep.card_encryption_key.encode("utf-8"))
+    assert "LLM_API_KEY=real-user-api-key-123" in repaired_env.read_text(encoding="utf-8")

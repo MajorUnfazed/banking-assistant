@@ -150,7 +150,7 @@ def seed(db_path: Path | None = None) -> Path:
             ("ACC-N1", "CIF10006", "ACCT-6006-9412", "NRE_SAVINGS", "USD", "28600.00", "ACTIVE"),
         ]
         accounts = [
-            (acct_id, cif, encrypt_pii_field(acct_num), acct_type, ccy, bal, status)
+            (acct_id, cif, encrypt_pii_field(acct_num), acct_type, ccy, encrypt_pii_field(bal), status)
             for acct_id, cif, acct_num, acct_type, ccy, bal, status in raw_accounts
         ]
         conn.executemany(
@@ -158,15 +158,28 @@ def seed(db_path: Path | None = None) -> Path:
             accounts,
         )
 
+        raw_cards = [
+            ("CRD-101", "CIF10001", "CREDIT", "CASHBACK", "4242", "4000-0000-0000-4242", "5000.00", "ACTIVE"),
+            ("CRD-201", "CIF10002", "CREDIT", "PREMIER", "8811", "4000-0000-0000-8811", "15000.00", "ACTIVE"),
+            ("CRD-202", "CIF10002", "DEBIT", "PLATINUM", "7721", "4000-0000-0000-7721", None, "ACTIVE"),
+            ("CRD-301", "CIF10003", "DEBIT", "CLASSIC", "3109", "4000-0000-0000-3109", None, "ACTIVE"),
+            ("CRD-401", "CIF10004", "DEBIT", "GOLD", "6120", "4000-0000-0000-6120", None, "ACTIVE"),
+            ("CRD-501", "CIF10005", "CREDIT", "GOLD", "5509", "4000-0000-0000-5509", "10000.00", "ACTIVE"),
+            ("CRD-502", "CIF10005", "DEBIT", "GOLD", "3390", "4000-0000-0000-3390", None, "ACTIVE"),
+            ("CRD-601", "CIF10006", "DEBIT", "PLATINUM", "9412", "4000-0000-0000-9412", None, "ACTIVE"),
+        ]
         cards = [
-            ("CRD-101", "CIF10001", "CREDIT", "CASHBACK", "4242", encrypt_card_number("4000-0000-0000-4242"), "5000.00", "ACTIVE"),
-            ("CRD-201", "CIF10002", "CREDIT", "PREMIER", "8811", encrypt_card_number("4000-0000-0000-8811"), "15000.00", "ACTIVE"),
-            ("CRD-202", "CIF10002", "DEBIT", "PLATINUM", "7721", encrypt_card_number("4000-0000-0000-7721"), None, "ACTIVE"),
-            ("CRD-301", "CIF10003", "DEBIT", "CLASSIC", "3109", encrypt_card_number("4000-0000-0000-3109"), None, "ACTIVE"),
-            ("CRD-401", "CIF10004", "DEBIT", "GOLD", "6120", encrypt_card_number("4000-0000-0000-6120"), None, "ACTIVE"),
-            ("CRD-501", "CIF10005", "CREDIT", "GOLD", "5509", encrypt_card_number("4000-0000-0000-5509"), "10000.00", "ACTIVE"),
-            ("CRD-502", "CIF10005", "DEBIT", "GOLD", "3390", encrypt_card_number("4000-0000-0000-3390"), None, "ACTIVE"),
-            ("CRD-601", "CIF10006", "DEBIT", "PLATINUM", "9412", encrypt_card_number("4000-0000-0000-9412"), None, "ACTIVE"),
+            (
+                card_id,
+                cif,
+                card_type,
+                card_tier,
+                last4,
+                encrypt_card_number(pan),
+                encrypt_pii_field(limit) if limit is not None else None,
+                status,
+            )
+            for card_id, cif, card_type, card_tier, last4, pan, limit, status in raw_cards
         ]
         conn.executemany(
             "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -174,7 +187,7 @@ def seed(db_path: Path | None = None) -> Path:
         )
 
         # 36 realistic transactions across 90 days (preserving TXN-9001..TXN-9011 intact)
-        transactions = [
+        raw_transactions = [
             # CIF10001 (Aarav Menon — Retail, ACC-A1 & ACC-A2)
             ("TXN-9002", "ACC-A1", "CIF10001", "-480.00", "USD", "DEBIT", "TRAVEL", "Apex Airlines", "PENDING", "2026-11-26T14:40:00Z"),
             ("TXN-9001", "ACC-A1", "CIF10001", "-125.50", "USD", "DEBIT", "GROCERIES", "Metro Grocery", "COMPLETED", "2026-11-24T10:15:00Z"),
@@ -218,12 +231,29 @@ def seed(db_path: Path | None = None) -> Path:
             ("TXN-9035", "ACC-N1", "CIF10006", "3500.00", "USD", "CREDIT", "TRANSFER", "Overseas SWIFT Remittance", "COMPLETED", "2026-10-26T13:05:00Z"),
             ("TXN-9036", "ACC-N1", "CIF10006", "-180.00", "USD", "DEBIT", "INVESTMENT", "NRI Mutual Fund SIP", "PENDING", "2026-10-04T06:30:00Z"),
         ]
+        transactions = [
+            (
+                tx_id,
+                acct_id,
+                cif,
+                encrypt_pii_field(amount),
+                ccy,
+                tx_type,
+                category,
+                encrypt_pii_field(merchant),
+                status,
+                created_at,
+            )
+            for tx_id, acct_id, cif, amount, ccy, tx_type, category, merchant, status, created_at in raw_transactions
+        ]
         conn.executemany(
             "INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             transactions,
         )
 
         conn.commit()
+        conn.execute("VACUUM")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         conn.close()
 

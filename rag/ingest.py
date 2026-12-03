@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from pypdf import PdfReader
 
+from rag.temporal import ALLOWED_VALIDITY_STATUSES, parse_iso_date
 from shared.config import settings
 from shared.security import get_logger
 
@@ -173,8 +174,8 @@ def _parse_markdown_frontmatter(raw_text: str, filename: str) -> tuple[dict[str,
         body = raw_text[match.end() :]
         try:
             loaded = yaml.safe_load(match.group(1))
-        except yaml.YAMLError as exc:
-            raise ValueError(f"Malformed Markdown YAML frontmatter in {filename}: {exc}") from exc
+        except (yaml.YAMLError, ValueError) as exc:
+            raise ValueError(f"Malformed Markdown YAML frontmatter in {filename} (check effective_date/expiry_date): {exc}") from exc
         if not isinstance(loaded, dict):
             raise ValueError(f"Malformed Markdown YAML frontmatter in {filename}: expected mapping")
         for key, val in loaded.items():
@@ -808,6 +809,35 @@ def _compute_chunk_content_hash(contextualized_text: str, metadata: dict[str, An
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _validate_document_metadata(meta: dict[str, Any], source_name: str) -> None:
+    """Validate required document lifecycle metadata strictly at ingest time (fail-closed)."""
+    doc_id = str(meta.get("document_id", "") or "").strip()
+    if not doc_id:
+        raise ValueError(f"Missing required document_id in '{source_name}'.")
+
+    status = str(meta.get("validity_status", "") or "").strip().upper()
+    if status not in ALLOWED_VALIDITY_STATUSES:
+        raise ValueError(
+            f"Invalid validity_status '{meta.get('validity_status')}' in '{source_name}'; "
+            f"expected one of {sorted(ALLOWED_VALIDITY_STATUSES)}."
+        )
+
+    eff_raw = str(meta.get("effective_date", "") or "").strip()
+    eff_date = parse_iso_date(eff_raw)
+    if eff_date is None:
+        raise ValueError(f"Invalid effective_date '{eff_raw}' in '{source_name}'; expected YYYY-MM-DD.")
+
+    exp_raw = str(meta.get("expiry_date", "") or "").strip()
+    if exp_raw:
+        exp_date = parse_iso_date(exp_raw)
+        if exp_date is None:
+            raise ValueError(f"Invalid expiry_date '{exp_raw}' in '{source_name}'; expected YYYY-MM-DD.")
+        if exp_date < eff_date:
+            raise ValueError(
+                f"expiry_date ({exp_raw}) precedes effective_date ({eff_raw}) in '{source_name}'."
+            )
+
+
 def _load_file_chunks(
     file_path: Path,
     *,
@@ -832,7 +862,8 @@ def _load_file_chunks(
         meta, body = _parse_markdown_frontmatter(raw, file_path.name)
         sections = _split_markdown_sections(body)
 
-    doc_id = meta["document_id"]
+    _validate_document_metadata(meta, relative_source or file_path.name)
+    doc_id = str(meta["document_id"]).strip()
     version = meta["version"]
     amends_topics = ",".join(
         t.strip().lower() for t in str(meta.get("amends_topics", "")).split(",") if t.strip()

@@ -16,12 +16,78 @@ from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import McpError, ToolError
 
 from shared.config import PROJECT_ROOT, settings
-from shared.security import create_mcp_token, get_logger
+from shared.security import (
+    create_mcp_token,
+    get_logger,
+    hash_token,
+    mask_cif_for_audit,
+    verify_cif_token_with_exp,
+)
 
 logger = get_logger("mcp_client")
 
 FORBIDDEN_IDENTITY_KEYS = frozenset({"cif_number", "customer_id", "cif", "user_id", "sub"})
 _PYDANTIC_URL_RE = re.compile(r"\s*For further information visit https://errors\.pydantic\.dev/\S+", re.IGNORECASE)
+_BASE_OS_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "PYTHONHOME",
+    "HOME",
+    "USERPROFILE",
+    "PYTHONUTF8",
+    "HF_HOME",
+)
+_FX_OPTIONAL_ENV_KEYS: tuple[str, ...] = (
+    "FX_LIVE_API_ENABLED",
+    "FX_API_URL",
+    "FX_API_TIMEOUT_SECONDS",
+    "FX_CACHE_TTL_SECONDS",
+    "FX_SIMULATE_STALE",
+    "FX_SIMULATE_OUTAGE",
+)
+
+
+def _copy_base_os_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in _BASE_OS_ENV_KEYS if k in os.environ}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["HORIZON_SETTINGS_NO_ENV_FILE"] = "1"
+    return env
+
+
+def _build_fx_mcp_env() -> dict[str, str]:
+    """Least-privilege environment for FX MCP server: zero auth/encryption/LLM/DB secrets."""
+    env = _copy_base_os_env()
+    env["HORIZON_SERVICE_ROLE"] = "fx_mcp"
+    env["FX_STATE_PATH"] = os.environ.get("FX_STATE_PATH") or str(settings.resolve_path(settings.fx_state_path))
+    env["MCP_AUDIT_LOG_PATH"] = os.environ.get("MCP_AUDIT_LOG_PATH") or str(
+        settings.resolve_path(settings.mcp_audit_log_path)
+    )
+    env["MCP_STDERR_DIR"] = os.environ.get("MCP_STDERR_DIR") or str(settings.resolve_path(settings.mcp_stderr_dir))
+    for key in _FX_OPTIONAL_ENV_KEYS:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _build_account_mcp_env() -> dict[str, str]:
+    """Least-privilege environment for Account MCP server: only DB, MCP JWT, and Fernet keys."""
+    env = _copy_base_os_env()
+    env["HORIZON_SERVICE_ROLE"] = "account_mcp"
+    env["DATABASE_PATH"] = str(settings.get_database_path())
+    env["MCP_JWT_SECRET"] = settings.get_mcp_jwt_secret()
+    env["CARD_ENCRYPTION_KEY"] = settings.get_fernet_key()
+    env["MCP_AUDIT_LOG_PATH"] = os.environ.get("MCP_AUDIT_LOG_PATH") or str(
+        settings.resolve_path(settings.mcp_audit_log_path)
+    )
+    env["MCP_STDERR_DIR"] = os.environ.get("MCP_STDERR_DIR") or str(settings.resolve_path(settings.mcp_stderr_dir))
+    return env
 
 
 @dataclass(frozen=True)
@@ -39,16 +105,12 @@ def _build_stdio_transport(
     module_name: str,
     env_overrides: dict[str, str] | None = None,
 ) -> StdioTransport:
-    """Build a stdio transport spawning the target MCP server module as an isolated child process."""
-    env = os.environ.copy()
-    env.setdefault("DATABASE_PATH", str(settings.get_database_path()))
-    env.setdefault("FX_STATE_PATH", str(settings.resolve_path(settings.fx_state_path)))
-    env.setdefault("MCP_AUDIT_LOG_PATH", str(settings.resolve_path(settings.mcp_audit_log_path)))
-    env["PYTHONIOENCODING"] = "utf-8"
+    """Build a stdio transport spawning the target MCP server module with least-privilege env."""
+    server_label: Literal["fx", "account"] = "fx" if "fx_server" in module_name else "account"
+    env = _build_fx_mcp_env() if server_label == "fx" else _build_account_mcp_env()
     if env_overrides:
         env.update(env_overrides)
 
-    server_label: Literal["fx", "account"] = "fx" if "fx_server" in module_name else "account"
     stderr_dir_override = env.get("MCP_STDERR_DIR")
     if stderr_dir_override:
         stderr_log = settings.resolve_path(stderr_dir_override) / f"mcp_{server_label}_stderr.log"
@@ -446,6 +508,8 @@ class MCPClientManager:
         arguments: dict[str, Any],
         cif_number: str,
         trace_id: str,
+        *,
+        session_token: str | None = None,
     ) -> MCPToolResult:
         """Invoke a read-only Account MCP tool with out-of-band signed MCP JWT injection."""
         started = time.perf_counter()
@@ -456,7 +520,7 @@ class MCPClientManager:
                 "Rejected adversarial account tool argument(s) %s for tool=%s cif=%s",
                 rogue_keys,
                 name,
-                cif_number,
+                mask_cif_for_audit(cif_number),
             )
             return MCPToolResult(
                 server="account",
@@ -468,7 +532,54 @@ class MCPClientManager:
                 latency_ms=elapsed,
             )
 
-        mcp_jwt = create_mcp_token(cif_number=cif_number, trace_id=trace_id)
+        parent_token_hash: str | None = None
+        parent_exp: int | None = None
+        if session_token:
+            try:
+                token_cif, parent_exp = verify_cif_token_with_exp(session_token)
+            except Exception as exc:
+                elapsed = (time.perf_counter() - started) * 1000.0
+                logger.warning("Rejected Account MCP call with invalid/revoked parent session: %s", exc)
+                return MCPToolResult(
+                    server="account",
+                    tool_name=name,
+                    ok=False,
+                    data=None,
+                    error_code="UNAUTHORIZED",
+                    error_message="Parent session token is invalid or revoked.",
+                    latency_ms=elapsed,
+                )
+            if token_cif != cif_number:
+                elapsed = (time.perf_counter() - started) * 1000.0
+                return MCPToolResult(
+                    server="account",
+                    tool_name=name,
+                    ok=False,
+                    data=None,
+                    error_code="UNAUTHORIZED",
+                    error_message="Parent session identity mismatch.",
+                    latency_ms=elapsed,
+                )
+            parent_token_hash = hash_token(session_token)
+
+        try:
+            mcp_jwt = create_mcp_token(
+                cif_number=cif_number,
+                trace_id=trace_id,
+                parent_token_hash=parent_token_hash,
+                parent_exp=parent_exp,
+            )
+        except Exception as exc:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            return MCPToolResult(
+                server="account",
+                tool_name=name,
+                ok=False,
+                data=None,
+                error_code="UNAUTHORIZED",
+                error_message=f"Unable to mint delegated MCP token: {exc}",
+                latency_ms=elapsed,
+            )
         meta = {"auth_token": mcp_jwt, "trace_id": trace_id}
 
         try:

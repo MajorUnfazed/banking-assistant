@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 # Inject ephemeral cryptographic secrets BEFORE importing shared.config so `pytest` passes
 # on clean clones that do not have a `.env` file yet.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("RAG_REFERENCE_DATE", "2026-12-02")
 if not (_PROJECT_ROOT / ".env").exists():
     os.environ.setdefault("JWT_SECRET", secrets.token_hex(32))
     os.environ.setdefault("MCP_JWT_SECRET", secrets.token_hex(32))

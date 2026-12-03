@@ -436,6 +436,7 @@ class BankingOrchestrator:
                 flags_out.append("INDIRECT_INJECTION_NEUTRALIZED")
             cit = chunk.to_citation_dict()
             cit["snippet"] = safe_text[:357] + "..." if len(safe_text) > 360 else safe_text
+            cit["text"] = safe_text
             key = str(cit.get("chunk_id") or cit.get("citation"))
             if key not in seen_cids:
                 citations_out.append(cit)
@@ -502,6 +503,8 @@ class BankingOrchestrator:
         cif_number: str,
         correlation_id: str,
         tool_events_out: list[dict[str, Any]],
+        *,
+        session_token: str | None = None,
     ) -> tuple[MCPToolResult, str]:
         server = await self._resolve_tool_server(tool_name)
         if server is None:
@@ -532,7 +535,13 @@ class BankingOrchestrator:
         if server == "fx":
             res = await self._mcp_client.call_fx_tool(tool_name, arguments, correlation_id)
         else:
-            res = await self._mcp_client.call_account_tool(tool_name, arguments, cif_number, correlation_id)
+            res = await self._mcp_client.call_account_tool(
+                tool_name,
+                arguments,
+                cif_number,
+                correlation_id,
+                session_token=session_token,
+            )
 
         if res.ok:
             is_stale = bool(res.data and res.data.get("is_stale"))
@@ -570,7 +579,7 @@ class BankingOrchestrator:
                 continue
             if cit_key:
                 seen_strings.add(cit_key)
-            deduped.append(item)
+            deduped.append({k: v for k, v in item.items() if k != "text"})
         return deduped
 
     def _build_hard_abstention_response(
@@ -650,6 +659,7 @@ class BankingOrchestrator:
         cif_number: str,
         correlation_id: str,
         customer_context: dict[str, Any] | None,
+        session_token: str | None = None,
     ) -> _ToolCallOutcome:
         fn_name = tc.function.name
         raw_args = tc.function.arguments or "{}"
@@ -789,7 +799,14 @@ class BankingOrchestrator:
                 used_category_filter=bool(cat_arg),
             )
 
-        mcp_res, payload = await self._run_mcp_tool(fn_name, fn_args, cif_number, correlation_id, local_events)
+        mcp_res, payload = await self._run_mcp_tool(
+            fn_name,
+            fn_args,
+            cif_number,
+            correlation_id,
+            local_events,
+            session_token=session_token,
+        )
         return _ToolCallOutcome(
             tool_call_id=tc.id,
             tool_payload=payload,
@@ -801,6 +818,58 @@ class BankingOrchestrator:
             tool_events=local_events,
             flags=local_flags,
             used_category_filter=False,
+        )
+
+    def _build_fail_closed_unverified_response(
+        self,
+        *,
+        mcp_tool_summaries: list[str],
+        evidence_texts: list[str],
+        tool_events: list[dict[str, Any]],
+        flags: list[str],
+        provider_used: str,
+    ) -> OrchestratorResponse:
+        if "FAIL_CLOSED_UNVERIFIED_OUTPUT" not in flags:
+            flags.append("FAIL_CLOSED_UNVERIFIED_OUTPUT")
+        unique_mcp_summaries = list(dict.fromkeys(mcp_tool_summaries))
+        if unique_mcp_summaries:
+            summary_lines = "\n".join(f"- {s}" for s in unique_mcp_summaries[:6])
+            tool_only = (
+                "Here is the verified information retrieved directly from Horizon Sandbox Bank's tools:\n"
+                f"{summary_lines}\n\n"
+                "Note: Policy or narrative statements in the generated response could not be verified "
+                "against retrieved documents, so unverified claims were withheld."
+            )
+            verified_tool_only = verify_citations(
+                tool_only,
+                [],
+                abstained=False,
+                tool_output_texts=evidence_texts,
+            )
+            for f in verified_tool_only.flags:
+                if f not in flags:
+                    flags.append(f)
+            return OrchestratorResponse(
+                answer=verified_tool_only.text,
+                citations=[],
+                tool_events=tool_events,
+                abstained=False,
+                guardrail_flags=flags,
+                llm_provider=provider_used,
+                citation_verified=False,
+            )
+        return OrchestratorResponse(
+            answer=(
+                "I could not verify all figures or policy references in my draft response against the "
+                "retrieved Horizon Sandbox Bank records, so I cannot provide an unverified answer. "
+                "Please try rephrasing your question or contact Horizon Sandbox Bank support."
+            ),
+            citations=[],
+            tool_events=tool_events,
+            abstained=True,
+            guardrail_flags=flags,
+            llm_provider=provider_used,
+            citation_verified=False,
         )
 
     async def _finalize_llm_answer(
@@ -816,6 +885,7 @@ class BankingOrchestrator:
         evidence_texts: list[str],
         tool_events: list[dict[str, Any]],
         flags: list[str],
+        mcp_tool_summaries: list[str],
         last_abstained_rag: RetrievalResult | None,
         had_active_rag: bool,
         had_non_rag_success: bool,
@@ -908,7 +978,6 @@ class BankingOrchestrator:
             not abstained
             and (cit_check.hallucinated_doc_ids or cit_check.unverified_claims)
             and (forced_rag_payload is not None or had_active_rag or had_non_rag_success)
-            and step < _MAX_LLM_TOOL_STEPS - 1
         )
         if needs_grounded_revision:
             revision_prompt = (
@@ -959,14 +1028,26 @@ class BankingOrchestrator:
                             tool_output_texts=evidence_texts,
                             has_partial_success=has_partial_success,
                         )
+                    cit_check = revised_check
+                    abstained = rev_abstained
                     if not revised_check.hallucinated_doc_ids and not revised_check.unverified_claims:
-                        cit_check = revised_check
-                        abstained = rev_abstained
                         flags.append("GROUNDED_REVISION_APPLIED")
             except Exception as exc:
-                logger.warning("Grounded revision turn failed (%s); retaining verified draft.", exc)
+                logger.warning("Grounded revision turn failed (%s); applying fail-closed output gate.", exc)
 
-        flags.extend(cit_check.flags)
+        for cf in cit_check.flags:
+            if cf not in flags:
+                flags.append(cf)
+
+        is_verified = (not cit_check.hallucinated_doc_ids) and (not cit_check.unverified_claims)
+        if not is_verified:
+            return self._build_fail_closed_unverified_response(
+                mcp_tool_summaries=mcp_tool_summaries,
+                evidence_texts=evidence_texts,
+                tool_events=tool_events,
+                flags=flags,
+                provider_used=provider_used,
+            )
 
         filtered_citations: list[dict[str, Any]] = []
         if not abstained and active_citations:
@@ -994,13 +1075,14 @@ class BankingOrchestrator:
             abstained=abstained,
             guardrail_flags=flags,
             llm_provider=provider_used,
-            citation_verified=(not cit_check.hallucinated_doc_ids and not cit_check.unverified_claims),
+            citation_verified=True,
         )
 
     def _synthesize_max_steps_response(
         self,
         *,
         accumulated_tool_summaries: list[str],
+        mcp_tool_summaries: list[str],
         active_citations: list[dict[str, Any]],
         evidence_texts: list[str],
         tool_events: list[dict[str, Any]],
@@ -1017,7 +1099,18 @@ class BankingOrchestrator:
             abstained=False,
             tool_output_texts=evidence_texts,
         )
-        flags.extend(cit_check.flags)
+        for cf in cit_check.flags:
+            if cf not in flags:
+                flags.append(cf)
+        is_verified = (not cit_check.hallucinated_doc_ids) and (not cit_check.unverified_claims)
+        if not is_verified:
+            return self._build_fail_closed_unverified_response(
+                mcp_tool_summaries=mcp_tool_summaries,
+                evidence_texts=evidence_texts,
+                tool_events=tool_events,
+                flags=flags,
+                provider_used=f"{provider_used}+synthesized",
+            )
         return OrchestratorResponse(
             answer=cit_check.text,
             citations=self._dedupe_citations(active_citations),
@@ -1025,7 +1118,7 @@ class BankingOrchestrator:
             abstained=False,
             guardrail_flags=flags,
             llm_provider=f"{provider_used}+synthesized",
-            citation_verified=(not cit_check.hallucinated_doc_ids and not cit_check.unverified_claims),
+            citation_verified=True,
         )
 
     async def _run_llm_loop(
@@ -1036,6 +1129,7 @@ class BankingOrchestrator:
         history: list[dict[str, str]],
         correlation_id: str,
         customer_context: dict[str, Any] | None = None,
+        session_token: str | None = None,
     ) -> OrchestratorResponse:
         tools = await self._get_openai_tool_defs()
         sys_prompt = SYSTEM_PROMPT
@@ -1062,6 +1156,7 @@ class BankingOrchestrator:
         tool_events: list[dict[str, Any]] = []
         flags: list[str] = []
         accumulated_tool_summaries: list[str] = []
+        mcp_tool_summaries: list[str] = []
         last_abstained_rag: RetrievalResult | None = None
         had_non_rag_success = False
         had_mcp_tool_call = False
@@ -1094,6 +1189,7 @@ class BankingOrchestrator:
                     evidence_texts=evidence_texts,
                     tool_events=tool_events,
                     flags=flags,
+                    mcp_tool_summaries=mcp_tool_summaries,
                     last_abstained_rag=last_abstained_rag,
                     had_active_rag=had_active_rag,
                     had_non_rag_success=had_non_rag_success,
@@ -1129,6 +1225,7 @@ class BankingOrchestrator:
                         cif_number=cif_number,
                         correlation_id=correlation_id,
                         customer_context=customer_context,
+                        session_token=session_token,
                     )
                     for tc in tool_calls
                 )
@@ -1167,9 +1264,9 @@ class BankingOrchestrator:
                         had_non_rag_success = True
                         serialized_mcp = json.dumps(outcome.mcp_result.data, ensure_ascii=False)
                         evidence_texts.append(serialized_mcp)
-                        accumulated_tool_summaries.append(
-                            _format_mcp_summary(outcome.mcp_result.tool_name, outcome.mcp_result.data)
-                        )
+                        mcp_summary = _format_mcp_summary(outcome.mcp_result.tool_name, outcome.mcp_result.data)
+                        accumulated_tool_summaries.append(mcp_summary)
+                        mcp_tool_summaries.append(mcp_summary)
                     elif outcome.mcp_result.error_code == "FX_SERVICE_UNAVAILABLE":
                         had_fx_unavailable = True
                     elif outcome.mcp_result.error_code in {"ACCESS_DENIED_OR_NOT_FOUND", "UNAUTHORIZED"}:
@@ -1204,6 +1301,7 @@ class BankingOrchestrator:
         if accumulated_tool_summaries or active_citations:
             return self._synthesize_max_steps_response(
                 accumulated_tool_summaries=accumulated_tool_summaries,
+                mcp_tool_summaries=mcp_tool_summaries,
                 active_citations=active_citations,
                 evidence_texts=evidence_texts,
                 tool_events=tool_events,
@@ -1239,7 +1337,24 @@ class BankingOrchestrator:
         history: list[dict[str, str]],
         correlation_id: str,
         customer_context: dict[str, Any] | None = None,
+        session_token: str | None = None,
     ) -> OrchestratorResponse:
+        async def _bound_mcp(
+            tool_name: str,
+            arguments: dict[str, Any],
+            bound_cif: str,
+            corr_id: str,
+            tool_events_out: list[dict[str, Any]],
+        ) -> tuple[MCPToolResult, str]:
+            return await self._run_mcp_tool(
+                tool_name,
+                arguments,
+                bound_cif,
+                corr_id,
+                tool_events_out,
+                session_token=session_token,
+            )
+
         answer, citations, tool_events, abstained, flags = await run_deterministic_fallback(
             cif_number=cif_number,
             user_message=user_message,
@@ -1247,7 +1362,7 @@ class BankingOrchestrator:
             correlation_id=correlation_id,
             customer_context=customer_context,
             run_rag_fn=self._run_rag_tool,
-            run_mcp_fn=self._run_mcp_tool,
+            run_mcp_fn=_bound_mcp,
         )
         return OrchestratorResponse(
             answer=answer,
@@ -1267,6 +1382,7 @@ class BankingOrchestrator:
         history: list[dict[str, str]],
         correlation_id: str,
         customer_context: dict[str, Any] | None = None,
+        session_token: str | None = None,
     ) -> OrchestratorResponse:
         """Process one user turn via Live LLM tool orchestration or deterministic fallback."""
         if not self._force_deterministic and _has_real_llm_key():
@@ -1277,6 +1393,7 @@ class BankingOrchestrator:
                     history=history,
                     correlation_id=correlation_id,
                     customer_context=customer_context,
+                    session_token=session_token,
                 )
             except Exception as exc:
                 logger.warning("LLM orchestration failed (%s); falling back to real-tool deterministic mode", exc)
@@ -1287,4 +1404,5 @@ class BankingOrchestrator:
             history=history,
             correlation_id=correlation_id,
             customer_context=customer_context,
+            session_token=session_token,
         )

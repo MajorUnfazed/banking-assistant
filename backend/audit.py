@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from shared.config import settings
-from shared.security import MaskingFilter, mask_payload, mask_sensitive_text
+from shared.security import (
+    MaskingFilter,
+    mask_cif_for_audit,
+    mask_cifs_in_audit_text,
+    mask_payload,
+    mask_sensitive_text,
+)
 
 _audit_lock = threading.Lock()
 
@@ -50,14 +56,14 @@ def log_audit_event(
     record: dict[str, Any] = {
         "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "correlation_id": correlation_id,
-        "cif_number": cif_number or "ANONYMOUS",
+        "cif_number": mask_cif_for_audit(cif_number),
         "event_type": event_type,
         "tools_called": list(tools_called),
         "latency_ms": round(float(latency_ms), 2),
         "guardrail_flags": list(guardrail_flags),
         "payload": masked_payload,
     }
-    serialized = mask_sensitive_text(json.dumps(record, ensure_ascii=False))
+    serialized = mask_cifs_in_audit_text(mask_sensitive_text(json.dumps(record, ensure_ascii=False)))
     with _audit_lock:
         audit_logger = _get_file_audit_logger(target_path)
         audit_logger.info(serialized)

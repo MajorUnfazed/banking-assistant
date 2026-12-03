@@ -201,10 +201,11 @@ async def test_llm_loop_strips_hallucinated_citations_and_appends_verified_sourc
             )
 
         assert res.citation_verified is False
+        assert res.abstained is True
         assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res.guardrail_flags
         assert "FAKE-DOC-999" not in res.answer
         assert "**Verified Sources:**" not in res.answer
-        assert any(c["document_id"] == "POL-WIRE-002" for c in res.citations)
 
         # Clean grounded answer that merely omitted brackets DOES receive programmatic citation repair
         step2_clean = _make_completion(content="Domestic wires cost $20.00 for Retail customers.")
@@ -320,10 +321,13 @@ async def test_llm_loop_rejects_spoofed_citation_metadata_and_unverified_numeric
             )
 
         assert res.citation_verified is False
+        assert res.abstained is True
         assert "CITATION_METADATA_MISMATCH" in res.guardrail_flags
         assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
         assert "UNVERIFIED_NUMERIC_CLAIM" in res.guardrail_flags
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res.guardrail_flags
         assert "v9.9" not in res.answer
+        assert "$999.00" not in res.answer
     finally:
         await mcp_mgr.close()
 
@@ -360,8 +364,11 @@ async def test_llm_loop_forces_rag_verification_when_llm_skips_rag_on_policy_que
         assert "RAG_VERIFICATION_FORCED" in res.guardrail_flags
         assert "HALLUCINATED_CITATION_STRIPPED" in res.guardrail_flags
         assert "UNVERIFIED_NUMERIC_CLAIM" in res.guardrail_flags
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res.guardrail_flags
         assert "POL-FAKE-999" not in res.answer
+        assert "$999.00" not in res.answer
         assert res.citation_verified is False
+        assert res.abstained is True
     finally:
         await mcp_mgr.close()
 
@@ -993,5 +1000,112 @@ async def test_fallback_does_not_convert_wrong_account_type() -> None:
         assert "ACC-S1" in res.answer
         assert "SAVINGS" in res.answer
         assert "do not have a **CURRENT (checking)** account" in res.answer
+    finally:
+        await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_unverified_draft_fails_closed_after_failed_revision_or_exception() -> None:
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        # Case A: RAG evidence says $20.00; draft hallucinates $500.00; revision still hallucinates $700.00 -> fail closed
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "outgoing domestic wire transfer fee"}),
+                )
+            ]
+        )
+        bad_draft = _make_completion(
+            content="The domestic wire fee is $500.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+        )
+        still_bad_revision = _make_completion(
+            content="Revised fee is $700.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, bad_draft, still_bad_revision])
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res_a = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire fee?",
+                history=[],
+                correlation_id="corr-r9-r01-rev",
+            )
+        assert res_a.citation_verified is False
+        assert res_a.abstained is True
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_a.guardrail_flags
+        assert "$500" not in res_a.answer and "$700" not in res_a.answer
+
+        # Case B: Even on the final allowed step (_MAX_LLM_TOOL_STEPS - 1), revision failure fails closed
+        tool_steps = [
+            _make_completion(
+                tool_calls=[
+                    _make_tool_call(
+                        f"call_rag_{i}",
+                        "search_banking_knowledge",
+                        json.dumps({"query": "outgoing domestic wire transfer fee"}),
+                    )
+                ]
+            )
+            for i in range(5)
+        ]
+        fake_client_b = MagicMock()
+        fake_client_b.chat.completions.create = AsyncMock(
+            side_effect=[*tool_steps, bad_draft, RuntimeError("revision timeout")]
+        )
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_b),
+        ):
+            res_b = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the domestic wire fee?",
+                history=[],
+                correlation_id="corr-r9-r01-exc",
+            )
+        assert res_b.citation_verified is False
+        assert res_b.abstained is True
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_b.guardrail_flags
+        assert "$500" not in res_b.answer
+
+        # Case C: Composite turn with verified Account balance + hallucinated policy -> verified tool-only summary
+        comp_step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call("call_bal", "get_account_balance", json.dumps({"account_id": "ACC-A2"})),
+                _make_tool_call("call_rag", "search_banking_knowledge", json.dumps({"query": "outgoing domestic wire transfer fee"})),
+            ]
+        )
+        comp_bad = _make_completion(
+            content="Your ACC-A2 balance is $1,820.00 and wire fee is $500.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+        )
+        fake_client_c = MagicMock()
+        fake_client_c.chat.completions.create = AsyncMock(
+            side_effect=[comp_step1, comp_bad, still_bad_revision]
+        )
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_c),
+        ):
+            res_c = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="Check ACC-A2 balance and wire fee?",
+                history=[],
+                correlation_id="corr-r9-r01-comp",
+            )
+        assert res_c.citation_verified is False
+        assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_c.guardrail_flags
+        assert "ACC-A2" in res_c.answer and "1820.00" in res_c.answer
+        assert "$500" not in res_c.answer and "$700" not in res_c.answer
     finally:
         await mcp_mgr.close()

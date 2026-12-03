@@ -694,3 +694,130 @@ def test_verify_citations_accepts_dual_currency_formats() -> None:
     )
     assert "UNVERIFIED_NUMERIC_CLAIM" in mismatch.flags
     assert any("MISMATCH:$:EUR:" in c for c in mismatch.unverified_claims)
+
+
+def test_verify_numeric_claims_r02_adversarial_matrix() -> None:
+    dom_chunk = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "Domestic Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+        "snippet": (
+            "Retail fee is $20.00 (USD 20.00). Premier fee is $15.00. "
+            "Yield rate is 3.25% (exact precision 1.234568%). "
+            "Processing completes within 14 business days; calendar reconciliation takes 14 calendar days."
+        ),
+    }
+
+    # 1. Negative money & percentage signs against unsigned positive evidence rejected
+    for neg_ans in (
+        "Retail fee is -$20.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        "Retail fee is -20 USD [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        "Yield rate is -3.25% [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+    ):
+        res = verify_citations(neg_ans, [dom_chunk], abstained=False)
+        assert "UNVERIFIED_NUMERIC_CLAIM" in res.flags, f"Expected failure for {neg_ans}"
+
+    # 2. Signed JSON DEBIT amount authorizes BOTH "-$480.00" and "$480.00"
+    debit_json = '{"transaction_id":"TXN-9002","amount":"-480.00","currency":"USD","tx_type":"DEBIT"}'
+    assert verify_citations("Debit amount -$480.00.", [], tool_output_texts=[debit_json]).unverified_claims == ()
+    assert verify_citations("Debit charge of $480.00.", [], tool_output_texts=[debit_json]).unverified_claims == ()
+
+    # 3. Lowercase ISO currency (`usd 999`) caught cleanly
+    low_iso = verify_citations(
+        "Retail fee is usd 999 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom_chunk],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in low_iso.flags and "$999" in low_iso.unverified_claims
+
+    # 4. Multi-tier single-sentence inversion caught cleanly
+    swapped_multi = verify_citations(
+        "Retail fee is $15.00 and Premier fee is $20.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom_chunk],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in swapped_multi.flags
+    assert {"$15", "$20"}.issubset(set(swapped_multi.unverified_claims))
+
+    # 5. Business days vs calendar weeks blocked while calendar days -> weeks allowed
+    biz_weeks = verify_citations(
+        "Processing completes within 2 weeks [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [
+            {
+                **dom_chunk,
+                "snippet": "Processing completes within 14 business days.",
+            }
+        ],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in biz_weeks.flags
+    assert "dur:2:week" in biz_weeks.unverified_claims
+
+    cal_weeks = verify_citations(
+        "Reconciliation takes 2 weeks [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom_chunk],
+    )
+    assert cal_weeks.unverified_claims == ()
+
+    # 6. High-precision Decimal percentage (>4dp) distinguishes 1.234567% vs 1.234568%
+    prec_bad = verify_citations(
+        "Exact precision is 1.234567% [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom_chunk],
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in prec_bad.flags
+    assert "%1.234567" in prec_bad.unverified_claims
+
+    # 7. Empty evidence with require_evidence=True fails closed
+    empty_req = verify_citations("Fee is $20.00.", [], require_evidence=True)
+    assert "UNVERIFIED_NUMERIC_CLAIM" in empty_req.flags
+    assert "$20" in empty_req.unverified_claims
+
+
+def test_verify_citations_r03_cross_section_and_unsupported_waiver() -> None:
+    dom = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "Domestic Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Outgoing domestic wire transfer fee is $20.00 for Retail customers.",
+    }
+    intl = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Outgoing international wire transfer fee is $40.00 for Retail customers.",
+    }
+
+    # Cross-section number citation fails even when uncited chunk contains $40 and even when period precedes citation
+    for bad_cross in (
+        "Retail outgoing domestic fee is $40.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        "Retail outgoing domestic fee is $40.00. [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+    ):
+        res = verify_citations(bad_cross, [dom, intl], abstained=False)
+        assert "UNVERIFIED_NUMERIC_CLAIM" in res.flags
+        assert "$40" in res.unverified_claims
+
+    # Properly attributed separate sentences pass cleanly
+    good_split = verify_citations(
+        "Domestic fee is $20.00 [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]. "
+        "International fee is $40.00 [POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01].",
+        [dom, intl],
+        abstained=False,
+    )
+    assert good_split.unverified_claims == ()
+    assert "CITATIONS_VERIFIED" in good_split.flags
+
+    # Exaggerated ungrounded universal waiver claim must NOT receive "**Verified Sources:**"
+    waiver = verify_citations(
+        "Unlimited free international transfers are available for all Retail customers.",
+        [dom, intl],
+        abstained=False,
+    )
+    assert "**Verified Sources:**" not in waiver.text
+    assert "CITATIONS_PROGRAMMATICALLY_APPENDED" not in waiver.flags
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" in waiver.flags

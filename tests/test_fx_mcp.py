@@ -163,12 +163,15 @@ async def test_fx_outage_simulation_via_state_file() -> None:
 @pytest.mark.asyncio
 async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify live ECB fetch, honest AED attribution, warm stale fallback, and cold-cache offline staleness."""
+    from datetime import UTC, datetime
+
     fx_server.clear_fx_cache()
     monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    today_iso = datetime.now(UTC).date().isoformat()
 
     fake_resp = MagicMock()
     fake_resp.raise_for_status = MagicMock()
-    fake_resp.json.return_value = {"base": "USD", "rates": {"EUR": 0.9123, "JPY": 150.5}}
+    fake_resp.json.return_value = {"base": "USD", "date": today_iso, "rates": {"EUR": 0.9123, "JPY": 150.5}}
 
     mock_client = MagicMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -197,7 +200,7 @@ async def test_fx_live_provider_fetch_and_offline_fallback(monkeypatch: pytest.M
     fx_server.clear_fx_cache()
     bad_resp = MagicMock()
     bad_resp.raise_for_status = MagicMock()
-    bad_resp.json.return_value = {"base": "USD", "rates": {"EUR": 0, "GBP": -0.5}}
+    bad_resp.json.return_value = {"base": "USD", "date": today_iso, "rates": {"EUR": 0, "GBP": -0.5}}
     mock_client.get = AsyncMock(return_value=bad_resp)
     with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
         safe_rate, _r, _t, safe_src, safe_stale, _ = await fx_server._lookup_rate("EUR", "USD")
@@ -366,7 +369,7 @@ async def test_fx_stale_observation_date_marks_stale(monkeypatch: pytest.MonkeyP
         rate, _raw, ts, source, is_stale, _hit, warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
         assert rate == Decimal("0.910000")
         assert is_stale is True
-        assert source == fx_server.FX_LIVE_STALE_SOURCE
+        assert source == fx_server.FX_LIVE_STALE_OBSERVATION_SOURCE
         assert ts.strftime("%Y-%m-%d") == "2024-01-02"
         assert warn is not None and "2024-01-02" in warn
         assert ("USD", "EUR") not in fx_server._RATE_CACHE
@@ -404,3 +407,61 @@ async def test_fx_partial_provider_missing_eur_uses_offline_stale_not_pegged(
         )
         assert src_aed == fx_server.FX_PEGGED_REFERENCE_SOURCE
         assert stale_aed is False
+
+
+@pytest.mark.asyncio
+async def test_fx_rejects_missing_date_future_date_and_wrong_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    today = datetime.now(UTC).date()
+    today_iso = today.isoformat()
+    future_iso = (today + timedelta(days=30)).isoformat()
+    old_iso = (today - timedelta(days=10)).isoformat()
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    for bad_payload in (
+        {"base": "USD", "rates": {"EUR": 0.92}},
+        {"base": "USD", "date": "not-a-date", "rates": {"EUR": 0.92}},
+        {"base": "USD", "date": future_iso, "rates": {"EUR": 0.92}},
+        {"base": "EUR", "date": today_iso, "rates": {"USD": 1.08}},
+    ):
+        fx_server.clear_fx_cache()
+        bad_resp = MagicMock()
+        bad_resp.raise_for_status = MagicMock()
+        bad_resp.json.return_value = bad_payload
+        mock_client.get = AsyncMock(return_value=bad_resp)
+        with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+            _r, _raw, _ts, src, is_stale, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+            assert src == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+            assert is_stale is True
+            assert ("USD", "EUR") not in fx_server._RATE_CACHE
+            assert fx_server._LIVE_TABLE_CACHE is None
+
+    # Valid contract with old observation date (>5 days) returns FX_LIVE_STALE_OBSERVATION_SOURCE (uncached)
+    fx_server.clear_fx_cache()
+    stale_obs_resp = MagicMock()
+    stale_obs_resp.raise_for_status = MagicMock()
+    stale_obs_resp.json.return_value = {"base": "USD", "date": old_iso, "rates": {"EUR": 0.91}}
+    mock_client.get = AsyncMock(return_value=stale_obs_resp)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        r_old, _raw, _ts, src_old, is_stale_old, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert r_old == Decimal("0.910000")
+        assert src_old == fx_server.FX_LIVE_STALE_OBSERVATION_SOURCE
+        assert is_stale_old is True
+        assert fx_server._LIVE_TABLE_CACHE is None
+
+    # Warm-cache outage fallback expires after MAX_STALE_CACHE_AGE_SECONDS (24h)
+    fx_server.clear_fx_cache()
+    aged_ts = datetime.now(UTC) - timedelta(seconds=fx_server.MAX_STALE_CACHE_AGE_SECONDS + 60)
+    fx_server._LIVE_TABLE_CACHE = (dict(fx_server.USD_BASE_RATES), {"USD", "EUR"}, aged_ts, today_iso)
+    monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "0")
+    mock_client.get = AsyncMock(side_effect=RuntimeError("network down"))
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _r_exp, _raw, _ts, src_exp, is_stale_exp, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert src_exp == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+        assert is_stale_exp is True
