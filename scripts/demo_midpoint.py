@@ -179,11 +179,29 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Stale Advisory + Authenticated Admin Outage Simulation)
             lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217, Stale Advisory & Safe Outage Handling)\n")
             await _ask("4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)", "Convert 500 USD to JPY")
-            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": True, "simulate_outage": False})
-            await _ask("4.2 Stale FX Rate Advisory Warning", "What is the USD to GBP exchange rate?", custom_session_id=f"sess-midpoint-fx-stale-{run_id}")
-            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": True})
-            await _ask("4.3 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR", custom_session_id=f"sess-midpoint-fx-outage-{run_id}")
-            await client.post("/api/admin/fx-mode", headers=admin_headers, json={"simulate_stale": False, "simulate_outage": False})
+
+            async def _set_fx_mode(simulate_stale: bool, simulate_outage: bool) -> None:
+                fx_resp = await client.post(
+                    "/api/admin/fx-mode",
+                    headers=admin_headers,
+                    json={"simulate_stale": simulate_stale, "simulate_outage": simulate_outage},
+                )
+                if fx_resp.status_code != 200:
+                    raise RuntimeError(
+                        f"Expected HTTP 200 from POST /api/admin/fx-mode, got {fx_resp.status_code}: {fx_resp.text}"
+                    )
+
+            try:
+                await _set_fx_mode(True, False)
+                await _ask("4.2 Stale FX Rate Advisory Warning", "What is the USD to GBP exchange rate?", custom_session_id=f"sess-midpoint-fx-stale-{run_id}")
+                await _set_fx_mode(False, True)
+                await _ask("4.3 FX Provider Outage Safe Fallback", "Convert 200 USD to EUR", custom_session_id=f"sess-midpoint-fx-outage-{run_id}")
+            finally:
+                try:
+                    await _set_fx_mode(False, False)
+                except Exception:
+                    if sys.exc_info()[0] is None:
+                        raise
 
             # Step 5: Phase 2 Account MCP Multi-Turn + Fresh-Session Composite Multi-Tool Chaining
             lines.append("## 5. Phase 2 — Account MCP Multi-Turn & Composite Tool Chaining\n")

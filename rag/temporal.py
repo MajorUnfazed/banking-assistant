@@ -13,8 +13,11 @@ _VERSION_DIFF_RE = re.compile(
     r"|from\s+v\d+(?:\.\d+)?\s+to\s+v\d+(?:\.\d+)?|v\d+(?:\.\d+)?\s+(?:vs\.?|versus|to|and)\s+v\d+(?:\.\d+)?"
     r"|previous\s+version|old\s+version|old\s+vs\.?\s+new|legacy\s+version|version\s+history"
     r"|fee\s+change(?:\s+from)?|superseded\s+fee"
-    r"|changed\s+from\s+20\d{2}\s+to\s+20\d{2}|between\s+20\d{2}\s+and\s+20\d{2}"
-    r"|20\d{2}\s+(?:vs\.?|versus|to)\s+20\d{2}"
+    r"|changed\s+from\s+20\d{2}(?:-\d{2}-\d{2})?\s+to\s+20\d{2}(?:-\d{2}-\d{2})?"
+    r"|between\s+20\d{2}(?:-\d{2}-\d{2})?\s+and\s+20\d{2}(?:-\d{2}-\d{2})?"
+    r"|(?:in|for)\s+20\d{2}(?:-\d{2}-\d{2})?\s+and\s+(?:in\s+|for\s+)?20\d{2}(?:-\d{2}-\d{2})?"
+    r"|compare\b.+\b20\d{2}(?:-\d{2}-\d{2})?\b.+\b(?:and|vs\.?|versus|to|with)\b.+\b20\d{2}(?:-\d{2}-\d{2})?"
+    r"|20\d{2}(?:-\d{2}-\d{2})?\s+(?:vs\.?|versus|to)\s+20\d{2}(?:-\d{2}-\d{2})?"
     r")\b"
 )
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
@@ -62,7 +65,7 @@ _USER_EVENT_YEAR_RE = re.compile(
 )
 _YEAR_RE = re.compile(
     r"(?i)\b(?:in|as\s+of|for|during|starting|from|effective|upcoming|scheduled)\s+(20\d{2})\b|"
-    r"\b(20\d{2})\s+(?:[a-z-]+\s+){0,4}(?:annual\s+fees?|wire\s+fees?|wire\s+transfer\s+fees?|"
+    r"\b(20\d{2})\s+(?:[a-z-]+\s+){0,8}(?:annual\s+fees?|wire\s+fees?|wire\s+transfer\s+fees?|"
     r"wire\s+cut-?off(?:\s+time)?|card\s+fees?|fee\s+schedule|fees?|policy|schedule|rates?|limits?|terms)\b"
 )
 _UPCOMING_INTENT_RE = re.compile(
@@ -99,15 +102,20 @@ def extract_temporal_intent(
     current = today or settings.get_reference_date()
     is_version_diff = bool(_VERSION_DIFF_RE.search(query))
 
-    # 1. Explicit ISO date (e.g. 2026-06-01 or "before 2026-07-15")
-    iso_match = _ISO_DATE_RE.search(query)
-    if iso_match:
-        parsed = parse_iso_date(iso_match.group(0))
-        if parsed is not None:
-            prefix = query[: iso_match.start()].lower().rstrip()
-            if prefix.endswith(("before", "prior to")):
-                parsed = parsed - timedelta(days=1)
-            return parsed, is_version_diff
+    # 1. Explicit ISO date(s) (e.g. 2026-06-01, "before 2026-07-15", or multi-date diffs)
+    iso_matches: list[tuple[re.Match[str], date]] = []
+    for m in _ISO_DATE_RE.finditer(query):
+        parsed_d = parse_iso_date(m.group(0))
+        if parsed_d is not None:
+            iso_matches.append((m, parsed_d))
+    if iso_matches:
+        if is_version_diff and len({d for _, d in iso_matches}) >= 2:
+            return None, True
+        iso_match, parsed = iso_matches[0]
+        prefix = query[: iso_match.start()].lower().rstrip()
+        if prefix.endswith(("before", "prior to")):
+            parsed = parsed - timedelta(days=1)
+        return parsed, is_version_diff
 
     # 2. "before July 15, 2026" / "before 15 July 2026"
     bmdy = _BEFORE_MONTH_DAY_YEAR_RE.search(query)

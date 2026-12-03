@@ -9,6 +9,7 @@ from backend.guardrails import (
     detect_voluntary_abstention,
     sanitize_retrieved_text,
     screen_input,
+    strip_model_thoughts,
     verify_citations,
     verify_output,
     wrap_untrusted_rag_chunks,
@@ -484,3 +485,102 @@ def test_round6_guardrails_citations_iso_amounts_sections_and_partial_abstention
     )
     assert detect_voluntary_abstention(partial_msg, has_partial_success=True) is False
     assert detect_voluntary_abstention("FX rate provider is currently unavailable.", has_partial_success=False) is True
+
+
+def test_round7_thought_stripping_versioned_shorthand_lowercase_bare_and_time_claims() -> None:
+    """Verify Round 7 thought stripping, versioned shorthand/lowercase citations, and 12h + ISO UTC times."""
+    # 1. strip_model_thoughts and verify_output defense-in-depth
+    assert strip_model_thoughts("<thought>internal plan</thought>\nThe fee is $20.00.") == "The fee is $20.00."
+    assert strip_model_thoughts("<think>hidden chain</think>Approved.") == "Approved."
+    assert strip_model_thoughts("Answer.\n<thought>truncated tail without close") == "Answer."
+
+    out_res = verify_output(
+        "<thought>secret</thought>The fee is $20.00.",
+        authenticated_cif="CIF10001",
+    )
+    assert out_res.modified is True
+    assert "MODEL_THOUGHTS_STRIPPED" in out_res.flags
+    assert "<thought>" not in out_res.text
+    assert out_res.text == "The fee is $20.00."
+
+    clean_out = verify_output("The fee is $20.00.\n", authenticated_cif="CIF10001")
+    assert "MODEL_THOUGHTS_STRIPPED" not in clean_out.flags
+
+    # 2. Versioned shorthand citations: reject mismatched versions, preserve valid (POL-WIRE-001 v1.0)
+    wire_v2 = [
+        {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "Domestic Wire Transfers",
+            "page": None,
+            "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+            "snippet": "Outgoing domestic wire transfer fee is $20.00. Cut-off time is 4:00 PM EST.",
+        }
+    ]
+    for bad_shorthand in (
+        "Domestic wire fee is $20.00 (POL-WIRE-002 v1.0).",
+        "Domestic wire fee is $20.00 [POL-WIRE-002 v1.0].",
+    ):
+        ver_bad = verify_citations(bad_shorthand, wire_v2)
+        assert "CITATION_METADATA_MISMATCH" in ver_bad.flags
+        assert "HALLUCINATED_CITATION_STRIPPED" in ver_bad.flags
+        assert "POL-WIRE-002" in ver_bad.hallucinated_doc_ids
+        assert "v1.0" not in ver_bad.text
+        assert "**Verified Sources:**" not in ver_bad.text
+
+    wire_v1 = [
+        {
+            "document_id": "POL-WIRE-001",
+            "version": "1.0",
+            "effective_date": "2024-01-15",
+            "section": "Domestic Wire Transfers",
+            "page": None,
+            "citation": "[POL-WIRE-001 | v1.0 | Domestic Wire Transfers | Effective 2024-01-15]",
+            "snippet": "Outgoing domestic wire transfer fee was $15.00 in 2024.",
+        }
+    ]
+    ver_valid_short = verify_citations(
+        "In 2024, the outgoing domestic wire fee was $15.00 (POL-WIRE-001 v1.0).",
+        wire_v1,
+    )
+    assert not ver_valid_short.hallucinated_doc_ids
+    assert "CITATION_METADATA_MISMATCH" not in ver_valid_short.flags
+    assert "(POL-WIRE-001 v1.0)" in ver_valid_short.text
+
+    # 3. Lowercase bare fake citations stripped without false-stripping normal parentheticals
+    lower_bad = verify_citations(
+        "Fee details [pol-fake-999] and (pol-wire-999) for (fee-free), (policy 2024), "
+        "(non-USD), (e-mail), and [see full details].",
+        wire_v2,
+    )
+    assert "HALLUCINATED_CITATION_STRIPPED" in lower_bad.flags
+    assert "pol-fake-999" not in lower_bad.text.lower()
+    assert "pol-wire-999" not in lower_bad.text.lower()
+    for safe_phrase in ("(fee-free)", "(policy 2024)", "(non-USD)", "(e-mail)", "[see full details]"):
+        assert safe_phrase in lower_bad.text
+
+    # 4. 12-hour time claim verification + ISO-8601 UTC timestamp normalization
+    bad_time = verify_citations(
+        "Cut-off time is 9:00 PM EST [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        wire_v2,
+    )
+    assert "UNVERIFIED_NUMERIC_CLAIM" in bad_time.flags
+    assert "@9:00pm" in bad_time.unverified_claims
+
+    ok_time = verify_citations(
+        "Cut-off time is 4:00 PM EST [POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        wire_v2,
+    )
+    assert ok_time.unverified_claims == ()
+    assert "UNVERIFIED_NUMERIC_CLAIM" not in ok_time.flags
+
+    mcp_iso_json = '{"transaction_id": "TXN-1001", "amount": 45.00, "created_at": "2026-11-26T14:40:00Z"}'
+    ok_iso_time = verify_citations(
+        "Transaction TXN-1001 for $45.00 occurred at 2:40 PM UTC.",
+        [],
+        abstained=False,
+        tool_output_texts=[mcp_iso_json],
+    )
+    assert ok_iso_time.unverified_claims == ()
+    assert "UNVERIFIED_NUMERIC_CLAIM" not in ok_iso_time.flags

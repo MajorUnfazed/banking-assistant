@@ -13,6 +13,7 @@ from backend.deterministic_fallback import format_abstained_answer, run_determin
 from backend.guardrails import (
     detect_voluntary_abstention,
     sanitize_retrieved_text,
+    strip_model_thoughts,
     verify_citations,
     wrap_untrusted_rag_chunks,
     wrap_untrusted_tool_output,
@@ -840,7 +841,10 @@ class BankingOrchestrator:
             messages.append({"role": "user", "content": revision_prompt})
             try:
                 revised_comp, provider_used = await self._call_llm_with_fallback(messages, [])
-                revised_text = (revised_comp.choices[0].message.content or "").strip()
+                raw_revised = (revised_comp.choices[0].message.content or "").strip()
+                revised_text = strip_model_thoughts(raw_revised)
+                if revised_text != raw_revised and "MODEL_THOUGHTS_STRIPPED" not in flags:
+                    flags.append("MODEL_THOUGHTS_STRIPPED")
                 if revised_text:
                     revised_check = verify_citations(
                         revised_text,
@@ -985,7 +989,10 @@ class BankingOrchestrator:
             tool_calls = getattr(choice, "tool_calls", None) or []
 
             if not tool_calls:
-                content = (choice.content or "").strip()
+                raw_content = (choice.content or "").strip()
+                content = strip_model_thoughts(raw_content)
+                if content != raw_content and "MODEL_THOUGHTS_STRIPPED" not in flags:
+                    flags.append("MODEL_THOUGHTS_STRIPPED")
                 if not content:
                     break
                 return await self._finalize_llm_answer(

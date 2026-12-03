@@ -77,7 +77,26 @@ _FEATURE_INQUIRY_RE = re.compile(
 )
 _LOCATION_PREPOSITIONS: frozenset[str] = frozenset({"to", "in", "from", "across", "visiting", "outside", "while"})
 _INTERNATIONAL_CORPUS_HINTS: frozenset[str] = frozenset(
-    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc", "wire", "swift"}
+    {"abroad", "international", "foreign", "overseas", "worldwide", "travel", "residency", "passport", "kyc"}
+)
+_TRAVEL_QUERY_HINTS: frozenset[str] = frozenset(
+    {"travel", "travelling", "traveling", "abroad", "overseas", "visiting", "trip", "vacation"}
+)
+_ISO_COUNTRY_NAMES: frozenset[str] = frozenset(
+    {
+        "france", "germany", "japan", "singapore", "india", "canada", "australia", "switzerland",
+        "italy", "spain", "mexico", "brazil", "china", "korea", "netherlands", "ireland",
+        "britain", "england", "scotland", "wales", "uae", "dubai", "thailand", "vietnam",
+        "malaysia", "indonesia", "philippines", "sweden", "norway", "denmark", "belgium",
+        "austria", "portugal", "greece", "poland", "turkey", "qatar", "saudi", "oman",
+        "kuwait", "bahrain", "israel", "egypt", "kenya", "nigeria", "africa", "europe",
+        "asia", "america", "zealand", "hong", "taiwan",
+    }
+)
+_USER_ACTION_FEATURE_RE = re.compile(
+    r"(?i)\b(?:(?:can|could|may|do|does|will|would)\s+(?:i|we|you|one|customers?|horizon(?:\s+bank)?)\s+|to\s+)"
+    r"(?:use|deposit|withdraw|buy|sell|trade|link|connect|send|transfer|pay\s+with|pay\s+via|receive|hold|stake)\s+"
+    r"(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9'-]{2,})\b"
 )
 _RELATIONSHIP_MARKERS: frozenset[str] = frozenset(
     {"wife", "husband", "spouse", "partner", "son", "daughter", "mother", "father", "friend", "named", "called"}
@@ -117,6 +136,237 @@ def _token_variants(word: str) -> set[str]:
     return variants
 
 
+def _is_in_vocab(word: str, effective_vocab: set[str]) -> bool:
+    """Return True if `word`, its stem/synonyms, or singular form exists in `effective_vocab`."""
+    variants = _token_variants(word)
+    if variants & effective_vocab:
+        return True
+    low_w = word.lower()
+    if len(low_w) >= 4 and low_w.endswith("s") and low_w[:-1] in effective_vocab:
+        return True
+    return False
+
+
+def _is_pair_grounded(
+    mod_word: str,
+    head_word: str,
+    *,
+    effective_vocab: set[str],
+    alias_vocab: set[str] | None,
+    cleaned_chunks: list[str],
+    segment_tokens: set[str],
+    top_chunks: list[Any],
+    top_ce: float | None,
+    top_prod_tokens: set[str],
+    extra_heads: tuple[str, ...] = (),
+) -> bool:
+    """Return True if a `<modifier> <banking_head>` pair is grounded in retrieved or eligible corpus text."""
+    mod_vars = _token_variants(mod_word)
+    head_vars = _token_variants(head_word)
+    for eh in extra_heads:
+        head_vars |= _token_variants(eh)
+    if not (mod_vars & effective_vocab):
+        return False
+
+    # Known alias modifier (e.g. "fdic" -> Deposit Insurance Policy): grounded if head is in top product
+    if alias_vocab and (mod_vars & alias_vocab) and (head_vars & top_prod_tokens):
+        return True
+
+    # Customer segment + banking product noun is valid if both appear in the same eligible chunk
+    if mod_vars & segment_tokens:
+        for chunk_txt in cleaned_chunks:
+            chunk_words = set(_WORD_RE.findall(chunk_txt))
+            all_w = chunk_words | {stem_token(w) for w in chunk_words}
+            if (mod_vars & all_w) and (head_vars & all_w):
+                return True
+
+    # Strong CrossEncoder match where head is literally the retrieved product AND modifier appears in top chunk
+    # (fixes "replacement debit card", "travel credit card", "home purchase loan" without relaxing OOC products!)
+    if top_chunks and top_ce is not None and top_ce >= 1.0 and (head_vars & top_prod_tokens):
+        for chunk_txt in cleaned_chunks[:2]:
+            chunk_words = set(_WORD_RE.findall(chunk_txt))
+            all_w = chunk_words | {stem_token(w) for w in chunk_words}
+            if mod_vars & all_w:
+                return True
+
+    # General product modifier + head noun must co-occur within a tight 3-token window in the corpus
+    for chunk_txt in cleaned_chunks:
+        toks = _WORD_RE.findall(chunk_txt)
+        stems = [stem_token(t) for t in toks]
+        n = len(toks)
+        for idx in range(n):
+            if toks[idx] in mod_vars or stems[idx] in mod_vars:
+                lo = max(0, idx - 2)
+                hi = min(n, idx + 4)
+                for j in range(lo, hi):
+                    if j != idx and (toks[j] in head_vars or stems[j] in head_vars):
+                        return True
+    return False
+
+
+def _check_modifier_head_pairs(
+    cleaned_query: str,
+    *,
+    effective_vocab: set[str],
+    alias_vocab: set[str] | None,
+    cleaned_chunks: list[str],
+    segment_tokens: set[str],
+    top_chunks: list[Any],
+    top_ce: float | None,
+    top_prod_tokens: set[str],
+    is_dispute_query: bool,
+) -> str | None:
+    """Step 1: Validate `<modifier> <banking_head_noun>` phrases within contiguous clause boundaries."""
+    clauses = re.split(r"[,;?!.]+", cleaned_query)
+    for clause in clauses:
+        clause_words = [w.lower() for w in _WORD_RE.findall(clause)]
+        for idx in range(1, len(clause_words)):
+            head = clause_words[idx]
+            mod = clause_words[idx - 1]
+            if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
+                continue
+            if head in _ATTRIBUTE_HEAD_NOUNS:
+                # Skip example merchant names in transaction dispute queries ("dispute a fraudulent Netflix charge")
+                if is_dispute_query and head in _DISPUTE_MERCHANT_FOLLOWERS:
+                    continue
+                if not _is_in_vocab(mod, effective_vocab):
+                    return f"{mod} {head}"
+                continue
+            if head not in _BANKING_HEAD_NOUNS:
+                continue
+            if mod == "business" and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"day", "days"}:
+                continue
+            # For compound heads like "replacement debit card" or "travel credit card", allow grounding on "card" too
+            extra_heads: tuple[str, ...] = ()
+            if head in {"debit", "credit"} and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"card", "cards"}:
+                extra_heads = (clause_words[idx + 1],)
+            if not _is_pair_grounded(
+                mod,
+                head,
+                effective_vocab=effective_vocab,
+                alias_vocab=alias_vocab,
+                cleaned_chunks=cleaned_chunks,
+                segment_tokens=segment_tokens,
+                top_chunks=top_chunks,
+                top_ce=top_ce,
+                top_prod_tokens=top_prod_tokens,
+                extra_heads=extra_heads,
+            ):
+                return f"{mod} {head}"
+    return None
+
+
+def _check_unindexed_proper_nouns(
+    query: str,
+    *,
+    q_word_set: set[str],
+    effective_vocab: set[str],
+    segment_tokens: set[str],
+    top_supports_holidays: bool,
+    top_supports_international: bool,
+    top_ce: float | None,
+    top_dense: float,
+    is_dispute_query: bool,
+) -> str | None:
+    """Step 2: Flag unindexed external proper nouns & ALL-CAPS acronyms while preserving travel/country & dispute terms."""
+    sentences = re.split(r"[.!?]+\s+", query.strip())
+    for sent in sentences:
+        raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", sent)
+        for pos, raw_tok in enumerate(raw_tokens):
+            tok = raw_tok[:-2] if raw_tok.lower().endswith("'s") else raw_tok
+            if len(tok) <= 1 or _DOC_ID_TOKEN_RE.match(tok):
+                continue
+            low = tok.lower()
+            if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS or low in segment_tokens or low.startswith("i'"):
+                continue
+            if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
+                continue
+            prev_word = raw_tokens[pos - 1].lower() if pos > 0 else ""
+            # Skip family/relationship references ("My wife Sarah", "my spouse Alex")
+            if prev_word in _RELATIONSHIP_MARKERS:
+                continue
+            # Skip holiday names when retrieved docs explicitly cover holiday hours
+            if top_supports_holidays and (
+                low in _HOLIDAY_HINTS
+                or (
+                    prev_word in {"on", "during", "for"}
+                    and bool({"open", "closed", "hours", "branch", "branches", "holiday", "holidays"} & q_word_set)
+                )
+            ):
+                continue
+            # Preserve travel destination queries and sovereign wire country names while rejecting non-countries
+            in_loc_context = prev_word in _LOCATION_PREPOSITIONS or (
+                (prev_word in {"or", "and"} or re.search(rf",\s*{re.escape(tok)}\b", sent) is not None)
+                and any(
+                    pos - off >= 0 and raw_tokens[pos - off].lower() in _LOCATION_PREPOSITIONS
+                    for off in range(2, 5)
+                )
+            )
+            is_travel_loc = (
+                bool(q_word_set & _TRAVEL_QUERY_HINTS)
+                and top_supports_international
+                and (top_ce is None or top_ce >= -2.5 or top_dense >= 0.42)
+            )
+            is_wire_country = (
+                bool({"wire", "swift"} & q_word_set)
+                and low in _ISO_COUNTRY_NAMES
+                and (top_ce is None or top_ce >= -2.5 or top_dense >= 0.42)
+            )
+            if in_loc_context and (is_travel_loc or is_wire_country):
+                continue
+            # Preserve example merchant names inside unauthorized/fraudulent charge dispute queries
+            if is_dispute_query and any(
+                pos + off < len(raw_tokens) and raw_tokens[pos + off].lower() in _DISPUTE_MERCHANT_FOLLOWERS
+                for off in range(1, 4)
+            ):
+                continue
+            is_all_caps_acronym = tok.isupper() and len(tok) >= 2 and tok.isalpha()
+            is_mid_sentence_proper = pos > 0 and tok[0].isupper() and any(ch.islower() for ch in tok[1:])
+            if (is_all_caps_acronym or is_mid_sentence_proper) and not _is_in_vocab(low, effective_vocab):
+                return tok
+    return None
+
+
+def _check_feature_inquiries(
+    query: str,
+    *,
+    effective_vocab: set[str],
+    segment_tokens: set[str],
+) -> str | None:
+    """Step 3: Catch unindexed lowercase feature and fintech/crypto user-action inquiries."""
+    for pattern in (_FEATURE_INQUIRY_RE, _USER_ACTION_FEATURE_RE):
+        for m in pattern.finditer(query):
+            candidate = m.group(1).strip("'").lower()
+            if candidate.endswith("'s"):
+                candidate = candidate[:-2]
+            if candidate.endswith("ing") and candidate not in {"checking", "trading", "leasing", "banking"}:
+                continue
+            stem = stem_token(candidate)
+            has_stem_prefix = len(stem) >= 5 and any(v.startswith(stem) for v in effective_vocab)
+            # Support hyphenated compound terms like "auto-renewal" when every non-generic sub-part matches corpus stems
+            hyphen_grounded = False
+            if "-" in candidate:
+                sub_parts = [p for p in candidate.split("-") if len(p) >= 2 and p not in _GENERIC_MODIFIERS]
+                if sub_parts and all(
+                    _is_in_vocab(p, effective_vocab)
+                    or (len(stem_token(p)) >= 4 and any(v.startswith(stem_token(p)) for v in effective_vocab))
+                    for p in sub_parts
+                ):
+                    hyphen_grounded = True
+            if (
+                len(candidate) >= 3
+                and not candidate.isdigit()
+                and candidate not in _GENERIC_MODIFIERS
+                and candidate not in _ENTITY_SKIP_WORDS
+                and candidate not in segment_tokens
+                and not _is_in_vocab(candidate, effective_vocab)
+                and not has_stem_prefix
+                and not hyphen_grounded
+            ):
+                return candidate
+    return None
+
+
 def check_corpus_entity_grounding(
     query: str,
     top_chunks: list[Any],
@@ -144,20 +394,15 @@ def check_corpus_entity_grounding(
     cleaned_chunks = []
     for txt in raw_texts:
         cleaned = re.sub(r"\bbusiness\s+(?:days?|hours?)\b", "", txt.lower())
-        # Strip explicit negative eligibility statements so "not eligible for business checking" cannot ground OOC business products
-        cleaned = re.sub(r"(?i)\bnot\s+eligible\s+for\s+[^.\n;]+", "", cleaned)
-        cleaned = re.sub(r"(?i)\b(?:does|do)\s+not\s+(?:offer|support|allow|provide)\s+[^.\n;]+", "", cleaned)
+        # Strip explicit negative eligibility/inclusion statements so they cannot ground OOC products
+        cleaned = re.sub(r"(?i)\bnot\s+(?:eligible|available)\s+for\s+[^.\n;]+", "", cleaned)
+        cleaned = re.sub(
+            r"(?i)\b(?:does|do)\s+not\s+(?:offer|support|allow|provide|include|permit)\s+[^.\n;]+",
+            "",
+            cleaned,
+        )
         cleaned_chunks.append(cleaned)
     segment_tokens = corpus_segments or {"retail", "premier", "wealth", "senior", "nri", "corporate", "salary"}
-
-    def _in_vocab(word: str) -> bool:
-        variants = _token_variants(word)
-        if variants & effective_vocab:
-            return True
-        low_w = word.lower()
-        if len(low_w) >= 4 and low_w.endswith("s") and low_w[:-1] in effective_vocab:
-            return True
-        return False
 
     top_chunk_words = set(_WORD_RE.findall(cleaned_chunks[0])) if cleaned_chunks else set()
     top_supports_international = bool(top_chunk_words & _INTERNATIONAL_CORPUS_HINTS)
@@ -192,158 +437,39 @@ def check_corpus_entity_grounding(
         top_ce is None or top_ce >= -1.0
     )
 
-    def _pair_grounded(mod_word: str, head_word: str, *, extra_heads: tuple[str, ...] = ()) -> bool:
-        mod_vars = _token_variants(mod_word)
-        head_vars = _token_variants(head_word)
-        for eh in extra_heads:
-            head_vars |= _token_variants(eh)
-        if not (mod_vars & effective_vocab):
-            return False
+    step1 = _check_modifier_head_pairs(
+        cleaned_query,
+        effective_vocab=effective_vocab,
+        alias_vocab=alias_vocab,
+        cleaned_chunks=cleaned_chunks,
+        segment_tokens=segment_tokens,
+        top_chunks=top_chunks,
+        top_ce=top_ce,
+        top_prod_tokens=top_prod_tokens,
+        is_dispute_query=is_dispute_query,
+    )
+    if step1 is not None:
+        return step1
 
-        # Known alias modifier (e.g. "fdic" -> Deposit Insurance Policy): grounded if head is in top product
-        if alias_vocab and (mod_vars & alias_vocab) and (head_vars & top_prod_tokens):
-            return True
+    step2 = _check_unindexed_proper_nouns(
+        query,
+        q_word_set=q_word_set,
+        effective_vocab=effective_vocab,
+        segment_tokens=segment_tokens,
+        top_supports_holidays=top_supports_holidays,
+        top_supports_international=top_supports_international,
+        top_ce=top_ce,
+        top_dense=top_dense,
+        is_dispute_query=is_dispute_query,
+    )
+    if step2 is not None:
+        return step2
 
-        # Customer segment + banking product noun is valid if both appear in the same eligible chunk
-        if mod_vars & segment_tokens:
-            for chunk_txt in cleaned_chunks:
-                chunk_words = set(_WORD_RE.findall(chunk_txt))
-                all_w = chunk_words | {stem_token(w) for w in chunk_words}
-                if (mod_vars & all_w) and (head_vars & all_w):
-                    return True
-
-        # Strong CrossEncoder match where head is literally the retrieved product AND modifier appears in top chunk
-        # (fixes "replacement debit card", "travel credit card", "home purchase loan" without relaxing OOC products!)
-        if top_chunks and top_ce is not None and top_ce >= 1.0 and (head_vars & top_prod_tokens):
-            for chunk_txt in cleaned_chunks[:2]:
-                chunk_words = set(_WORD_RE.findall(chunk_txt))
-                all_w = chunk_words | {stem_token(w) for w in chunk_words}
-                if mod_vars & all_w:
-                    return True
-
-        # General product modifier + head noun must co-occur within a tight 3-token window in the corpus
-        for chunk_txt in cleaned_chunks:
-            toks = _WORD_RE.findall(chunk_txt)
-            stems = [stem_token(t) for t in toks]
-            n = len(toks)
-            for idx in range(n):
-                if toks[idx] in mod_vars or stems[idx] in mod_vars:
-                    lo = max(0, idx - 2)
-                    hi = min(n, idx + 4)
-                    for j in range(lo, hi):
-                        if j != idx and (toks[j] in head_vars or stems[j] in head_vars):
-                            return True
-        return False
-
-    # 1. Check `<modifier> <banking_head_noun>` product phrases within contiguous comma/clause boundaries
-    clauses = re.split(r"[,;?!.]+", cleaned_query)
-    for clause in clauses:
-        clause_words = [w.lower() for w in _WORD_RE.findall(clause)]
-        for idx in range(1, len(clause_words)):
-            head = clause_words[idx]
-            mod = clause_words[idx - 1]
-            if mod in _GENERIC_MODIFIERS or mod.isdigit() or len(mod) <= 1:
-                continue
-            if head in _ATTRIBUTE_HEAD_NOUNS:
-                # Skip example merchant names in transaction dispute queries ("dispute a fraudulent Netflix charge")
-                if is_dispute_query and head in _DISPUTE_MERCHANT_FOLLOWERS:
-                    continue
-                if not _in_vocab(mod):
-                    return f"{mod} {head}"
-                continue
-            if head not in _BANKING_HEAD_NOUNS:
-                continue
-            if mod == "business" and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"day", "days"}:
-                continue
-            # For compound heads like "replacement debit card" or "travel credit card", allow grounding on "card" too
-            extra_heads: tuple[str, ...] = ()
-            if head in {"debit", "credit"} and idx + 1 < len(clause_words) and clause_words[idx + 1] in {"card", "cards"}:
-                extra_heads = (clause_words[idx + 1],)
-            if not _pair_grounded(mod, head, extra_heads=extra_heads):
-                return f"{mod} {head}"
-
-    # 2. Check unindexed external proper nouns & ALL-CAPS acronyms (zero hardcoded competitor lists)
-    sentences = re.split(r"[.!?]+\s+", query.strip())
-    for sent in sentences:
-        raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", sent)
-        for pos, raw_tok in enumerate(raw_tokens):
-            tok = raw_tok[:-2] if raw_tok.lower().endswith("'s") else raw_tok
-            if len(tok) <= 1 or _DOC_ID_TOKEN_RE.match(tok):
-                continue
-            low = tok.lower()
-            if low in _ENTITY_SKIP_WORDS or low in _GENERIC_MODIFIERS or low in segment_tokens or low.startswith("i'"):
-                continue
-            if pos >= 2 and raw_tokens[pos - 2].lower() in {"i", "name"} and raw_tokens[pos - 1].lower() in {"am", "is"}:
-                continue
-            prev_word = raw_tokens[pos - 1].lower() if pos > 0 else ""
-            # Skip family/relationship references ("My wife Sarah", "my spouse Alex")
-            if prev_word in _RELATIONSHIP_MARKERS:
-                continue
-            # Skip holiday names when retrieved docs explicitly cover holiday hours
-            if top_supports_holidays and (
-                low in _HOLIDAY_HINTS
-                or (
-                    prev_word in {"on", "during", "for"}
-                    and bool({"open", "closed", "hours", "branch", "branches", "holiday", "holidays"} & q_word_set)
-                )
-            ):
-                continue
-            # Preserve travel/abroad destination queries ("travelling to France", "in Japan, France, or Singapore")
-            in_loc_context = prev_word in _LOCATION_PREPOSITIONS or (
-                (prev_word in {"or", "and"} or re.search(rf",\s*{re.escape(tok)}\b", sent) is not None)
-                and any(
-                    pos - off >= 0 and raw_tokens[pos - off].lower() in _LOCATION_PREPOSITIONS
-                    for off in range(2, 5)
-                )
-            )
-            if (
-                in_loc_context
-                and top_supports_international
-                and (top_ce is None or top_ce >= -2.5 or top_dense >= 0.42)
-            ):
-                continue
-            # Preserve example merchant names inside unauthorized/fraudulent charge dispute queries ("Uber Eats charge", "Netflix charge")
-            if is_dispute_query and any(
-                pos + off < len(raw_tokens) and raw_tokens[pos + off].lower() in _DISPUTE_MERCHANT_FOLLOWERS
-                for off in range(1, 4)
-            ):
-                continue
-            is_all_caps_acronym = tok.isupper() and len(tok) >= 2 and tok.isalpha()
-            is_mid_sentence_proper = pos > 0 and tok[0].isupper() and any(ch.islower() for ch in tok[1:])
-            if (is_all_caps_acronym or is_mid_sentence_proper) and not _in_vocab(low):
-                return tok
-
-    # 3. Check explicit lowercase feature/service inquiry ("support zelle", "offer 401k", "fee for cashier")
-    for m in _FEATURE_INQUIRY_RE.finditer(query):
-        candidate = m.group(1).strip("'").lower()
-        if candidate.endswith("'s"):
-            candidate = candidate[:-2]
-        if candidate.endswith("ing") and candidate not in {"checking", "trading", "leasing", "banking"}:
-            continue
-        stem = stem_token(candidate)
-        has_stem_prefix = len(stem) >= 5 and any(v.startswith(stem) for v in effective_vocab)
-        # Support hyphenated compound terms like "auto-renewal" when every non-generic sub-part matches corpus stems
-        hyphen_grounded = False
-        if "-" in candidate:
-            sub_parts = [p for p in candidate.split("-") if len(p) >= 2 and p not in _GENERIC_MODIFIERS]
-            if sub_parts and all(
-                _in_vocab(p)
-                or (len(stem_token(p)) >= 4 and any(v.startswith(stem_token(p)) for v in effective_vocab))
-                for p in sub_parts
-            ):
-                hyphen_grounded = True
-        if (
-            len(candidate) >= 3
-            and candidate not in _GENERIC_MODIFIERS
-            and candidate not in _ENTITY_SKIP_WORDS
-            and candidate not in segment_tokens
-            and not _in_vocab(candidate)
-            and not has_stem_prefix
-            and not hyphen_grounded
-        ):
-            return candidate
-
-    return None
+    return _check_feature_inquiries(
+        query,
+        effective_vocab=effective_vocab,
+        segment_tokens=segment_tokens,
+    )
 
 
 def _parse_normalized_metric(raw: str) -> tuple[Literal["$", "%"], Decimal] | None:

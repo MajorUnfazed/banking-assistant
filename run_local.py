@@ -67,7 +67,9 @@ def ensure_env(root_dir: Path | None = None) -> Path:
 
 def ensure_data_and_rag() -> None:
     """Ensure SQLite sandbox DB exists and Chroma index matches current corpus file hashes."""
-    db_file = ROOT / "data" / "banking_sandbox.db"
+    from shared.config import settings
+
+    db_file = settings.get_database_path()
     if not db_file.exists():
         print("Seeding synthetic SQLite database...")
         subprocess.run([sys.executable, "-m", "data.seed_db"], cwd=ROOT, check=True)

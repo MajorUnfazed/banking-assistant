@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from rag.grounding import check_corpus_entity_grounding
 from rag.ingest import (
     _count_tokens,
     delete_document,
@@ -732,3 +733,97 @@ def test_round6_ooc_holidays_travel_disputes_and_line_topic_conflicts() -> None:
         )[0]
         is False
     )
+
+
+def test_round7_temporal_ooc_and_subdir_delete_invariants(tmp_path: Path) -> None:
+    """Verify Round 7 temporal spans/multi-ISO diffs, OOC negative-clause/location/action guards, and subdir delete."""
+    import json
+
+    retriever = BankingRAGRetriever()
+
+    # 1. Temporal: 5+ word product name between year and noun, "in YYYY and YYYY", multi-ISO-date diff, user year
+    premier_2024 = retriever.retrieve("What was the 2024 Horizon Premier Rewards Credit Card annual fee?", top_k=5)
+    assert premier_2024.abstain is False
+    premier_docs = [c.document_id for c in premier_2024.chunks]
+    assert "PROD-CARD-PRM-OLD" in premier_docs
+    assert "PROD-CARD-PRM-001" not in premier_docs
+    assert any("150.00" in c.text for c in premier_2024.chunks if c.document_id == "PROD-CARD-PRM-OLD")
+
+    wire_years_diff = retriever.retrieve("Compare wire transfer fees in 2024 and 2026", top_k=5)
+    assert wire_years_diff.abstain is False
+    wire_years_docs = {c.document_id for c in wire_years_diff.chunks}
+    assert {"POL-WIRE-001", "POL-WIRE-002"}.issubset(wire_years_docs)
+    assert "POL-WIRE-003" not in wire_years_docs
+
+    wire_iso_diff = retriever.retrieve("Compare wire fees between 2024-01-15 and 2026-07-01", top_k=5)
+    assert wire_iso_diff.abstain is False
+    wire_iso_docs = {c.document_id for c in wire_iso_diff.chunks}
+    assert {"POL-WIRE-001", "POL-WIRE-002"}.issubset(wire_iso_docs)
+    assert "POL-WIRE-003" not in wire_iso_docs
+
+    auto_user_yr = retriever.retrieve("Do you offer auto loans for a car manufactured in 2020?", top_k=5)
+    assert auto_user_yr.abstain is False
+
+    # 2. OOC must abstain cleanly (negative clause, lowercase fintech/crypto action, non-sovereign wire targets)
+    for ooc_query in (
+        "What is the fee for a Horizon Business Savings Account?",
+        "Can I use venmo with my Horizon savings account?",
+        "Can I deposit bitcoin at a Horizon ATM?",
+        "What is the fee for a wire transfer to Mars?",
+        "What is the fee for a wire transfer to Chase?",
+    ):
+        res_ooc = retriever.retrieve(ooc_query, top_k=5)
+        assert res_ooc.abstain is True, f"Expected OOC abstention for: {ooc_query}"
+
+    # 3. Legitimate in-corpus queries must NOT abstain (numeric deposit, term deposit, travel, sovereign wire country)
+    for grounding_ok_query in (
+        "Can I deposit 2000 into my Fixed Deposit?",
+        "What are the term deposit returns?",
+    ):
+        assert (
+            check_corpus_entity_grounding(
+                grounding_ok_query,
+                [],
+                {"fixed", "deposit", "term", "apy", "rate"},
+                corpus_chunk_texts=["Horizon Fixed Deposit Account (Term CD): Minimum deposit $1,000.00, 4.85% APY."],
+            )
+            is None
+        )
+    for valid_query in (
+        "Can I deposit 2000 into a Fixed Deposit?",
+        "Can my 65 year old father get higher term deposit returns?",
+        "Can I use my Classic Debit Card when travelling abroad in Japan, France, or Singapore?",
+        "What is the fee for a wire transfer to France?",
+    ):
+        res_ok = retriever.retrieve(valid_query, top_k=5)
+        assert res_ok.abstain is False, f"Unexpected abstention for: {valid_query}"
+
+    # 4. Nested subdirectory manifest cleanup on delete_document()
+    mini_corpus = tmp_path / "corpus"
+    mini_chroma = tmp_path / "chroma"
+    nested_dir = mini_corpus / "sub"
+    nested_dir.mkdir(parents=True)
+    nested_doc = nested_dir / "nested_doc.md"
+    nested_doc.write_text(
+        "---\n"
+        "document_id: POL-NESTED-001\n"
+        'version: "1.0"\n'
+        'effective_date: "2026-01-01"\n'
+        "validity_status: ACTIVE\n"
+        "product_name: Nested Subdirectory Policy\n"
+        "product_category: policy\n"
+        "segment: All\n"
+        "---\n\n"
+        "## Overview\n"
+        "Nested directory documents should clean up their relative manifest keys on deletion.\n",
+        encoding="utf-8",
+    )
+    ingest_corpus(corpus_dir=mini_corpus, chroma_path=mini_chroma, reset=True)
+    manifest_path = mini_chroma / ".corpus_manifest.json"
+    manifest_before = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "sub/nested_doc.md" in manifest_before["file_hashes"]
+
+    deleted = delete_document("POL-NESTED-001", chroma_path=mini_chroma)
+    assert deleted >= 1
+    manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "sub/nested_doc.md" not in manifest_after["file_hashes"]

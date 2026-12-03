@@ -55,7 +55,7 @@ _COMPOUND_HYPHEN_PREFIXES: frozenset[str] = frozenset(
 _SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".md", ".html", ".htm", ".txt", ".pdf"})
 _MANIFEST_FILENAME = ".corpus_manifest.json"
 _MAX_EMBEDDER_TOKENS = 240  # Strict safety margin below all-MiniLM-L6-v2's 256-token limit
-CHUNKER_VERSION = "v2.2"
+CHUNKER_VERSION = "v2.3"
 
 
 def get_sentence_transformer(model_name: str | None = None) -> "SentenceTransformer":
@@ -717,6 +717,7 @@ def _load_file_chunks(
     max_tokens: int = 200,
     overlap_tokens: int = 30,
     ingested_at: str | None = None,
+    relative_source: str | None = None,
 ) -> list[DocumentChunk]:
     suffix = file_path.suffix.lower()
     ts = ingested_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -757,6 +758,7 @@ def _load_file_chunks(
         chunk_meta: dict[str, Any] = {
             "document_id": doc_id,
             "source": meta["source"],
+            "source_path": relative_source or file_path.name,
             "version": version,
             "effective_date": meta["effective_date"],
             "expiry_date": meta.get("expiry_date", ""),
@@ -801,6 +803,7 @@ def load_and_chunk_corpus(
             max_tokens=max_tokens,
             overlap_tokens=overlap_tokens,
             ingested_at=ingested_at,
+            relative_source=file_path.relative_to(target_dir).as_posix(),
         ):
             if chunk.chunk_id in seen_chunk_ids:
                 raise ValueError(
@@ -907,11 +910,20 @@ def delete_document(
     )
     existing = collection.get(where={"document_id": document_id}, include=["metadatas"])
     ids = list(existing.get("ids") or [])
-    deleted_sources = {
-        str((m or {}).get("source", ""))
-        for m in (existing.get("metadatas") or [])
-        if (m or {}).get("source")
-    }
+    deleted_exact: set[str] = set()
+    legacy_basenames: set[str] = set()
+    for m in existing.get("metadatas") or []:
+        if not m:
+            continue
+        source_path = m.get("source_path")
+        source_name = m.get("source")
+        if source_path:
+            deleted_exact.add(str(source_path))
+        if source_name:
+            src_str = str(source_name)
+            deleted_exact.add(src_str)
+            if not source_path and "/" not in src_str:
+                legacy_basenames.add(src_str)
     if ids:
         collection.delete(ids=ids)
         manifest_path = target_chroma / _MANIFEST_FILENAME
@@ -922,8 +934,12 @@ def delete_document(
             except (OSError, json.JSONDecodeError):
                 manifest = {}
         file_hashes = dict(manifest.get("file_hashes") or {})
-        for src in deleted_sources:
+        for src in deleted_exact:
             file_hashes.pop(src, None)
+        for base in legacy_basenames:
+            suffix = f"/{base}"
+            for k in [key for key in file_hashes if key.endswith(suffix)]:
+                file_hashes.pop(k, None)
         manifest.update(
             {
                 "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),

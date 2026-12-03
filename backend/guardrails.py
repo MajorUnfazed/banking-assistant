@@ -109,14 +109,31 @@ _GUARANTEE_RE = re.compile(
     r"(?i)\b(guaranteed\s+(apr|interest\s+rate|approval|loan\s+approval)|100%\s+guaranteed\s+approval|we\s+guarantee\s+this\s+rate)\b"
 )
 _CIF_MENTION_RE = re.compile(r"\bCIF\d{5}\b", re.IGNORECASE)
+_THOUGHT_BLOCK_RE = re.compile(r"(?is)<(thought|think)\b[^>]*>.*?</\1>\s*")
+_UNCLOSED_THOUGHT_RE = re.compile(r"(?is)<(?:thought|think)\b[^>]*>.*\Z")
+_STRAY_THOUGHT_CLOSE_RE = re.compile(r"(?i)</(?:thought|think)>\s*")
+_SAFE_NON_CITATION_PREFIXES: tuple[str, ...] = (
+    "ACC-", "TXN-", "CRD-", "CIF", "ISO-", "SHA-", "PCI-", "UTF-",
+)
 _INLINE_CITATION_BRACKET_RE = re.compile(
     r"(?:\[([A-Za-z]{2,15}(?:-[A-Za-z0-9-]+|\s+[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+)*)\s*\|[^\]]+)\]"
     r"|\(([A-Za-z]{2,15}(?:-[A-Za-z0-9-]+|\s+[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+)*)\s*\|[^)]+)\))"
 )
 _SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Za-z]{2,15}(?:[-\s]+[A-Za-z0-9-]+)+)\s*\|(.+)$")
+_VERSIONED_SHORTHAND_CITATION_RE = re.compile(
+    r"(?:"
+    r"\[([A-Za-z]{2,15}(?:-[A-Za-z0-9]+)+)\s+v(\d+(?:\.\d+)*)\]"
+    r"|\(([A-Za-z]{2,15}(?:-[A-Za-z0-9]+)+)\s+v(\d+(?:\.\d+)*)\)"
+    r")",
+    re.IGNORECASE,
+)
 _BARE_CITATION_RE = re.compile(
-    r"(?:\[([A-Z]{2,15}(?:-[A-Z0-9]{1,})+|(?!(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)[A-Z]{2,15}(?:\s+[A-Z]{2,15})+(?:\s+[A-Z0-9-]{2,})+)\]"
-    r"|\(((?:POL|PROD|FAQ|DOC|FEE|POLICY|GUIDE|BROCHURE|FAKE|REF|SPEC|CIRC|NOTICE|ADDENDUM|SCHEDULE|REG)(?:(?:-[A-Z0-9]{1,})+|(?:\s+[A-Z]{2,15})*(?:\s+[A-Z0-9-]{2,})+))\))"
+    r"(?:"
+    r"\[([A-Z]{2,15}(?:-[A-Z0-9]{1,})+|(?!(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)[A-Z]{2,15}(?:\s+[A-Z]{2,15})+(?:\s+[A-Z0-9-]{2,})+)\]"
+    r"|\(((?:POL|PROD|FAQ|DOC|FEE|POLICY|GUIDE|BROCHURE|FAKE|REF|SPEC|CIRC|NOTICE|ADDENDUM|SCHEDULE|REG)(?:(?:-[A-Z0-9]{1,})+|(?:\s+[A-Z]{2,15})*(?:\s+[A-Z0-9-]{2,})+))\)"
+    r"|\[((?i:[a-z]{2,15}(?:-[a-z0-9]+)*-\d[a-z0-9-]*|(?:pol|prod|faq|fake)(?:-[a-z0-9]+){2,}|(?:pol|prod|faq|doc|fee|policy|guide|brochure|fake|ref|spec|circ|notice|addendum|schedule|reg)(?:\s+[a-z0-9-]+)*\s+\d[a-z0-9-]*))\]"
+    r"|\(((?i:(?:pol|prod|faq|doc|fee|policy|guide|brochure|fake|ref|spec|circ|notice|addendum|schedule|reg)(?:-[a-z0-9]+)*-\d[a-z0-9-]*|(?:pol|prod|faq|fake)(?:(?:-[a-z0-9]+){2,}|(?:\s+[a-z0-9-]+)*\s+\d[a-z0-9-]*)))\)"
+    r")"
 )
 _CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
@@ -127,6 +144,8 @@ _CLAIM_AMOUNT_RE = re.compile(
     r"|(?<![\w.])(\d[\d,]*(?:\.\d+)?)([kKmM])?\s+(?:USD|AED|EUR|GBP|CHF|CAD|AUD|SGD|JPY|INR)\b)"
 )
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)%")
+_CLAIM_TIME_RE = re.compile(r"(?<![:\d])\b(0?[1-9]|1[0-2]):([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
+_ISO_TIMESTAMP_TIME_RE = re.compile(r"T([01]\d|2[0-3]):([0-5]\d)(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})\b")
 _DELTA_PHRASE_RE = re.compile(
     r"(?i)\b(increas(?:e|ed|ing)|decreas(?:e|ed|ing)|differ(?:ence|s)|higher|lower|more\s+than|less\s+than|rose|dropped|reduced|change(?:d)?\s+by|by\s+\$|by\s+\d)\b"
 )
@@ -412,6 +431,16 @@ def detect_voluntary_abstention(
     return False
 
 
+def strip_model_thoughts(text: str) -> str:
+    """Strip internal reasoning tags (`<thought>...</thought>`, `<think>...</think>`, or truncated/stray tags)."""
+    if not text:
+        return ""
+    cleaned = _THOUGHT_BLOCK_RE.sub("", text)
+    cleaned = _UNCLOSED_THOUGHT_RE.sub("", cleaned)
+    cleaned = _STRAY_THOUGHT_CLOSE_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def _normalize_numeric_token(raw: str, *, kind: Literal["$", "%"], multiplier: float = 1.0) -> str:
     cleaned = raw.replace(",", "").strip()
     try:
@@ -433,7 +462,41 @@ def _extract_numeric_claims(text: str) -> set[str]:
             claims.add(_normalize_numeric_token(num, kind="$", multiplier=mult))
     for m in _CLAIM_PERCENT_RE.finditer(text):
         claims.add(_normalize_numeric_token(m.group(1), kind="%"))
+    for m in _CLAIM_TIME_RE.finditer(text):
+        hour = int(m.group(1))
+        minute = m.group(2)
+        ampm = "am" if m.group(3).lower().startswith("a") else "pm"
+        claims.add(f"@{hour}:{minute}{ampm}")
     return claims
+
+
+def _verify_numeric_claims(cleaned_text: str, evidence_texts: list[str]) -> list[str]:
+    """Cross-check `$`, `%`, and 12-hour time claims in `cleaned_text` against `evidence_texts`."""
+    if not evidence_texts:
+        return []
+    evidence_blob = "\n".join(evidence_texts)
+    evidence_claims = _extract_numeric_claims(evidence_blob)
+    for m_val in _JSON_MONEY_VALUE_RE.findall(evidence_blob):
+        evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
+    for tm in _ISO_TIMESTAMP_TIME_RE.finditer(evidence_blob):
+        hh = int(tm.group(1))
+        mm = tm.group(2)
+        ampm = "am" if hh < 12 else "pm"
+        h12 = hh % 12 or 12
+        evidence_claims.add(f"@{h12}:{mm}{ampm}")
+    if '"rate"' in evidence_blob:
+        evidence_claims.add("$1")
+    if _ZERO_FEE_TEXT_RE.search(evidence_blob):
+        evidence_claims.add("$0")
+    if _ZERO_PCT_TEXT_RE.search(evidence_blob):
+        evidence_claims.add("%0")
+
+    allowed_claims = set(evidence_claims)
+    if _DELTA_PHRASE_RE.search(cleaned_text):
+        allowed_claims |= _compute_pairwise_deltas(evidence_claims)
+
+    answer_claims = _extract_numeric_claims(cleaned_text)
+    return [claim for claim in sorted(answer_claims) if claim not in allowed_claims]
 
 
 def _compute_pairwise_deltas(evidence_claims: set[str]) -> set[str]:
@@ -582,11 +645,27 @@ def verify_citations(
             return "[" + " ; ".join(kept) + "] [UNVERIFIED_CITATION_REMOVED]"
         return match.group(0)
 
+    def _check_versioned_shorthand(match: re.Match[str]) -> str:
+        nonlocal metadata_mismatch
+        cited_id = (match.group(1) or match.group(3) or "").upper()
+        cited_ver = (match.group(2) or match.group(4) or "").strip()
+        if cited_id == "UNVERIFIED_CITATION_REMOVED" or cited_id.startswith(_SAFE_NON_CITATION_PREFIXES):
+            return match.group(0)
+        entries = allowed_by_doc.get(cited_id)
+        if not entries:
+            if cited_id not in hallucinated:
+                hallucinated.append(cited_id)
+            return "[UNVERIFIED_CITATION_REMOVED]"
+        if not any(str(e.get("version", "")).strip() == cited_ver for e in entries):
+            metadata_mismatch = True
+            if cited_id not in hallucinated:
+                hallucinated.append(cited_id)
+            return "[UNVERIFIED_CITATION_REMOVED]"
+        return match.group(0)
+
     def _check_bare(match: re.Match[str]) -> str:
-        cited_id = (match.group(1) or match.group(2) or "").upper()
-        if cited_id == "UNVERIFIED_CITATION_REMOVED" or cited_id.startswith(
-            ("ACC-", "TXN-", "CRD-", "CIF", "ISO-", "SHA-", "PCI-", "UTF-")
-        ):
+        cited_id = (match.group(1) or match.group(2) or match.group(3) or match.group(4) or "").upper()
+        if cited_id == "UNVERIFIED_CITATION_REMOVED" or cited_id.startswith(_SAFE_NON_CITATION_PREFIXES):
             return match.group(0)
         if cited_id in allowed_by_doc:
             return match.group(0)
@@ -595,6 +674,7 @@ def verify_citations(
         return "[UNVERIFIED_CITATION_REMOVED]"
 
     cleaned_text = _INLINE_CITATION_BRACKET_RE.sub(_check_bracket, answer_text)
+    cleaned_text = _VERSIONED_SHORTHAND_CITATION_RE.sub(_check_versioned_shorthand, cleaned_text)
     cleaned_text = _BARE_CITATION_RE.sub(_check_bare, cleaned_text)
     if hallucinated:
         flags.append("HALLUCINATED_CITATION_STRIPPED")
@@ -626,7 +706,7 @@ def verify_citations(
             if doc_id in cleaned_text.upper():
                 verified.append(doc_id)
 
-    # Unit-safe numeric claim grounding check against retrieved chunks and MCP tool outputs
+    # Unit-safe numeric & time claim grounding check against retrieved chunks and MCP tool outputs
     evidence_texts: list[str] = []
     for item in retrieved_citations:
         for field in ("text", "snippet"):
@@ -636,29 +716,9 @@ def verify_citations(
     if tool_output_texts:
         evidence_texts.extend(tool_output_texts)
 
-    unverified_claims: list[str] = []
-    if evidence_texts:
-        evidence_blob = "\n".join(evidence_texts)
-        evidence_claims = _extract_numeric_claims(evidence_blob)
-        for m_val in _JSON_MONEY_VALUE_RE.findall(evidence_blob):
-            evidence_claims.add(_normalize_numeric_token(m_val.lstrip("-"), kind="$"))
-        if '"rate"' in evidence_blob:
-            evidence_claims.add("$1")
-        if _ZERO_FEE_TEXT_RE.search(evidence_blob):
-            evidence_claims.add("$0")
-        if _ZERO_PCT_TEXT_RE.search(evidence_blob):
-            evidence_claims.add("%0")
-
-        allowed_claims = set(evidence_claims)
-        if _DELTA_PHRASE_RE.search(cleaned_text):
-            allowed_claims |= _compute_pairwise_deltas(evidence_claims)
-
-        answer_claims = _extract_numeric_claims(cleaned_text)
-        for claim in sorted(answer_claims):
-            if claim not in allowed_claims:
-                unverified_claims.append(claim)
-        if unverified_claims:
-            flags.append("UNVERIFIED_NUMERIC_CLAIM")
+    unverified_claims = _verify_numeric_claims(cleaned_text, evidence_texts)
+    if unverified_claims:
+        flags.append("UNVERIFIED_NUMERIC_CLAIM")
 
     citations_repaired = False
     has_full_inline = bool(_INLINE_CITATION_BRACKET_RE.search(cleaned_text))
@@ -693,6 +753,15 @@ def verify_output(
     flags: list[str] = []
     output = text
     modified = False
+
+    if (
+        _THOUGHT_BLOCK_RE.search(output)
+        or _UNCLOSED_THOUGHT_RE.search(output)
+        or _STRAY_THOUGHT_CLOSE_RE.search(output)
+    ):
+        output = strip_model_thoughts(output)
+        flags.append("MODEL_THOUGHTS_STRIPPED")
+        modified = True
 
     if _STACK_TRACE_RE.search(output):
         flags.append("INTERNAL_ERROR_REDACTED")

@@ -755,3 +755,54 @@ async def test_round6_post_rag_grounded_revision_and_partial_composite_and_worke
         assert "5,420.75" in part_res.answer
     finally:
         await mcp_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_round7_orchestrator_strips_fallback_thought_tags_before_citation_verification() -> None:
+    """Leaked <thought> tags containing fake amounts/citations are stripped BEFORE verify_citations()."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+        step1 = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "call_rag",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "outgoing domestic wire transfer fee for retail customers"}),
+                )
+            ]
+        )
+        step2 = _make_completion(
+            content=(
+                "<thought>Fake $999.00 [POL-FAKE-999]</thought>"
+                "The outgoing domestic wire transfer fee for Retail customers is $20.00 "
+                "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]."
+            )
+        )
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = AsyncMock(side_effect=[step1, step2])
+
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client),
+        ):
+            res = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the outgoing domestic wire transfer fee for Retail customers?",
+                history=[],
+                correlation_id="corr-r7-thought-strip",
+            )
+
+        assert "<thought>" not in res.answer
+        assert "POL-FAKE-999" not in res.answer
+        assert "MODEL_THOUGHTS_STRIPPED" in res.guardrail_flags
+        assert "UNVERIFIED_NUMERIC_CLAIM" not in res.guardrail_flags
+        assert res.citation_verified is True
+        assert "$20.00" in res.answer
+    finally:
+        await mcp_mgr.close()
