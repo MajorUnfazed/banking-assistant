@@ -1168,3 +1168,46 @@ def test_d6_missing_lifecycle_metadata_rejected_not_fabricated(tmp_path: Path) -
     with pytest.raises(ValueError):
         ingest_corpus(corpus_dir=undated_dir, chroma_path=tmp_path / "chroma_undated", reset=True)
 
+
+def test_d4_mixed_precision_date_comparison_uses_max_normalized_endpoint() -> None:
+    """D4: Mixed-precision comparison dates (ISO + Month-Year + Year) must normalize all endpoints before max()."""
+    from datetime import date
+
+    from rag.temporal import extract_temporal_intent, extract_version_diff_upper_date
+
+    query = "How did wire fees change from 2024-02-12 to August 2026?"
+    assert extract_version_diff_upper_date(query) == date(2026, 8, 31)
+    assert extract_temporal_intent(query) == (None, True)
+    assert (
+        extract_version_diff_upper_date("Compare wire fees between July 1, 2024 and 2026")
+        == date(2026, 12, 31)
+    )
+
+    retriever = BankingRAGRetriever()
+    res = retriever.retrieve(query, top_k=6)
+    doc_ids = {c.document_id for c in res.chunks}
+    assert "POL-WIRE-001" in doc_ids
+    assert "POL-WIRE-002" in doc_ids
+    assert "POL-WIRE-003" not in doc_ids
+
+
+def test_d5_ingest_rejects_uncitable_non_numeric_version_like_draft(tmp_path: Path) -> None:
+    """D5: Ingest must reject non-canonical version strings (e.g. 'draft', 'v1.0') that cannot verify in citations."""
+    from shared.security import CANONICAL_DOC_VERSION_RE
+
+    assert CANONICAL_DOC_VERSION_RE.fullmatch("1.0")
+    assert CANONICAL_DOC_VERSION_RE.fullmatch("2.1.0")
+    assert not CANONICAL_DOC_VERSION_RE.fullmatch("draft")
+    assert not CANONICAL_DOC_VERSION_RE.fullmatch("v1.0")
+
+    for idx, bad_ver in enumerate(("draft", "v1.0")):
+        bad_dir = tmp_path / f"bad_ver_corpus_{idx}"
+        bad_dir.mkdir()
+        (bad_dir / "bad_ver.md").write_text(
+            f"---\ndocument_id: POL-BAD-VER\nversion: {bad_ver}\neffective_date: 2026-07-01\n"
+            "validity_status: ACTIVE\nproduct_name: Test Policy\n---\n## Section\nBody text.\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="version"):
+            ingest_corpus(corpus_dir=bad_dir, chroma_path=tmp_path / f"chroma_bad_{idx}", reset=True)
+

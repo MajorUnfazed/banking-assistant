@@ -103,6 +103,26 @@ CREATE TABLE revocation_meta (
 
 INSERT INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', '0');
 
+CREATE TRIGGER trg_revocation_meta_monotonic_update
+BEFORE UPDATE ON revocation_meta
+WHEN OLD.meta_key = 'min_valid_iat'
+     AND (
+         NEW.meta_key != 'min_valid_iat'
+         OR trim(NEW.meta_value) = ''
+         OR GLOB('*[^0-9]*', trim(NEW.meta_value))
+         OR CAST(NEW.meta_value AS INTEGER) < CAST(OLD.meta_value AS INTEGER)
+     )
+BEGIN
+    SELECT RAISE(ABORT, 'min_valid_iat cannot decrease');
+END;
+
+CREATE TRIGGER trg_revocation_meta_no_delete
+BEFORE DELETE ON revocation_meta
+WHEN OLD.meta_key = 'min_valid_iat'
+BEGIN
+    SELECT RAISE(ABORT, 'min_valid_iat cannot be deleted');
+END;
+
 CREATE INDEX idx_accounts_cif ON accounts(cif_number);
 CREATE INDEX idx_cards_cif ON cards(cif_number);
 CREATE INDEX idx_transactions_cif_created ON transactions(cif_number, created_at DESC);

@@ -233,6 +233,9 @@ LIVE_LLM_BENCHMARK: list[dict[str, Any]] = [
         "expected_convert_amount": "1820.00",
         "expected_convert_from_currency": "USD",
         "expected_convert_to_currency": "EUR",
+        "expected_account_id": "ACC-A2",
+        "expected_account_currency": "USD",
+        "expected_convert_output_amount": "1674.40",
     },
     {
         "id": "L15",
@@ -605,6 +608,7 @@ def _evaluate_live_case(
     case: dict[str, Any],
     resp: Any,
     fx_calls: list[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    account_calls: list[tuple[str, dict[str, Any], dict[str, Any] | None]] | None = None,
 ) -> tuple[bool, bool, bool | None, bool]:
     """Evaluate one Live-LLM turn returning `(case_pass, tools_ok, cit_pass_or_none, abstain_ok)`."""
     expected_tools = case["expected_tools"]
@@ -640,7 +644,10 @@ def _evaluate_live_case(
     expected_convert_amt = case.get("expected_convert_amount")
     expected_convert_from = str(case.get("expected_convert_from_currency") or "").strip().upper()
     expected_convert_to = str(case.get("expected_convert_to_currency") or "").strip().upper()
-    if tools_ok and (expected_convert_amt or expected_convert_from or expected_convert_to):
+    expected_convert_out = case.get("expected_convert_output_amount")
+    expected_acct_id = str(case.get("expected_account_id") or "").strip().upper()
+    expected_acct_ccy = str(case.get("expected_account_currency") or expected_convert_from or "").strip().upper()
+    if tools_ok and (expected_convert_amt or expected_convert_from or expected_convert_to or expected_acct_id):
         def _same_decimal(a: Any, b: Any) -> bool:
             try:
                 return Decimal(str(a).replace(",", "").strip()) == Decimal(str(b).replace(",", "").strip())
@@ -649,6 +656,8 @@ def _evaluate_live_case(
 
         def _fx_call_matches(tname: str, args: dict[str, Any], data: dict[str, Any] | None) -> bool:
             if tname != "convert_currency" or data is None:
+                return False
+            if bool(data.get("is_stale")):
                 return False
             if expected_convert_amt and not (
                 _same_decimal(data.get("original_amount", ""), expected_convert_amt)
@@ -665,7 +674,30 @@ def _evaluate_live_case(
                 and str(args.get("to_currency", "")).strip().upper() == expected_convert_to
             ):
                 return False
+            if expected_convert_out and not _same_decimal(data.get("converted_amount", ""), expected_convert_out):
+                return False
             return True
+
+        def _account_call_matches(tname: str, args: dict[str, Any], data: dict[str, Any] | None) -> bool:
+            if tname != "get_account_balance" or not isinstance(data, dict):
+                return False
+            arg_acct = str(args.get("account_id") or "").strip().upper()
+            if expected_acct_id and arg_acct and arg_acct != expected_acct_id:
+                return False
+            accts = data.get("accounts")
+            if not isinstance(accts, list):
+                return False
+            for acct in accts:
+                if not isinstance(acct, dict):
+                    continue
+                if expected_acct_id and str(acct.get("account_id", "")).strip().upper() != expected_acct_id:
+                    continue
+                if expected_acct_ccy and str(acct.get("currency", "")).strip().upper() != expected_acct_ccy:
+                    continue
+                if expected_convert_amt and not _same_decimal(acct.get("balance", ""), expected_convert_amt):
+                    continue
+                return True
+            return False
 
         def _event_summary_matches(summary: str) -> bool:
             m = re.search(
@@ -689,16 +721,17 @@ def _evaluate_live_case(
             for ev in resp.tool_events
             if ev["tool_name"] == "convert_currency" and ev["status"] in allowed_fx_statuses
         ]
-        has_trace_fx = any(tname == "convert_currency" for tname, _args, _data in fx_calls)
         summary_traces = [str(ev.get("summary", "")) for ev in convert_events if "->" in str(ev.get("summary", ""))]
 
-        trace_ok = (
-            any(_fx_call_matches(tname, args, data) for tname, args, data in fx_calls)
-            if has_trace_fx
-            else bool(summary_traces)
+        fx_trace_ok = any(_fx_call_matches(tname, args, data) for tname, args, data in fx_calls)
+        acct_calls = account_calls or []
+        acct_trace_ok = (
+            any(_account_call_matches(tname, args, data) for tname, args, data in acct_calls)
+            if expected_acct_id
+            else True
         )
-        summary_ok = any(_event_summary_matches(s) for s in summary_traces) if summary_traces else has_trace_fx
-        tools_ok = bool(convert_events) and trace_ok and summary_ok
+        summary_ok = all(_event_summary_matches(s) for s in summary_traces) if summary_traces else True
+        tools_ok = bool(convert_events) and fx_trace_ok and acct_trace_ok and summary_ok
 
     ans_lower = resp.answer.lower()
     ans_nodash = ans_lower.replace(",", "")
@@ -757,14 +790,35 @@ async def _run_live_llm_benchmark(
     """Run the 15-case stratified Live-LLM RAG, temporal, abstention, and MCP tool-chaining benchmark."""
     live_orch = BankingOrchestrator(retriever=retriever, mcp_client=mcp_mgr, force_deterministic=False)
     fx_trace_log: dict[str, list[tuple[str, dict[str, Any], dict[str, Any] | None]]] = {}
+    account_trace_log: dict[str, list[tuple[str, dict[str, Any], dict[str, Any] | None]]] = {}
     orig_call_fx = mcp_mgr.call_fx_tool
+    orig_call_account = mcp_mgr.call_account_tool
 
     async def _recording_call_fx(name: str, arguments: dict[str, Any], trace_id: str) -> Any:
         res = await orig_call_fx(name, arguments, trace_id)
-        fx_trace_log.setdefault(trace_id, []).append((name, dict(arguments), res.data))
+        fx_trace_log.setdefault(trace_id, []).append((name, dict(arguments), res.data if res.ok else None))
+        return res
+
+    async def _recording_call_account(
+        name: str,
+        arguments: dict[str, Any],
+        cif_number: str,
+        trace_id: str,
+        *,
+        session_token: str | None = None,
+    ) -> Any:
+        res = await orig_call_account(
+            name,
+            arguments,
+            cif_number,
+            trace_id,
+            session_token=session_token,
+        )
+        account_trace_log.setdefault(trace_id, []).append((name, dict(arguments), res.data if res.ok else None))
         return res
 
     mcp_mgr.call_fx_tool = _recording_call_fx  # type: ignore[method-assign]
+    mcp_mgr.call_account_tool = _recording_call_account  # type: ignore[method-assign]
     try:
         live_cases_out: list[dict[str, Any]] = []
         live_latencies: list[float] = []
@@ -795,7 +849,7 @@ async def _run_live_llm_benchmark(
             first_attempt_latencies.append(first_ms)
 
             first_pass, _, _, _ = _evaluate_live_case(
-                case, first_resp, fx_trace_log.get(cid_first, [])
+                case, first_resp, fx_trace_log.get(cid_first, []), account_trace_log.get(cid_first, [])
             )
             if first_pass:
                 first_attempt_passed += 1
@@ -820,7 +874,7 @@ async def _run_live_llm_benchmark(
             live_latencies.append(total_ms)
 
             case_pass, tools_ok, cit_pass, abstain_ok = _evaluate_live_case(
-                case, resp, fx_trace_log.get(active_cid, [])
+                case, resp, fx_trace_log.get(active_cid, []), account_trace_log.get(active_cid, [])
             )
             if tools_ok:
                 live_tool_ok += 1
@@ -889,6 +943,7 @@ async def _run_live_llm_benchmark(
         }
     finally:
         mcp_mgr.call_fx_tool = orig_call_fx  # type: ignore[method-assign]
+        mcp_mgr.call_account_tool = orig_call_account  # type: ignore[method-assign]
         await live_orch.aclose()
 
 

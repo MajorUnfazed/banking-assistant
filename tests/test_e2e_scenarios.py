@@ -903,6 +903,17 @@ def test_d8_l14_eval_scorer_rejects_wrong_fx_currency_trace() -> None:
             {"tool_name": "search_banking_knowledge", "status": "ok", "summary": "Succeeded (rag)"},
         ],
     )
+    good_acct_calls = [
+        (
+            "get_account_balance",
+            {"account_id": "ACC-A2"},
+            {
+                "accounts": [
+                    {"account_id": "ACC-A2", "currency": "USD", "balance": "1820.00", "status": "ACTIVE"}
+                ]
+            },
+        )
+    ]
     good_fx_calls = [
         (
             "convert_currency",
@@ -915,7 +926,7 @@ def test_d8_l14_eval_scorer_rejects_wrong_fx_currency_trace() -> None:
             },
         )
     ]
-    good_pass, good_tools_ok, _, _ = _evaluate_live_case(l14, good_resp, good_fx_calls)
+    good_pass, good_tools_ok, _, _ = _evaluate_live_case(l14, good_resp, good_fx_calls, good_acct_calls)
     assert good_pass is True
     assert good_tools_ok is True
 
@@ -950,3 +961,129 @@ async def test_d9_demo_audit_excerpt_filters_to_run_correlation_ids_and_labels_f
     assert "4.1 Offline / Synthetic FX Conversion" in transcript
     assert foreign_cid not in transcript
     assert "cid=" in transcript
+
+
+def test_d6_l14_eval_scorer_rejects_empty_raw_fx_trace_even_with_matching_summary() -> None:
+    """D6: L14 scorer must require correlated non-empty raw account_calls and fx_calls instead of trusting summary prose."""
+    from types import SimpleNamespace
+
+    from eval.run_eval import LIVE_LLM_BENCHMARK, _evaluate_live_case
+
+    l14 = next(c for c in LIVE_LLM_BENCHMARK if c["id"] == "L14")
+    c_pol = "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]"
+    good_resp = SimpleNamespace(
+        answer=(
+            "Your checking balance is $1,820.00 (1,674.40 EUR). "
+            f"The retail international wire fee is $40.00 {c_pol}."
+        ),
+        abstained=False,
+        citation_verified=True,
+        llm_provider="primary:gemini-3.5-flash-lite",
+        tool_events=[
+            {"tool_name": "get_account_balance", "status": "ok", "summary": "Succeeded (account MCP)"},
+            {"tool_name": "convert_currency", "status": "ok", "summary": "Converted USD 1820.00 -> EUR 1674.40"},
+            {"tool_name": "search_banking_knowledge", "status": "ok", "summary": "Succeeded (rag)"},
+        ],
+    )
+    good_acct_calls = [
+        (
+            "get_account_balance",
+            {"account_id": "ACC-A2"},
+            {
+                "accounts": [
+                    {"account_id": "ACC-A2", "currency": "USD", "balance": "1820.00", "status": "ACTIVE"}
+                ]
+            },
+        )
+    ]
+    good_fx_calls = [
+        (
+            "convert_currency",
+            {"amount": "1820.00", "from_currency": "USD", "to_currency": "EUR"},
+            {
+                "original_amount": "1820.00",
+                "from_currency": "USD",
+                "to_currency": "EUR",
+                "converted_amount": "1674.40",
+                "is_stale": False,
+            },
+        )
+    ]
+
+    # Empty fx_calls MUST fail even when tool_events summary contains USD 1820.00 -> EUR 1674.40
+    no_fx_pass, no_fx_tools, _, _ = _evaluate_live_case(l14, good_resp, [], good_acct_calls)
+    assert no_fx_pass is False
+    assert no_fx_tools is False
+
+    # Missing raw account_calls MUST fail too
+    no_acct_pass, no_acct_tools, _, _ = _evaluate_live_case(l14, good_resp, good_fx_calls, [])
+    assert no_acct_pass is False
+    assert no_acct_tools is False
+
+    # Full correlated account + FX trace passes cleanly
+    ok_pass, ok_tools, _, _ = _evaluate_live_case(l14, good_resp, good_fx_calls, good_acct_calls)
+    assert ok_pass is True
+    assert ok_tools is True
+
+
+def test_d7_demo_live_fx_heading_never_trusts_prose_without_structured_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D7: is_fx_turn_live() must require structured audit or tool provenance and reject prose-only claims."""
+    import json
+
+    from scripts import demo_midpoint
+
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    missing_log = tmp_path / "nonexistent_mcp_audit.jsonl"
+
+    assert (
+        demo_midpoint.is_fx_turn_live(
+            "corr-fake",
+            "500 USD equals 76,200 JPY (European Central Bank via Frankfurter API (Live)).",
+            mcp_log_path=missing_log,
+        )
+        is False
+    )
+    heading_unverified = demo_midpoint.format_turn_4_1_fx_heading(False)
+    assert "Live FX Conversion" not in heading_unverified
+    assert "Unverified Provenance" in heading_unverified
+
+    # Structured mcp_audit.jsonl evidence for that correlation ID proves live provenance
+    audit_log = tmp_path / "real_mcp_audit.jsonl"
+    audit_log.write_text(
+        json.dumps(
+            {
+                "trace_id": "corr-real-fx",
+                "tool_name": "convert_currency",
+                "status": "ok",
+                "metadata": {"source": "European Central Bank via Frankfurter API (Live)"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert demo_midpoint.is_fx_turn_live("corr-real-fx", "", mcp_log_path=audit_log) is True
+    assert (
+        demo_midpoint.format_turn_4_1_fx_heading(True)
+        == "4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)"
+    )
+    # Structured non-stale live ToolExecutionEvent also counts when passed explicitly
+    assert (
+        demo_midpoint.is_fx_turn_live(
+            "corr-tool-ev",
+            "",
+            mcp_log_path=missing_log,
+            tool_events=[
+                {
+                    "tool_name": "convert_currency",
+                    "server": "fx",
+                    "status": "ok",
+                    "source": "European Central Bank via Frankfurter API (Live)",
+                    "is_stale": False,
+                }
+            ],
+        )
+        is True
+    )

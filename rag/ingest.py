@@ -22,7 +22,7 @@ from pypdf import PdfReader
 
 from rag.temporal import ALLOWED_VALIDITY_STATUSES, parse_iso_date
 from shared.config import settings
-from shared.security import get_logger
+from shared.security import CANONICAL_DOC_VERSION_RE, get_logger
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -816,8 +816,12 @@ def _validate_document_metadata(meta: dict[str, Any], source_name: str) -> None:
         raise ValueError(f"Missing required document_id in '{source_name}'.")
 
     version = str(meta.get("version", "") or "").strip()
-    if not version:
-        raise ValueError(f"Missing required version in '{source_name}'.")
+    if not version or not CANONICAL_DOC_VERSION_RE.fullmatch(version):
+        raise ValueError(
+            f"Invalid or missing canonical version '{meta.get('version')}' in '{source_name}'; "
+            "expected numeric dot-version (e.g. '1.0', '2.0', '2.1.0')."
+        )
+    meta["version"] = version
 
     status = str(meta.get("validity_status", "") or "").strip().upper()
     if status not in ALLOWED_VALIDITY_STATUSES:

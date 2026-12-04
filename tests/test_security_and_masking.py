@@ -810,4 +810,86 @@ def test_d3_protected_json_fields_mask_compact_phone_numbers(tmp_path: Path) -> 
     assert '"account_id": "ACC-A1"' in raw_audit
 
 
+def test_d3_missing_min_valid_iat_row_on_existing_db_advances_cutoff_monotonically(tmp_path: Path) -> None:
+    """D3: Dropping min_valid_iat or revocation_meta on an existing DB must advance floor monotonically and enforce SQL triggers."""
+    import time
+
+    from data.seed_db import seed
+
+    db_file = tmp_path / "r12_d3_monotonic.db"
+    seed(db_path=db_file)
+
+    pre_tok = create_cif_token("CIF10001")
+    pre_iat = int(jwt.decode(pre_tok, options={"verify_signature": False})["iat"])
+    assert verify_cif_token(pre_tok, db_path=db_file) == "CIF10001"
+
+    # Case 1: Only min_valid_iat row deleted while revoked_tokens & customers stay intact
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("DROP TRIGGER IF EXISTS trg_revocation_meta_no_delete")
+        conn.execute("DELETE FROM revocation_meta WHERE meta_key = 'min_valid_iat'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    ensure_db_schema_migrated(db_file)
+    clear_revoked_tokens_cache()
+
+    conn_check = sqlite3.connect(db_file)
+    try:
+        row = conn_check.execute(
+            "SELECT meta_value FROM revocation_meta WHERE meta_key = 'min_valid_iat'"
+        ).fetchone()
+        assert row is not None and int(row[0]) > pre_iat
+        # Triggers must reject direct downgrade or deletion of min_valid_iat
+        with pytest.raises(sqlite3.IntegrityError):
+            conn_check.execute("UPDATE revocation_meta SET meta_value = '0' WHERE meta_key = 'min_valid_iat'")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn_check.execute("DELETE FROM revocation_meta WHERE meta_key = 'min_valid_iat'")
+    finally:
+        conn_check.close()
+
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_cif_token(pre_tok, db_path=db_file)
+    post_tok = create_cif_token("CIF10001")
+    assert verify_cif_token(post_tok, db_path=db_file) == "CIF10001"
+
+    # Case 2: Entire revocation_meta table dropped on existing DB must also advance floor (never write '0')
+    pre_tok_2 = create_cif_token("CIF10001")
+    conn2 = sqlite3.connect(db_file)
+    try:
+        conn2.execute("DROP TABLE revocation_meta")
+        conn2.commit()
+    finally:
+        conn2.close()
+
+    ensure_db_schema_migrated(db_file)
+    clear_revoked_tokens_cache()
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_cif_token(pre_tok_2, db_path=db_file)
+
+    # Case 3: Existing valid future cutoff ahead of current clock must remain monotonic when revoked_tokens recovers
+    future_cutoff = int(time.time()) + 3600
+    conn3 = sqlite3.connect(db_file)
+    try:
+        conn3.execute(
+            "UPDATE revocation_meta SET meta_value = ? WHERE meta_key = 'min_valid_iat'",
+            (str(future_cutoff),),
+        )
+        conn3.execute("DROP TABLE revoked_tokens")
+        conn3.commit()
+    finally:
+        conn3.close()
+
+    ensure_db_schema_migrated(db_file)
+    conn4 = sqlite3.connect(db_file)
+    try:
+        kept_row = conn4.execute(
+            "SELECT meta_value FROM revocation_meta WHERE meta_key = 'min_valid_iat'"
+        ).fetchone()
+        assert kept_row is not None and int(kept_row[0]) == future_cutoff
+    finally:
+        conn4.close()
+
+
 

@@ -1424,4 +1424,101 @@ async def test_d2_orchestrator_fails_closed_on_polarity_contradiction_and_ungrou
         await mcp_mgr.close()
 
 
+@pytest.mark.asyncio
+async def test_d1_unrelated_mcp_tool_cannot_bypass_ooc_policy_abstention() -> None:
+    """D1: Unrelated MCP helper calls must never clear OOC policy abstention, and composite queries cannot emit unverified prose."""
+    mcp_mgr = MCPClientManager()
+    await mcp_mgr.start()
+    try:
+        orch = BankingOrchestrator(
+            retriever=BankingRAGRetriever(),
+            mcp_client=mcp_mgr,
+            force_deterministic=False,
+        )
+
+        # Case A: Policy-only OOC query where mocked LLM calls unrelated list_supported_currencies
+        step_curr = _make_completion(
+            tool_calls=[_make_tool_call("tc_curr", "list_supported_currencies", "{}")]
+        )
+        step_rag_ooc = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "tc_rag_ooc",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "credit card APR"}),
+                )
+            ]
+        )
+        step_hallucinate = _make_completion(
+            content="The student credit card supports contactless purchases and carries a 19.99% APR."
+        )
+        fake_client_a = MagicMock()
+        fake_client_a.chat.completions.create = AsyncMock(
+            side_effect=[step_curr, step_rag_ooc, step_hallucinate]
+        )
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_a),
+        ):
+            res_a = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is the APR on a student credit card?",
+                history=[],
+                correlation_id="corr-r12-d1-a",
+                session_token=create_cif_token("CIF10001"),
+            )
+
+        assert res_a.abstained is True
+        assert res_a.citation_verified is True
+        assert res_a.citations == []
+        assert "contactless purchases" not in res_a.answer.lower()
+        assert "19.99%" not in res_a.answer
+        assert "abstaining" in res_a.answer.lower() or "sufficient verified evidence" in res_a.answer.lower()
+
+        # Case B: Genuine composite request ("balance + student credit cards") keeps verified balance + abstains cleanly on OOC policy
+        step_bal = _make_completion(
+            tool_calls=[_make_tool_call("tc_bal", "get_account_balance", "{}")]
+        )
+        step_rag_b = _make_completion(
+            tool_calls=[
+                _make_tool_call(
+                    "tc_rag_b",
+                    "search_banking_knowledge",
+                    json.dumps({"query": "credit card"}),
+                )
+            ]
+        )
+        step_unverified_b = _make_completion(
+            content=(
+                "Your savings balance in ACC-A1 is $5,420.75, and Horizon Sandbox Bank offers "
+                "student credit cards with contactless rewards and no annual fee."
+            )
+        )
+        fake_client_b = MagicMock()
+        fake_client_b.chat.completions.create = AsyncMock(
+            side_effect=[step_bal, step_rag_b, step_unverified_b]
+        )
+        with (
+            patch("backend.orchestrator._has_real_llm_key", return_value=True),
+            patch("backend.orchestrator.AsyncOpenAI", return_value=fake_client_b),
+        ):
+            res_b = await orch.handle_turn(
+                cif_number="CIF10001",
+                user_message="What is my balance and do you offer student credit cards?",
+                history=[],
+                correlation_id="corr-r12-d1-b",
+                session_token=create_cif_token("CIF10001"),
+            )
+
+        assert res_b.abstained is True
+        assert "PARTIAL_OOC_POLICY_ABSTENTION" in res_b.guardrail_flags
+        assert "ACC-A1" in res_b.answer
+        assert "5420.75" in res_b.answer
+        assert "contactless rewards" not in res_b.answer.lower()
+        assert "no annual fee" not in res_b.answer.lower()
+        assert "abstaining" in res_b.answer.lower() or "sufficient verified evidence" in res_b.answer.lower()
+    finally:
+        await mcp_mgr.close()
+
+
 

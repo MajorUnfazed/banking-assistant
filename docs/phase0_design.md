@@ -1,7 +1,7 @@
 # Architecture, Technical Design & Contracts — Phases 1 & 2
 
 **Project:** Horizon Sandbox Bank — Intelligent Conversational Banking Assistant  
-**Updated:** 2026-12-04 (Synchronized with Round 11 final polish `D1`–`D9` implementation)
+**Updated:** 2026-12-04 (Synchronized with Round 12 hardening `D1`–`D8` implementation)
 
 ---
 
@@ -10,18 +10,18 @@
 ```
 shared/                         # Low-level core (no imports from backend/rag/mcp_servers)
 ├── config.py                   # Validated pydantic-settings (RAG_REFERENCE_DATE="today" default; pinned "2026-12-02" in sandbox eval/tests), role-scoped secrets (HORIZON_SERVICE_ROLE / HORIZON_SETTINGS_NO_ENV_FILE)
-├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + revocation_meta min_valid_iat recovery floor + mandatory pth & clamped parent_exp MCP delegation, logout retry check, tightened compact-phone & decimal JSON/audit masking (_is_safe_exempt_field_value), dot/Amex/context PII masking, CIF audit pseudonymization
+├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + revocation_meta min_valid_iat recovery floor + mandatory pth & clamped parent_exp MCP delegation, logout retry check, CANONICAL_DOC_VERSION_RE, tightened compact-phone & decimal JSON/audit masking (_is_safe_exempt_field_value), dot/Amex/context PII masking, CIF audit pseudonymization
 └── fx_state.py                 # PID+UUID atomic runtime FX stale/outage override store
 
 data/                           # Synthetic SQLite ledger & multi-format public policy corpus
-├── seed_db.py                  # 6 encrypted CIFs (email_hash blind index), 8 encrypted accounts (incl. FROZEN), 8 encrypted cards, 36 txns, revoked_tokens, revocation_meta (min_valid_iat), WAL
+├── seed_db.py                  # 6 encrypted CIFs (email_hash blind index), 8 encrypted accounts (incl. FROZEN), 8 encrypted cards, 36 txns, revoked_tokens, revocation_meta (min_valid_iat) + monotonic SQLite UPDATE/DELETE triggers, WAL
 ├── generate_sample_pdf.py      # Generates 7 multi-page banking PDF brochures with clean xref offsets (.gitattributes binary)
 └── corpus/                     # 27 files: 18 .md, 1 .html (with <table>), 1 .txt, 7 .pdf (71 token-bounded chunks)
 
 rag/                            # Phase 1 — Hybrid Neural-Reranked Temporal RAG Pipeline
-├── ingest.py                   # YAML (strict ValueError)/HTML-table/PDF/TXT parsers (zero fabricated lifecycle defaults; required document_id/version/effective_date/validity_status), CHUNKER_VERSION="v2.4", strict <=240-token cap (header <=80 + binary word split), metadata+text content_hash, amends_topics, Path.resolve() release & unconditional HNSW cleanup
+├── ingest.py                   # YAML (strict ValueError)/HTML-table/PDF/TXT parsers (zero fabricated lifecycle defaults; required document_id/CANONICAL_DOC_VERSION_RE version/effective_date/validity_status), CHUNKER_VERSION="v2.4", strict <=240-token cap (header <=80 + binary word split), metadata+text content_hash, amends_topics, Path.resolve() release & unconditional HNSW cleanup
 ├── bm25.py                     # Pure-Python BM25Okapi inverted index with stemming, banking synonyms (incl. dispute acknowledgment/written) & coverage
-├── temporal.py                 # Temporal intent extraction (ISO, DMY, multi-date MDY/DMY/Month-Year diffs, extract_version_diff_upper_date()) & all-status effective-date bounds
+├── temporal.py                 # Temporal intent extraction (_collect_normalized_date_endpoints() normalizing mixed-precision ISO/MDY/DMY, Month-Year & Year bounds for extract_version_diff_upper_date() and extract_temporal_intent()) & all-status effective-date bounds
 ├── grounding.py                # Corpus-driven OOC entity grounding & clause-level topic-scoped active numeric/time/duration conflict detector
 └── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, strong_ce_rescue, check_query_grounding(), & amends_topics metadata roll-forward
 
@@ -31,18 +31,18 @@ mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio 
 
 backend/                        # FastAPI Boundary & Agent Orchestration
 ├── main.py                     # Modular route groups, lifespan ensure_db_schema_migrated(), retry-resilient 503 logout revocation, pseudonymized audit logs, synchronized canonical account (10/60s) + per-IP (25/60s) rate limits w/ Retry-After
-├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading across all fallbacks, pre-rewrite check_query_grounding() OOC guard, final-step revision + cit_check.is_verified fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate (incl. _run_deterministic RAG), detailed FX conversion ToolExecutionEvent summary
+├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading across all fallbacks, pre-rewrite check_query_grounding() OOC guard + unrelated-helper vs composite partial OOC policy abstention (PARTIAL_OOC_POLICY_ABSTENTION), final-step revision + cit_check.is_verified fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate (incl. _run_deterministic RAG), detailed FX conversion ToolExecutionEvent summary
 ├── deterministic_fallback.py   # Modular real-tool composite multi-tool fallback engine (strict requested_type account matching, companion RAG, sanitized errors)
 ├── mcp_client.py               # Least-privilege per-server allowlisted subprocess env propagating resolved .env settings (_build_fx_mcp_env / _build_account_mcp_env), mandatory session_token & parent-bound MCP JWT minting, _PersistentServerWorker
-├── guardrails.py               # Input screening, strip_model_thoughts(), deterministic 3-layer verify_citations() (authenticity + shorthand section isolation, Decimal/signed/multi-tier/cited-section numeric grounding, sentence-scoped section-bound POLARITY_CONTRADICTION & UNGROUNDED_ABSOLUTE_CLAIM via .is_verified — non-NLI)
-├── db.py                       # SQLite queries, transactional ensure_db_schema_migrated() w/ revoked_tokens loss recovery min_valid_iat advancement + logical VACUUM/WAL compaction, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
+├── guardrails.py               # Input screening, strip_model_thoughts(), deterministic 3-layer verify_citations() (CANONICAL_DOC_VERSION_RE authenticity + shorthand section isolation, Decimal/signed/multi-tier/cited-section numeric grounding, sentence-scoped section-bound POLARITY_CONTRADICTION & tier/scope/direction-bound UNGROUNDED_ABSOLUTE_CLAIM via .is_verified — non-NLI)
+├── db.py                       # SQLite queries, transactional ensure_db_schema_migrated() w/ monotonic min_valid_iat advancement across missing revoked_tokens/revocation_meta/min_valid_iat + SQLite UPDATE/DELETE triggers + logical VACUUM/WAL compaction, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
 ├── schemas.py                  # Pydantic v2 REST request/response contracts
 └── audit.py                    # Pseudonymized & masked JSONL API audit logger (logs/audit.jsonl)
 
 eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ├── eval/rag_eval_dataset.json  # 65 labeled queries (policy, accounts, loans, cards, colloquial, temporal, comparison, OOC)
-├── eval/run_eval.py            # Clean-clone auto-seed/ingest, Recall@5/Hit@1/MRR/NDCG@5/Precision@k, 10/10 PII recall + 15-case Stratified Live-LLM Benchmark (ordered tool checks + strict L14 USD->EUR 1820.00 trace validation)
-└── scripts/demo_midpoint.py    # Backend-only CLI walkthrough verifying /api/auth/me + 16 live turns, honest Turn 4.1 FX provenance label & correlation-ID-filtered audit excerpts, saving docs/midpoint_demo_transcript.md
+├── eval/run_eval.py            # Clean-clone auto-seed/ingest, Recall@5/Hit@1/MRR/NDCG@5/Precision@k, 10/10 PII recall + 15-case Stratified Live-LLM Benchmark (ordered tool checks + strict correlated L14 raw ACC-A2 $1,820.00 USD + USD->EUR 1674.40 trace validation)
+└── scripts/demo_midpoint.py    # Backend-only CLI walkthrough verifying /api/auth/me + 16 live turns, structured-evidence-only Turn 4.1 FX provenance label & correlation-ID-filtered audit excerpts, saving docs/midpoint_demo_transcript.md
 ```
 
 ---
@@ -64,7 +64,7 @@ eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ### 2.3 Temporal Versioning & Deterministic Effective-Date Engine (`rag/temporal.py`, `rag/retriever.py`)
 - Uses configurable `RAG_REFERENCE_DATE` (defaults to `"today"` in runtime config; pinned to `2026-12-02` in `.env.example`, `tests/conftest.py`, `eval/run_eval.py`, and `scripts/demo_midpoint.py` for deterministic sandbox evaluation) and parses exact ISO `effective_date` / `expiry_date` into `datetime.date`.
 - `extract_temporal_intent()` resolves explicit ISO dates, DMY dates (`01 July 2025`), `"before <Month> <Day>, <Year>"` / `"before <DMY>"`, `"before <Month> <Year>"`, `"before <YYYY>"` / `"after <YYYY>"`, upcoming fee/policy change intents, leap-year-aware month+year (`calendar.monthrange`), historical years (`in 2024` and `{0,8}`-span multi-word product names like `2024 Horizon Premier Rewards Credit Card annual fee`, excluding user-event clauses like `manufactured in 2020`), future years (`in 2027` -> `2027-12-31`), and bounded version-diff queries (`2024 to 2026`, `in 2024 and 2026`, `compare ...`, multi-ISO/MDY/DMY/Month-Year diffs, `v1.0 to v2.1`), while rejecting malformed `as_of_date` strings with `ValueError` (`INVALID_PARAMS`).
-- **Exact-Date Comparison Bounds, Roll-Forward & Disjoint Amendment Safety:** `extract_version_diff_upper_date()` computes inclusive upper date bounds for comparison queries and enforces `effective_date <= upper` across **all** lifecycle statuses (`ACTIVE`, `UPCOMING`, `SUPERSEDED`, `EXPIRED`) in `is_chunk_effective_on()` (so `"between 2026-01-01 and 2026-03-01"` excludes July 2026 `POL-WIRE-002`). When `RAG_REFERENCE_DATE` (or `as_of_date`) moves on or past scheduled `UPCOMING` updates, `select_latest_rolled_upcoming_ids()` keeps concurrent disjoint `amends_topics` amendments active together (superseding an earlier `UPCOMING` amendment only on full replacement or overlapping covered topics), while `_apply_roll_forward_precedence()` reads `amends_topics` first to preserve un-amended sections from `POL-WIRE-002`. Both explicit `as_of_date` / inferred historical bounds and `expiry_date` bounds are strictly enforced even when `include_inactive=True`.
+- **Exact-Date Comparison Bounds, Mixed-Precision Endpoints, Roll-Forward & Disjoint Amendment Safety:** `_collect_normalized_date_endpoints()` normalizes full ISO/MDY/DMY dates, Month-Year expressions (end-of-month), and standalone 4-digit years (end-of-year) across non-overlapping character spans so both `extract_version_diff_upper_date()` and `extract_temporal_intent()` select the true maximum endpoint (e.g., `"2024-02-12 to August 2026"` -> `2026-08-31`) and `is_chunk_effective_on()` enforces `effective_date <= upper` across **all** lifecycle statuses (`ACTIVE`, `UPCOMING`, `SUPERSEDED`, `EXPIRED`) (so `"between 2026-01-01 and 2026-03-01"` excludes July 2026 `POL-WIRE-002`). When `RAG_REFERENCE_DATE` (or `as_of_date`) moves on or past scheduled `UPCOMING` updates, `select_latest_rolled_upcoming_ids()` keeps concurrent disjoint `amends_topics` amendments active together (superseding an earlier `UPCOMING` amendment only on full replacement or overlapping covered topics), while `_apply_roll_forward_precedence()` reads `amends_topics` first to preserve un-amended sections from `POL-WIRE-002`. Both explicit `as_of_date` / inferred historical bounds and `expiry_date` bounds are strictly enforced even when `include_inactive=True`.
 
 ---
 

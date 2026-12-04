@@ -2,3 +2,4 @@
 *.db binary
 *.sqlite3 binary
 *.bin binary
+*.sh text eol=lf

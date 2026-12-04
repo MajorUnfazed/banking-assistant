@@ -1021,4 +1021,39 @@ def test_d4_absolute_claim_cannot_borrow_support_across_sections() -> None:
     assert "CITATIONS_VERIFIED" in good.flags
 
 
+def test_d2_waiver_claim_rejects_broadened_universal_scope_and_tier_mismatch() -> None:
+    """D2: Waiver/absolute claims must match evidence customer tier, universal scope, and transaction type."""
+    cit_str = "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]"
+    intl_waiver = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": cit_str,
+        "snippet": "For Premier members, international wire fees are always waived.",
+    }
+
+    for broadened in (
+        f"For all members, international wire fees are always waived {cit_str}.",
+        f"International wire fees are always waived {cit_str}.",
+        f"For Retail members, international wire fees are always waived {cit_str}.",
+        f"For Premier members, domestic wire fees are always waived {cit_str}.",
+    ):
+        res_bad = verify_citations(broadened, [intl_waiver], abstained=False)
+        assert "UNGROUNDED_ABSOLUTE_CLAIM" in res_bad.flags, f"Expected flag for: {broadened}"
+        assert res_bad.is_verified is False
+        assert "CITATIONS_VERIFIED" not in res_bad.flags
+        assert "**Verified Sources:**" not in res_bad.text
+
+    res_ok = verify_citations(
+        f"For Premier members, international wire fees are always waived {cit_str}.",
+        [intl_waiver],
+        abstained=False,
+    )
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" not in res_ok.flags
+    assert res_ok.is_verified is True
+    assert "CITATIONS_VERIFIED" in res_ok.flags
+
+
 

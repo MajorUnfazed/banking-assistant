@@ -46,9 +46,16 @@ from shared.config import PROJECT_ROOT, settings  # noqa: E402
 from shared.fx_state import env_bool  # noqa: E402
 
 
-def format_turn_4_1_fx_heading(is_live: bool) -> str:
-    """Return an accurate Section 4.1 heading reflecting whether live ECB/Frankfurter FX ran."""
-    prefix = "Live FX Conversion" if is_live else "Offline / Synthetic FX Conversion"
+def format_turn_4_1_fx_heading(is_live: bool, *, live_enabled: bool | None = None) -> str:
+    """Return an accurate Section 4.1 heading backed by structured FX provenance."""
+    if is_live:
+        return "4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)"
+    live_flag = (
+        env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
+        if live_enabled is None
+        else live_enabled
+    )
+    prefix = "FX Conversion (Unverified Provenance)" if live_flag else "Offline / Synthetic FX Conversion"
     return f"4.1 {prefix} (JPY 0-Decimal ISO-4217)"
 
 
@@ -80,11 +87,23 @@ def filter_audit_lines_by_correlation_ids(
 
 def is_fx_turn_live(
     correlation_id: str,
-    answer: str,
+    answer: str = "",  # Never trusted without structured runtime evidence
     *,
     mcp_log_path: Path | None = None,
+    tool_events: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Inspect MCP audit provenance (and answer fallback) to check whether FX conversion was truly live."""
+    """Return True only when structured MCP audit or tool-event evidence confirms a non-stale live FX call."""
+    _ = answer  # Explicitly unused: provenance must never be inferred from natural-language prose
+
+    def _is_live_fx_source(source: str) -> bool:
+        return (
+            "Frankfurter" in source
+            and "(Live)" in source
+            and "Offline" not in source
+            and "Synthetic" not in source
+            and "Fallback" not in source
+        )
+
     if mcp_log_path is not None and mcp_log_path.exists() and correlation_id:
         for raw in reversed(mcp_log_path.read_text(encoding="utf-8").splitlines()):
             stripped = raw.strip()
@@ -99,20 +118,22 @@ def is_fx_turn_live(
                 and rec.get("trace_id") == correlation_id
                 and rec.get("tool_name") in {"convert_currency", "get_exchange_rate"}
             ):
-                source = str((rec.get("metadata") or {}).get("source", ""))
-                return (
-                    rec.get("status") == "ok"
-                    and "Frankfurter" in source
-                    and "(Live)" in source
-                    and "Offline" not in source
-                    and "Synthetic" not in source
-                )
-    return (
-        env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
-        and "Frankfurter API (Live)" in answer
-        and "Offline Fallback" not in answer
-        and "Synthetic" not in answer
-    )
+                meta = rec.get("metadata") or {}
+                source = str(meta.get("source", ""))
+                return rec.get("status") == "ok" and meta.get("is_stale") is not True and _is_live_fx_source(source)
+
+    if tool_events:
+        for ev in tool_events:
+            if (
+                isinstance(ev, dict)
+                and ev.get("tool_name") in {"convert_currency", "get_exchange_rate"}
+                and ev.get("status") == "ok"
+                and ev.get("is_stale") is not True
+                and _is_live_fx_source(str(ev.get("source", "")))
+            ):
+                return True
+
+    return False
 
 
 async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
@@ -260,13 +281,13 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
 
             # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Stale Advisory + Authenticated Admin Outage Simulation)
             lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217, Stale Advisory & Safe Outage Handling)\n")
-            mcp_log_file = settings.resolve_path(settings.mcp_audit_log_path)
+            mcp_log_file = settings.resolve_path(os.environ.get("MCP_AUDIT_LOG_PATH") or settings.mcp_audit_log_path)
             await _ask(
                 lambda d: format_turn_4_1_fx_heading(
                     is_fx_turn_live(
                         str(d.get("correlation_id", "")),
-                        str(d.get("answer", "")),
                         mcp_log_path=mcp_log_file,
+                        tool_events=d.get("tool_events") if isinstance(d.get("tool_events"), list) else None,
                     )
                 ),
                 "Convert 500 USD to JPY",
@@ -313,8 +334,8 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("6.2 Cross-CIF Transaction Status Attack (CIF10001 -> TXN-9004)", "Check status of TXN-9004")
 
     # Append clean structured MCP and API audit log excerpts scoped strictly to this demo run
-    mcp_log = settings.resolve_path(settings.mcp_audit_log_path)
-    api_log = settings.resolve_path(settings.audit_log_path)
+    mcp_log = settings.resolve_path(os.environ.get("MCP_AUDIT_LOG_PATH") or settings.mcp_audit_log_path)
+    api_log = settings.resolve_path(os.environ.get("AUDIT_LOG_PATH") or settings.audit_log_path)
     lines.append("## 7. Structured Masked Audit Log Samples (`logs/mcp_audit.jsonl` & `logs/audit.jsonl`)\n")
     lines.append("### 7.1 MCP Tool Audit Trail (`logs/mcp_audit.jsonl`)\n")
     recent_mcp = (

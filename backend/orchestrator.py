@@ -217,6 +217,79 @@ class BankingOrchestrator:
         self._fallback_client: AsyncOpenAI | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
+    def _is_relevant_banking_data_tool(self, tool_name: str, user_message: str) -> bool:
+        """Return True only when a succeeded discovered MCP tool serves a user-requested banking data lookup."""
+        server = self._tool_server_map.get(tool_name)
+        if server is None:
+            return False
+        q = user_message.lower()
+        if tool_name == "list_supported_currencies":
+            return bool(
+                re.search(
+                    r"\b(?:which|what|list|show)\s+(?:\w+\s+){0,3}(?:currenc(?:y|ies)|fx\s+pairs?)\b"
+                    r"|\bsupported\s+currenc(?:y|ies)\b",
+                    q,
+                )
+            )
+        if server == "account":
+            return bool(
+                re.search(
+                    r"\b(?:acc-[a-z0-9-]+|txn-[a-z0-9-]+|crd-[a-z0-9-]+|"
+                    r"(?:my|check|show|get|list|view)\s+(?:\w+\s+){0,2}"
+                    r"(?:account|accounts|savings|checking|current|balance|balances|cards?|transactions?)|"
+                    r"balance|balances|recent\s+transactions?|transaction\s+status|account\s+balance)\b",
+                    q,
+                )
+            )
+        if server == "fx":
+            return bool(
+                re.search(
+                    r"\b(?:convert|conversion|exchange\s+rate|fx\s+rate|foreign\s+exchange|"
+                    r"usd|eur|gbp|aed|jpy|inr|cad|aud|chf|sgd|dollars?|euros?|pounds?|yen|dirhams?|rupees?)\b",
+                    q,
+                )
+            )
+        return False
+
+    def _build_partial_ooc_policy_abstention_response(
+        self,
+        *,
+        relevant_mcp_summaries: list[str],
+        evidence_texts: list[str],
+        last_abstained_rag: RetrievalResult,
+        obsolete_citations: list[dict[str, Any]],
+        tool_events: list[dict[str, Any]],
+        flags: list[str],
+        provider_used: str,
+    ) -> OrchestratorResponse:
+        if "PARTIAL_OOC_POLICY_ABSTENTION" not in flags:
+            flags.append("PARTIAL_OOC_POLICY_ABSTENTION")
+        unique_summaries = list(dict.fromkeys(relevant_mcp_summaries))
+        summary_lines = "\n".join(f"- {s}" for s in unique_summaries[:6])
+        tool_block = (
+            "Here is the verified information retrieved directly from Horizon Sandbox Bank's tools:\n"
+            f"{summary_lines}"
+        )
+        verified_tools = verify_citations(
+            tool_block,
+            [],
+            abstained=False,
+            tool_output_texts=evidence_texts,
+        )
+        for f in verified_tools.flags:
+            if f not in flags:
+                flags.append(f)
+        abstain_msg = format_abstained_answer(last_abstained_rag)
+        return OrchestratorResponse(
+            answer=f"{verified_tools.text}\n\n{abstain_msg}",
+            citations=self._dedupe_citations(obsolete_citations),
+            tool_events=tool_events,
+            abstained=True,
+            guardrail_flags=flags,
+            llm_provider=provider_used,
+            citation_verified=verified_tools.is_verified,
+        )
+
     async def aclose(self) -> None:
         """Close cached AsyncOpenAI HTTP connection pools cleanly on shutdown."""
         self._client_loop = None
@@ -949,6 +1022,8 @@ class BankingOrchestrator:
         tool_events: list[dict[str, Any]],
         flags: list[str],
         mcp_tool_summaries: list[str],
+        relevant_mcp_summaries: list[str] | None = None,
+        relevant_evidence_texts: list[str] | None = None,
         last_abstained_rag: RetrievalResult | None,
         had_active_rag: bool,
         had_non_rag_success: bool,
@@ -985,24 +1060,41 @@ class BankingOrchestrator:
             else:
                 had_active_rag = True
 
-        rag_abstained = bool(
-            last_abstained_rag is not None
-            and not had_active_rag
-            and not had_non_rag_success
-            and not had_account_denied
-            and not had_mcp_error
-        )
-        if rag_abstained and last_abstained_rag is not None:
-            return self._build_hard_abstention_response(
-                last_abstained_rag=last_abstained_rag,
-                had_fx_unavailable=had_fx_unavailable,
-                had_account_denied=had_account_denied,
-                had_mcp_error=had_mcp_error,
-                obsolete_citations=obsolete_citations,
-                tool_events=tool_events,
-                flags=flags,
-                provider_used=provider_used,
-            )
+        rel_mcp = relevant_mcp_summaries or []
+        rel_ev = relevant_evidence_texts or evidence_texts
+        if last_abstained_rag is not None and not had_active_rag:
+            if had_fx_unavailable:
+                return self._build_hard_abstention_response(
+                    last_abstained_rag=last_abstained_rag,
+                    had_fx_unavailable=had_fx_unavailable,
+                    had_account_denied=had_account_denied,
+                    had_mcp_error=had_mcp_error,
+                    obsolete_citations=obsolete_citations,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used=provider_used,
+                )
+            if rel_mcp:
+                return self._build_partial_ooc_policy_abstention_response(
+                    relevant_mcp_summaries=rel_mcp,
+                    evidence_texts=rel_ev,
+                    last_abstained_rag=last_abstained_rag,
+                    obsolete_citations=obsolete_citations,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used=provider_used,
+                )
+            if not had_account_denied and not had_mcp_error:
+                return self._build_hard_abstention_response(
+                    last_abstained_rag=last_abstained_rag,
+                    had_fx_unavailable=had_fx_unavailable,
+                    had_account_denied=had_account_denied,
+                    had_mcp_error=had_mcp_error,
+                    obsolete_citations=obsolete_citations,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used=provider_used,
+                )
 
         has_partial_success = bool(
             (had_fx_unavailable or had_mcp_error or had_account_denied or last_abstained_rag is not None)
@@ -1218,6 +1310,8 @@ class BankingOrchestrator:
         flags: list[str] = []
         accumulated_tool_summaries: list[str] = []
         mcp_tool_summaries: list[str] = []
+        relevant_mcp_summaries: list[str] = []
+        relevant_evidence_texts: list[str] = []
         last_abstained_rag: RetrievalResult | None = None
         had_non_rag_success = False
         had_mcp_tool_call = False
@@ -1251,6 +1345,8 @@ class BankingOrchestrator:
                     tool_events=tool_events,
                     flags=flags,
                     mcp_tool_summaries=mcp_tool_summaries,
+                    relevant_mcp_summaries=relevant_mcp_summaries,
+                    relevant_evidence_texts=relevant_evidence_texts,
                     last_abstained_rag=last_abstained_rag,
                     had_active_rag=had_active_rag,
                     had_non_rag_success=had_non_rag_success,
@@ -1328,6 +1424,9 @@ class BankingOrchestrator:
                         mcp_summary = _format_mcp_summary(outcome.mcp_result.tool_name, outcome.mcp_result.data)
                         accumulated_tool_summaries.append(mcp_summary)
                         mcp_tool_summaries.append(mcp_summary)
+                        if self._is_relevant_banking_data_tool(outcome.mcp_result.tool_name, user_message):
+                            relevant_mcp_summaries.append(mcp_summary)
+                            relevant_evidence_texts.append(serialized_mcp)
                     elif outcome.mcp_result.error_code == "FX_SERVICE_UNAVAILABLE":
                         had_fx_unavailable = True
                     elif outcome.mcp_result.error_code in {"ACCESS_DENIED_OR_NOT_FOUND", "UNAUTHORIZED"}:
@@ -1342,12 +1441,35 @@ class BankingOrchestrator:
             if (
                 last_abstained_rag is not None
                 and not had_active_rag
-                and not had_non_rag_success
+                and not relevant_mcp_summaries
                 and not had_account_denied
                 and not had_mcp_error
                 and all_rag_calls
                 and last_abstained_rag.abstain_reason != "INVALID_PARAMS"
             ):
+                return self._build_hard_abstention_response(
+                    last_abstained_rag=last_abstained_rag,
+                    had_fx_unavailable=had_fx_unavailable,
+                    had_account_denied=had_account_denied,
+                    had_mcp_error=had_mcp_error,
+                    obsolete_citations=obsolete_citations,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used=provider_used,
+                )
+
+        if last_abstained_rag is not None and not had_active_rag and not had_fx_unavailable:
+            if relevant_mcp_summaries:
+                return self._build_partial_ooc_policy_abstention_response(
+                    relevant_mcp_summaries=relevant_mcp_summaries,
+                    evidence_texts=relevant_evidence_texts,
+                    last_abstained_rag=last_abstained_rag,
+                    obsolete_citations=obsolete_citations,
+                    tool_events=tool_events,
+                    flags=flags,
+                    provider_used=provider_used,
+                )
+            if not had_account_denied and not had_mcp_error:
                 return self._build_hard_abstention_response(
                     last_abstained_rag=last_abstained_rag,
                     had_fx_unavailable=had_fx_unavailable,

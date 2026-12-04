@@ -6,15 +6,17 @@ from datetime import date, timedelta
 from typing import Any
 
 from shared.config import settings
+from shared.security import CANONICAL_DOC_VERSION_PATTERN
 
 ALLOWED_VALIDITY_STATUSES: frozenset[str] = frozenset(
     {"ACTIVE", "EXPIRED", "SUPERSEDED", "UPCOMING", "CONFLICTING"}
 )
 
 _VERSION_DIFF_RE = re.compile(
-    r"(?i)\b("
-    r"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+(?:from|between)"
-    r"|from\s+v\d+(?:\.\d+)?\s+to\s+v\d+(?:\.\d+)?|v\d+(?:\.\d+)?\s+(?:vs\.?|versus|to|and)\s+v\d+(?:\.\d+)?"
+    rf"(?i)\b("
+    rf"what\s+changed|how\s+(?:did|do)\s+.+\s+change|changes?\s+between|difference\s+between|differ(?:s|ence)?\s+(?:from|between)"
+    rf"|from\s+v{CANONICAL_DOC_VERSION_PATTERN}\s+to\s+v{CANONICAL_DOC_VERSION_PATTERN}"
+    rf"|v{CANONICAL_DOC_VERSION_PATTERN}\s+(?:vs\.?|versus|to|and)\s+v{CANONICAL_DOC_VERSION_PATTERN}"
     r"|previous\s+version|old\s+version|old\s+vs\.?\s+new|legacy\s+version|version\s+history"
     r"|fee\s+change(?:\s+from)?|superseded\s+fee"
     r"|changed\s+from\s+20\d{2}(?:-\d{2}-\d{2})?\s+to\s+20\d{2}(?:-\d{2}-\d{2})?"
@@ -97,6 +99,48 @@ def parse_iso_date(raw: str | None) -> date | None:
         return None
 
 
+def _collect_normalized_date_endpoints(cleaned_query: str) -> list[tuple[date, int, int]]:
+    """Collect normalized calendar endpoints across mixed-precision ISO/MDY/DMY, Month-Year, and Year tokens."""
+    endpoints: list[tuple[date, int, int]] = []
+    occupied_spans: list[tuple[int, int]] = []
+
+    def _overlaps(span: tuple[int, int]) -> bool:
+        return any(not (span[1] <= s or span[0] >= e) for s, e in occupied_spans)
+
+    for m in _ISO_DATE_RE.finditer(cleaned_query):
+        parsed_d = parse_iso_date(m.group(0))
+        if parsed_d is not None:
+            endpoints.append((parsed_d, m.start(), m.end()))
+            occupied_spans.append(m.span())
+    for m in _MONTH_DAY_YEAR_RE.finditer(cleaned_query):
+        month = _MONTH_MAP[m.group(1).lower()]
+        day = int(m.group(2))
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1] and not _overlaps(m.span()):
+            endpoints.append((date(year, month, day), m.start(), m.end()))
+            occupied_spans.append(m.span())
+    for m in _DAY_MONTH_YEAR_RE.finditer(cleaned_query):
+        day = int(m.group(1))
+        month = _MONTH_MAP[m.group(2).lower()]
+        year = int(m.group(3))
+        if 1 <= day <= calendar.monthrange(year, month)[1] and not _overlaps(m.span()):
+            endpoints.append((date(year, month, day), m.start(), m.end()))
+            occupied_spans.append(m.span())
+    for m in _MONTH_YEAR_RE.finditer(cleaned_query):
+        if _overlaps(m.span()):
+            continue
+        month = _MONTH_MAP[m.group(1).lower()]
+        year = int(m.group(2))
+        endpoints.append((date(year, month, calendar.monthrange(year, month)[1]), m.start(), m.end()))
+        occupied_spans.append(m.span())
+    for m in re.finditer(r"\b(20\d{2})\b", cleaned_query):
+        if _overlaps(m.span(1)):
+            continue
+        endpoints.append((date(int(m.group(1)), 12, 31), m.start(1), m.end(1)))
+        occupied_spans.append(m.span(1))
+    return endpoints
+
+
 def extract_temporal_intent(
     query: str,
     *,
@@ -105,6 +149,12 @@ def extract_temporal_intent(
     """Extract an explicit historical/future `as_of_date` and version-diff intent from `query`."""
     current = today or settings.get_reference_date()
     is_version_diff = bool(_VERSION_DIFF_RE.search(query))
+
+    if is_version_diff:
+        cleaned_diff = _USER_EVENT_YEAR_RE.sub("", query)
+        diff_endpoints = _collect_normalized_date_endpoints(cleaned_diff)
+        if len({d for d, _, _ in diff_endpoints}) >= 2:
+            return None, True
 
     # 1. Explicit ISO date(s) (e.g. 2026-06-01, "before 2026-07-15", or multi-date diffs)
     iso_matches: list[tuple[re.Match[str], date]] = []
@@ -224,48 +274,18 @@ def extract_version_diff_upper_date(query: str, *, today: date | None = None) ->
     current = today or settings.get_reference_date()
     cleaned = _USER_EVENT_YEAR_RE.sub("", query)
 
-    # 1. Explicit full dates (ISO YYYY-MM-DD, MDY, DMY) -> max(explicit_dates)
-    explicit_dates: list[date] = []
-    for m in _ISO_DATE_RE.finditer(cleaned):
-        parsed_d = parse_iso_date(m.group(0))
-        if parsed_d is not None:
-            explicit_dates.append(parsed_d)
-    for m in _MONTH_DAY_YEAR_RE.finditer(cleaned):
-        month = _MONTH_MAP[m.group(1).lower()]
-        day = int(m.group(2))
-        year = int(m.group(3))
-        if 1 <= day <= calendar.monthrange(year, month)[1]:
-            explicit_dates.append(date(year, month, day))
-    for m in _DAY_MONTH_YEAR_RE.finditer(cleaned):
-        day = int(m.group(1))
-        month = _MONTH_MAP[m.group(2).lower()]
-        year = int(m.group(3))
-        if 1 <= day <= calendar.monthrange(year, month)[1]:
-            explicit_dates.append(date(year, month, day))
-    if explicit_dates:
-        return max(explicit_dates)
+    # Normalize ALL mixed-precision dates (ISO/MDY/DMY, Month-Year, standalone Year) before selecting max()
+    endpoints = _collect_normalized_date_endpoints(cleaned)
+    if endpoints:
+        return max(d for d, _, _ in endpoints)
 
-    # 2. Month+Year pairs -> last day of max (year, month)
-    my_pairs = [
-        (int(m.group(2)), _MONTH_MAP[m.group(1).lower()])
-        for m in _MONTH_YEAR_RE.finditer(cleaned)
-    ]
-    if my_pairs:
-        max_y, max_m = max(my_pairs)
-        return date(max_y, max_m, calendar.monthrange(max_y, max_m)[1])
-
-    # 3. 4-digit years -> date(max(years), 12, 31)
-    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", cleaned)]
-    if years:
-        return date(max(years), 12, 31)
-
-    # 4. Explicit version tokens (v1.0, v2.0, v3.0) or upcoming/future keywords -> unbounded
-    if re.search(r"(?i)\bv\d+(?:\.\d+)?\b", query) or re.search(
+    # Explicit version tokens (v1.0, v2.0, v2.1.0) or upcoming/future keywords -> unbounded
+    if re.search(rf"(?i)\bv{CANONICAL_DOC_VERSION_PATTERN}\b", query) or re.search(
         r"(?i)\b(?:upcoming|scheduled|next\s+year|future)\b", query
     ):
         return None
 
-    # 5. Unscoped historical comparison ("How did wire fees change?") -> cap at today
+    # Unscoped historical comparison ("How did wire fees change?") -> cap at today
     return current
 
 

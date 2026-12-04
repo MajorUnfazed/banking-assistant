@@ -317,7 +317,21 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
             return counts
 
         had_existing_customers = "customers" in tables
-        lost_revoked_table = had_existing_customers and ("revoked_tokens" not in tables)
+        existing_valid_floor: int | None = None
+        if "revocation_meta" in tables:
+            meta_row = conn.execute(
+                "SELECT meta_value FROM revocation_meta WHERE meta_key = 'min_valid_iat' LIMIT 1"
+            ).fetchone()
+            if meta_row is not None:
+                raw_floor = str(meta_row["meta_value"] if isinstance(meta_row, sqlite3.Row) else meta_row[0]).strip()
+                if raw_floor.isdigit():
+                    existing_valid_floor = int(raw_floor)
+
+        revocation_recovery_needed = had_existing_customers and (
+            ("revoked_tokens" not in tables)
+            or ("revocation_meta" not in tables)
+            or (existing_valid_floor is None)
+        )
 
         conn.execute("BEGIN")
         try:
@@ -339,21 +353,61 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
                 )
                 """
             )
-            floor_ts: int | None = None
-            if lost_revoked_table:
+            sleep_until_ts: int | None = None
+            if revocation_recovery_needed:
+                now_floor = int(time.time()) + 1
+                target_floor = (
+                    max(now_floor, existing_valid_floor) if existing_valid_floor is not None else now_floor
+                )
                 logger.critical(
-                    "Revocation table was missing on an existing database; "
-                    "advancing min_valid_iat to invalidate all pre-recovery tokens."
+                    "Revocation store or min_valid_iat watermark missing/invalid on an existing database; "
+                    "enforcing monotonic min_valid_iat=%d.",
+                    target_floor,
                 )
-                floor_ts = int(time.time()) + 1
-                conn.execute(
-                    "INSERT OR REPLACE INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', ?)",
-                    (str(floor_ts),),
-                )
+                if existing_valid_floor is None or target_floor > existing_valid_floor:
+                    conn.execute(
+                        """
+                        INSERT INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', ?)
+                        ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value
+                        WHERE trim(revocation_meta.meta_value) = ''
+                           OR GLOB('*[^0-9]*', trim(revocation_meta.meta_value))
+                           OR CAST(excluded.meta_value AS INTEGER) > CAST(revocation_meta.meta_value AS INTEGER)
+                        """,
+                        (str(target_floor),),
+                    )
+                if existing_valid_floor is None or now_floor > existing_valid_floor:
+                    sleep_until_ts = now_floor
             else:
                 conn.execute(
                     "INSERT OR IGNORE INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', '0')"
                 )
+
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_revocation_meta_monotonic_update
+                BEFORE UPDATE ON revocation_meta
+                WHEN OLD.meta_key = 'min_valid_iat'
+                     AND (
+                         NEW.meta_key != 'min_valid_iat'
+                         OR trim(NEW.meta_value) = ''
+                         OR GLOB('*[^0-9]*', trim(NEW.meta_value))
+                         OR CAST(NEW.meta_value AS INTEGER) < CAST(OLD.meta_value AS INTEGER)
+                     )
+                BEGIN
+                    SELECT RAISE(ABORT, 'min_valid_iat cannot decrease');
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_revocation_meta_no_delete
+                BEFORE DELETE ON revocation_meta
+                WHEN OLD.meta_key = 'min_valid_iat'
+                BEGIN
+                    SELECT RAISE(ABORT, 'min_valid_iat cannot be deleted');
+                END
+                """
+            )
 
             if "customers" in tables:
                 cust_cols = {
@@ -397,8 +451,8 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
                 counts["chat_messages"] = _migrate_plain_columns(conn, "chat_messages", "id", ("content", "metadata_json"))
 
             conn.commit()
-            if floor_ts is not None:
-                remaining = floor_ts - time.time() + 0.02
+            if sleep_until_ts is not None:
+                remaining = sleep_until_ts - time.time() + 0.02
                 if remaining > 0:
                     time.sleep(remaining)
             if any(counts.values()):

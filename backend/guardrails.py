@@ -12,6 +12,8 @@ from shared.security import (
     AADHAAR_PATTERN,
     ACCT_PATTERN,
     AMEX_CARD_PATTERN,
+    CANONICAL_DOC_VERSION_PATTERN,
+    CANONICAL_DOC_VERSION_RE,
     CARD_PATTERN,
     CONTEXT_RAW_ACCT_PATTERN,
     EMAIL_PATTERN,
@@ -130,10 +132,10 @@ _INLINE_CITATION_BRACKET_RE = re.compile(
 )
 _SINGLE_CITATION_PART_RE = re.compile(r"^\s*([A-Za-z]{2,15}(?:[-\s]+[A-Za-z0-9-]+)+)\s*\|(.+)$")
 _VERSIONED_SHORTHAND_CITATION_RE = re.compile(
-    r"(?:"
-    r"\[([A-Za-z]{2,15}(?:-[A-Za-z0-9]+)+)\s+v(\d+(?:\.\d+)*)\]"
-    r"|\(([A-Za-z]{2,15}(?:-[A-Za-z0-9]+)+)\s+v(\d+(?:\.\d+)*)\)"
-    r")",
+    rf"(?:"
+    rf"\[([A-Za-z]{{2,15}}(?:-[A-Za-z0-9]+)+)\s+v({CANONICAL_DOC_VERSION_PATTERN})\]"
+    rf"|\(([A-Za-z]{{2,15}}(?:-[A-Za-z0-9]+)+)\s+v({CANONICAL_DOC_VERSION_PATTERN})\)"
+    rf")",
     re.IGNORECASE,
 )
 _BARE_CITATION_RE = re.compile(
@@ -144,7 +146,7 @@ _BARE_CITATION_RE = re.compile(
     r"|\(((?i:(?:pol|prod|faq|doc|fee|policy|guide|brochure|fake|ref|spec|circ|notice|addendum|schedule|reg)(?:-[a-z0-9]+)*-\d[a-z0-9-]*|(?:pol|prod|faq|fake)(?:(?:-[a-z0-9]+){2,}|(?:\s+[a-z0-9-]+)*\s+\d[a-z0-9-]*)))\)"
     r")"
 )
-_CITED_VERSION_RE = re.compile(r"\bv(\d+(?:\.\d+)*)\b", re.IGNORECASE)
+_CITED_VERSION_RE = re.compile(rf"\bv({CANONICAL_DOC_VERSION_PATTERN})\b", re.IGNORECASE)
 _CITED_DATE_RE = re.compile(r"\bEffective\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _CITED_PAGE_RE = re.compile(r"\bp\.(\d+)\b", re.IGNORECASE)
 _CURRENCY_SYMBOL_MAP: dict[str, str] = {
@@ -169,6 +171,27 @@ _CLAIM_AMOUNT_RE = re.compile(
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(-)?(\d+(?:\.\d+)?)%")
 _UNSUPPORTED_ABSOLUTE_RE = re.compile(
     r"(?i)\b(?:unlimited\s+free|always\s+free|always\s+waived|completely\s+free|guaranteed\s+approval|no\s+limits?\s+at\s+all)\b"
+)
+_UNIVERSAL_SCOPE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"for\s+all\s+(?:members|customers|clients|tiers|accounts|cardholders|users)"
+    r"|all\s+(?:members|customers|clients|tiers|accounts|cardholders|users)"
+    r"|for\s+everyone|everyone|for\s+any\s+(?:member|customer|client|tier|account)"
+    r"|every\s+(?:member|customer|client|tier|account)"
+    r"|universally|across\s+all\s+tiers"
+    r")\b"
+)
+_WAIVER_SCOPE_CLAIM_RE = re.compile(
+    r"(?i)\b(?:"
+    r"always\s+waived|always\s+free|unlimited\s+free|completely\s+free|"
+    r"guaranteed\s+approval|no\s+limits?\s+at\s+all|"
+    r"(?:fee(?:s)?\s+(?:is|are)\s+)?waived|fee\s+waivers?|zero\s+fees?|no\s+fees?"
+    r")\b"
+)
+_WAIVER_TX_TYPE_WORDS: frozenset[str] = frozenset({"domestic", "international", "incoming", "outgoing"})
+_WAIVER_CLAUSE_NEGATION_RE = re.compile(
+    r"(?i)\b(?:do\s+not\s+offer|does\s+not\s+offer|not\s+(?:always\s+)?waived|never\s+(?:waived|free)|"
+    r"no\s+(?:fee\s+|interest\s+)?waivers?|without\s+(?:a\s+)?waiver|not\s+free)\b"
 )
 _CLAIM_TIME_RE = re.compile(r"(?<![:\d])\b(0?[1-9]|1[0-2]):([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
 _DURATION_CLAIM_RE = re.compile(
@@ -745,7 +768,7 @@ def _build_evidence_clause_records(
         lines = raw_text.splitlines()
         inferred_header_tiers: set[str] = set(header_tiers or ())
         body_text = raw_text
-        if lines and re.match(r"^.+?\([A-Z]+-[A-Z0-9-]+\s+v[\d.]+\)\s+—\s+.+:\s*$", lines[0].strip()):
+        if lines and re.match(rf"^.+?\([A-Z]+-[A-Z0-9-]+\s+v{CANONICAL_DOC_VERSION_PATTERN}\)\s+—\s+.+:\s*$", lines[0].strip()):
             header_line = lines[0].strip()
             sec_part = header_line.split("—", 1)[1].rstrip(":").strip()
             inferred_header_tiers = _extract_tier_keywords(sec_part)
@@ -1127,14 +1150,72 @@ def _detect_polarity_contradictions(scoped_pairs: list[tuple[str, list[str]]]) -
 
 
 def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]) -> bool:
-    """Detect exaggerated universal/waiver phrases not backed verbatim by each sentence's scoped evidence."""
+    """Detect exaggerated universal/waiver claims or scope/tier/direction broadenings outside scoped evidence."""
+    clause_split_re = re.compile(r"\s*(?:;|\b(?:while|whereas|but|however)\b)\s*", re.IGNORECASE)
+    header_line_re = re.compile(rf"^.+?\([A-Z]+-[A-Z0-9-]+\s+v{CANONICAL_DOC_VERSION_PATTERN}\)\s+—\s+.+:\s*$")
+
+    def _extract_dir_words(text: str) -> set[str]:
+        return set(_TIER_WORD_RE.findall(text.lower())) & _WAIVER_TX_TYPE_WORDS
+
+    def _parse_ev_clauses(ev_texts: list[str]) -> list[tuple[str, set[str], set[str], bool]]:
+        out: list[tuple[str, set[str], set[str], bool]] = []
+        for raw_ev in ev_texts:
+            if not raw_ev:
+                continue
+            lines = raw_ev.splitlines()
+            body = "\n".join(lines[1:]) if (lines and header_line_re.match(lines[0].strip())) else raw_ev
+            for ev_clause in _split_evidence_clauses(body):
+                ev_low = re.sub(r"\s+", " ", ev_clause.strip().lower())
+                if not ev_low or _WAIVER_CLAUSE_NEGATION_RE.search(ev_low):
+                    continue
+                c_tiers = _extract_tier_keywords(ev_clause)
+                c_dirs = _extract_dir_words(ev_clause)
+                c_univ = bool(_UNIVERSAL_SCOPE_RE.search(ev_clause))
+                out.append((ev_low, c_tiers, c_dirs, c_univ))
+        return out
+
     for sent_prose, ev_texts in scoped_pairs:
         if not sent_prose.strip():
             continue
-        evidence_norm = re.sub(r"\s+", " ", "\n".join(ev_texts).lower())
+        parsed_ev_clauses = _parse_ev_clauses(ev_texts)
+
+        # 1. Extreme absolutes must exist in at least one non-negated evidence clause
         for match in _UNSUPPORTED_ABSOLUTE_RE.finditer(sent_prose):
             phrase = re.sub(r"\s+", " ", match.group(0).strip().lower())
-            if phrase not in evidence_norm:
+            if not any(phrase in ev_low for ev_low, _, _, _ in parsed_ev_clauses):
+                return True
+
+        # 2. Scope / Tier / Transaction-Type binding on affirmative waiver or absolute claims
+        waiver_ev_clauses = [
+            (ev_low, ev_tiers, ev_dirs, ev_univ)
+            for ev_low, ev_tiers, ev_dirs, ev_univ in parsed_ev_clauses
+            if _WAIVER_SCOPE_CLAIM_RE.search(ev_low)
+        ]
+        for ans_clause in clause_split_re.split(sent_prose):
+            ans_c = ans_clause.strip()
+            if not ans_c or _WAIVER_CLAUSE_NEGATION_RE.search(ans_c):
+                continue
+            if not (_UNSUPPORTED_ABSOLUTE_RE.search(ans_c) or _WAIVER_SCOPE_CLAIM_RE.search(ans_c)):
+                continue
+
+            ans_univ = bool(_UNIVERSAL_SCOPE_RE.search(ans_c))
+            ans_tiers = _extract_tier_keywords(ans_c)
+            ans_dirs = _extract_dir_words(ans_c)
+            if not waiver_ev_clauses:
+                if _UNSUPPORTED_ABSOLUTE_RE.search(ans_c):
+                    return True
+                continue
+
+            compatible_found = False
+            for _ev_low, ev_tiers, ev_dirs, ev_univ in waiver_ev_clauses:
+                if ev_tiers and not ev_univ:
+                    if ans_univ or not ans_tiers or not ans_tiers.issubset(ev_tiers):
+                        continue
+                if ev_dirs and ans_dirs and not ans_dirs.issubset(ev_dirs):
+                    continue
+                compatible_found = True
+                break
+            if not compatible_found:
                 return True
     return False
 
@@ -1224,7 +1305,7 @@ def verify_citations(
                 section_parts.append(cleaned_fld)
 
         matched: list[dict[str, Any]] = []
-        if cited_ver is not None and cited_date is not None:
+        if cited_ver is not None and cited_date is not None and CANONICAL_DOC_VERSION_RE.fullmatch(cited_ver):
             for entry in entries:
                 ver_ok = str(entry.get("version", "")).strip() == cited_ver
                 date_ok = str(entry.get("effective_date", "")).strip() == cited_date

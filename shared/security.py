@@ -56,6 +56,8 @@ EMAIL_PATTERN = re.compile(
     r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
 )
 _PII_ENC_PREFIX = "enc:v1:"
+CANONICAL_DOC_VERSION_PATTERN: str = r"\d+(?:\.\d+){1,2}"
+CANONICAL_DOC_VERSION_RE: re.Pattern[str] = re.compile(rf"^{CANONICAL_DOC_VERSION_PATTERN}$")
 _MONETARY_EXEMPT_KEYS = frozenset(
     {
         "amount",
