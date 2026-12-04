@@ -249,7 +249,7 @@ async def test_llm_automatic_fallback_on_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_google_fallback_chain_reaches_legacy_models_in_order(monkeypatch) -> None:
+async def test_google_fallback_chain_tries_models_in_order(monkeypatch) -> None:
     from backend.orchestrator import settings
 
     monkeypatch.setattr(settings, "llm_model", "gemini-3.5-flash-lite")
@@ -262,7 +262,7 @@ async def test_google_fallback_chain_reaches_legacy_models_in_order(monkeypatch)
     limited = RateLimitError("Rate limited", response=httpx.Response(429, request=request), body=None)
     unavailable = NotFoundError("Model unavailable", response=httpx.Response(404, request=request), body=None)
     completion = object()
-    create = AsyncMock(side_effect=[limited] * 7 + [unavailable, completion])
+    create = AsyncMock(side_effect=[limited] * 5 + [unavailable, completion])
 
     with patch("backend.orchestrator.AsyncOpenAI") as mock_openai:
         mock_openai.return_value.chat.completions.create = create
@@ -279,11 +279,9 @@ async def test_google_fallback_chain_reaches_legacy_models_in_order(monkeypatch)
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
     ]
     assert result is completion
-    assert provider == "fallback:gemini-2.0-flash-lite"
+    assert provider == "fallback:gemini-3.6-flash"
 
 
 def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metadata_and_numbers() -> None:

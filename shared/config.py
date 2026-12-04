@@ -21,8 +21,6 @@ _GOOGLE_FALLBACK_MODELS = (
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
 )
 
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
