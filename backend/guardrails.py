@@ -185,8 +185,16 @@ _WAIVER_SCOPE_CLAIM_RE = re.compile(
     r"(?i)\b(?:"
     r"always\s+waived|always\s+free|unlimited\s+free|completely\s+free|"
     r"guaranteed\s+approval|no\s+limits?\s+at\s+all|"
-    r"(?:fee(?:s)?\s+(?:is|are)\s+)?waived|fee\s+waivers?|zero\s+fees?|no\s+fees?"
+    r"(?:fee(?:s)?\s+(?:is|are)\s+)?waived|fee\s+waivers?|waivable|waivers?|zero\s+fees?|no\s+fees?"
     r")\b"
+)
+_WAIVER_EVIDENCE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:always\s+waived|always\s+free|unlimited\s+free|completely\s+free|"
+    r"guaranteed\s+approval|no\s+limits?\s+at\s+all|"
+    r"(?:fee(?:s)?\s+(?:is|are)\s+)?waived|fee\s+waivers?|waivable|waivers?|zero\s+fees?|no\s+fees?)\b"
+    r"|\bfree\s+(?:[a-z]+\s+){0,2}(?:wires?|transfers?|withdrawals?|access)\b"
+    r")"
 )
 _WAIVER_TX_TYPE_WORDS: frozenset[str] = frozenset({"domestic", "international", "incoming", "outgoing"})
 _WAIVER_CLAUSE_NEGATION_RE = re.compile(
@@ -1149,29 +1157,96 @@ def _detect_polarity_contradictions(scoped_pairs: list[tuple[str, list[str]]]) -
     return False
 
 
+_WAIVER_SUBJECT_STOPWORDS: frozenset[str] = (
+    _POLARITY_STOPWORDS
+    | _TIER_KEYWORDS
+    | _WAIVER_TX_TYPE_WORDS
+    | frozenset(
+        {
+            "always", "free", "unlimited", "completely", "guaranteed", "zero",
+            "fee", "fees", "waiver", "waivers", "waive", "waived", "waiving",
+            "member", "members", "account", "accounts", "holder", "holders",
+            "cardholder", "cardholders", "user", "users", "status", "segment",
+            "tier", "tiers", "eligible", "eligibility", "automatically",
+            "automatic", "receive", "receives", "received", "pay", "pays",
+            "paid", "charge", "charges", "per", "up", "only", "other",
+            "otherwise", "including", "across", "between", "under", "over",
+            "less", "more", "minimum", "maximum", "at", "least", "thereafter",
+            "preceding", "dollar", "dollars", "usd", "eur", "gbp", "inr", "jpy",
+            "aed", "cad", "aud", "chf", "sgd", "limit", "limits", "it", "they",
+            "them", "item", "items",
+        }
+    )
+)
+
+
 def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]) -> bool:
-    """Detect exaggerated universal/waiver claims or scope/tier/direction broadenings outside scoped evidence."""
+    """Detect exaggerated universal/waiver claims or scope/tier/direction/subject mismatches against evidence."""
     clause_split_re = re.compile(r"\s*(?:;|\b(?:while|whereas|but|however)\b)\s*", re.IGNORECASE)
     header_line_re = re.compile(rf"^.+?\([A-Z]+-[A-Z0-9-]+\s+v{CANONICAL_DOC_VERSION_PATTERN}\)\s+—\s+.+:\s*$")
 
     def _extract_dir_words(text: str) -> set[str]:
         return set(_TIER_WORD_RE.findall(text.lower())) & _WAIVER_TX_TYPE_WORDS
 
-    def _parse_ev_clauses(ev_texts: list[str]) -> list[tuple[str, set[str], set[str], bool]]:
-        out: list[tuple[str, set[str], set[str], bool]] = []
+    def _extract_waiver_subject_stems(text: str) -> set[str]:
+        return {
+            _simple_polarity_stem(w)
+            for w in _TIER_WORD_RE.findall(text.lower())
+            if w not in _WAIVER_SUBJECT_STOPWORDS and len(w) >= 2
+        }
+
+    def _parse_ev_clauses(ev_texts: list[str]) -> list[tuple[str, set[str], set[str], bool, set[str]]]:
+        out: list[tuple[str, set[str], set[str], bool, set[str]]] = []
         for raw_ev in ev_texts:
-            if not raw_ev:
+            if not raw_ev or raw_ev.lstrip().startswith(("{", "[")):
                 continue
             lines = raw_ev.splitlines()
-            body = "\n".join(lines[1:]) if (lines and header_line_re.match(lines[0].strip())) else raw_ev
-            for ev_clause in _split_evidence_clauses(body):
-                ev_low = re.sub(r"\s+", " ", ev_clause.strip().lower())
-                if not ev_low or _WAIVER_CLAUSE_NEGATION_RE.search(ev_low):
+            hdr_subj: set[str] = set()
+            hdr_dirs: set[str] = set()
+            if lines and header_line_re.match(lines[0].strip()):
+                sec_part = lines[0].strip().split("—", 1)[1].rstrip(":").strip()
+                hdr_subj = _extract_waiver_subject_stems(sec_part)
+                hdr_dirs = _extract_dir_words(sec_part)
+                body_lines = lines[1:]
+            else:
+                body_lines = lines
+
+            pending_heading_subj: set[str] = set()
+            pending_heading_dirs: set[str] = set()
+            for raw_line in body_lines:
+                line_s = raw_line.strip()
+                if not line_s:
                     continue
-                c_tiers = _extract_tier_keywords(ev_clause)
-                c_dirs = _extract_dir_words(ev_clause)
-                c_univ = bool(_UNIVERSAL_SCOPE_RE.search(ev_clause))
-                out.append((ev_low, c_tiers, c_dirs, c_univ))
+                # Capture short heading lines ("Domestic Wire Transfers:") without leaking across bullet rows
+                if line_s.endswith(":") and not line_s.startswith("-") and not re.search(r"[\d$%]", line_s):
+                    pending_heading_subj = _extract_waiver_subject_stems(line_s)
+                    pending_heading_dirs = _extract_dir_words(line_s)
+                    continue
+
+                semi_parts = [p.strip() for p in re.split(r";\s*", line_s) if p.strip()]
+                prefix_subj: set[str] = set()
+                prefix_dirs: set[str] = set()
+                for semi_part in semi_parts:
+                    part_subj = _extract_waiver_subject_stems(semi_part)
+                    part_dirs = _extract_dir_words(semi_part)
+                    for ev_clause in _split_evidence_clauses(semi_part):
+                        ev_low = re.sub(r"\s+", " ", ev_clause.strip().lower())
+                        if not ev_low or _WAIVER_CLAUSE_NEGATION_RE.search(ev_low):
+                            continue
+                        c_tiers = _extract_tier_keywords(ev_clause)
+                        c_dirs = _extract_dir_words(ev_clause) or set(prefix_dirs)
+                        c_univ = bool(_UNIVERSAL_SCOPE_RE.search(ev_clause))
+                        c_subj = _extract_waiver_subject_stems(ev_clause) | prefix_subj
+                        if not c_subj and not c_dirs:
+                            if pending_heading_subj or pending_heading_dirs:
+                                c_subj = set(pending_heading_subj)
+                                c_dirs = set(pending_heading_dirs)
+                            else:
+                                c_subj = set(hdr_subj)
+                                c_dirs = set(hdr_dirs)
+                        out.append((ev_low, c_tiers, c_dirs, c_univ, c_subj))
+                    prefix_subj |= part_subj
+                    prefix_dirs |= part_dirs
         return out
 
     for sent_prose, ev_texts in scoped_pairs:
@@ -1182,15 +1257,18 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
         # 1. Extreme absolutes must exist in at least one non-negated evidence clause
         for match in _UNSUPPORTED_ABSOLUTE_RE.finditer(sent_prose):
             phrase = re.sub(r"\s+", " ", match.group(0).strip().lower())
-            if not any(phrase in ev_low for ev_low, _, _, _ in parsed_ev_clauses):
+            if not any(phrase in ev_low for ev_low, _, _, _, _ in parsed_ev_clauses):
                 return True
 
-        # 2. Scope / Tier / Transaction-Type binding on affirmative waiver or absolute claims
+        # 2. Affirmative waiver requirement + tier / scope / direction / fee-or-service subject binding
         waiver_ev_clauses = [
-            (ev_low, ev_tiers, ev_dirs, ev_univ)
-            for ev_low, ev_tiers, ev_dirs, ev_univ in parsed_ev_clauses
-            if _WAIVER_SCOPE_CLAIM_RE.search(ev_low)
+            (ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj)
+            for ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj in parsed_ev_clauses
+            if _WAIVER_EVIDENCE_RE.search(ev_low)
         ]
+        sent_core = _extract_waiver_subject_stems(sent_prose)
+        sent_dirs = _extract_dir_words(sent_prose)
+
         for ans_clause in clause_split_re.split(sent_prose):
             ans_c = ans_clause.strip()
             if not ans_c or _WAIVER_CLAUSE_NEGATION_RE.search(ans_c):
@@ -1198,20 +1276,26 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
             if not (_UNSUPPORTED_ABSOLUTE_RE.search(ans_c) or _WAIVER_SCOPE_CLAIM_RE.search(ans_c)):
                 continue
 
+            if not waiver_ev_clauses:
+                return True
+
             ans_univ = bool(_UNIVERSAL_SCOPE_RE.search(ans_c))
             ans_tiers = _extract_tier_keywords(ans_c)
-            ans_dirs = _extract_dir_words(ans_c)
-            if not waiver_ev_clauses:
-                if _UNSUPPORTED_ABSOLUTE_RE.search(ans_c):
-                    return True
-                continue
+            ans_subj = _extract_waiver_subject_stems(ans_c)
+            ans_core = ans_subj or sent_core
+            ans_dirs = _extract_dir_words(ans_c) or (sent_dirs if not ans_subj else set())
 
             compatible_found = False
-            for _ev_low, ev_tiers, ev_dirs, ev_univ in waiver_ev_clauses:
+            for _ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj in waiver_ev_clauses:
                 if ev_tiers and not ev_univ:
                     if ans_univ or not ans_tiers or not ans_tiers.issubset(ev_tiers):
                         continue
                 if ev_dirs and ans_dirs and not ans_dirs.issubset(ev_dirs):
+                    continue
+                if ans_core:
+                    if not ev_subj or not (ans_core & ev_subj):
+                        continue
+                elif ev_subj:
                     continue
                 compatible_found = True
                 break

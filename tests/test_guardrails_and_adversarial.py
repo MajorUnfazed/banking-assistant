@@ -1056,4 +1056,79 @@ def test_d2_waiver_claim_rejects_broadened_universal_scope_and_tier_mismatch() -
     assert "CITATIONS_VERIFIED" in res_ok.flags
 
 
+def test_d2_waiver_requires_affirmative_waiver_for_same_fee_or_service() -> None:
+    """Residual D2: Waivers require affirmative waiver evidence AND matching fee/service subject."""
+    cit_str = "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]"
+
+    # Case 1: Claim states a waiver, but cited evidence only mentions business-day processing (zero affirmative waiver)
+    no_waiver_ev = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": cit_str,
+        "snippet": "International wires are processed on business days.",
+    }
+    for claim_1 in (
+        f"International wire fees are waived {cit_str}.",
+        "International wire fees are waived.",
+    ):
+        res_no_waiver = verify_citations(
+            claim_1,
+            [no_waiver_ev],
+            abstained=False,
+            require_evidence=True,
+        )
+        assert "UNGROUNDED_ABSOLUTE_CLAIM" in res_no_waiver.flags
+        assert "CITATIONS_VERIFIED" not in res_no_waiver.flags
+        assert res_no_waiver.is_verified is False
+        assert "**Verified Sources:**" not in res_no_waiver.text
+
+    # Case 2: Cited evidence has an affirmative Premier waiver, but for overseas ATM or international ATM fees (different service)
+    for atm_snippet in (
+        "For Premier members, overseas ATM fees are always waived.",
+        "For Premier members, international ATM withdrawal fees are always waived.",
+    ):
+        atm_waiver_ev = {
+            "document_id": "POL-WIRE-002",
+            "version": "2.0",
+            "effective_date": "2026-07-01",
+            "section": "International Wire Transfers",
+            "page": None,
+            "citation": cit_str,
+            "snippet": atm_snippet,
+        }
+        res_wrong_service = verify_citations(
+            f"For Premier members, international wire fees are always waived {cit_str}.",
+            [atm_waiver_ev],
+            abstained=False,
+            require_evidence=True,
+        )
+        assert "UNGROUNDED_ABSOLUTE_CLAIM" in res_wrong_service.flags
+        assert "CITATIONS_VERIFIED" not in res_wrong_service.flags
+        assert res_wrong_service.is_verified is False
+        assert "**Verified Sources:**" not in res_wrong_service.text
+
+    # Same-tier, same-direction, same-service affirmative waiver continues to pass
+    wire_waiver_ev = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": cit_str,
+        "snippet": "For Premier members, international wire fees are always waived.",
+    }
+    res_supported = verify_citations(
+        f"For Premier members, international wire fees are always waived {cit_str}.",
+        [wire_waiver_ev],
+        abstained=False,
+        require_evidence=True,
+    )
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" not in res_supported.flags
+    assert "CITATIONS_VERIFIED" in res_supported.flags
+    assert res_supported.is_verified is True
+
+
 
