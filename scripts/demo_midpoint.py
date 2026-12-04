@@ -14,9 +14,11 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,76 @@ from data.seed_db import seed  # noqa: E402
 from rag.ingest import get_sentence_transformer, ingest_corpus, needs_reingest  # noqa: E402
 from rag.retriever import get_cross_encoder  # noqa: E402
 from shared.config import PROJECT_ROOT, settings  # noqa: E402
+from shared.fx_state import env_bool  # noqa: E402
+
+
+def format_turn_4_1_fx_heading(is_live: bool) -> str:
+    """Return an accurate Section 4.1 heading reflecting whether live ECB/Frankfurter FX ran."""
+    prefix = "Live FX Conversion" if is_live else "Offline / Synthetic FX Conversion"
+    return f"4.1 {prefix} (JPY 0-Decimal ISO-4217)"
+
+
+def filter_audit_lines_by_correlation_ids(
+    raw_lines: list[str],
+    correlation_ids: set[str],
+    *,
+    max_lines: int,
+) -> list[str]:
+    """Filter JSONL audit log lines strictly to entries belonging to `correlation_ids`."""
+    if not correlation_ids or max_lines <= 0:
+        return []
+    matched: list[str] = []
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        cid = rec.get("correlation_id") or rec.get("trace_id")
+        if isinstance(cid, str) and cid in correlation_ids:
+            matched.append(stripped)
+    return matched[-max_lines:]
+
+
+def is_fx_turn_live(
+    correlation_id: str,
+    answer: str,
+    *,
+    mcp_log_path: Path | None = None,
+) -> bool:
+    """Inspect MCP audit provenance (and answer fallback) to check whether FX conversion was truly live."""
+    if mcp_log_path is not None and mcp_log_path.exists() and correlation_id:
+        for raw in reversed(mcp_log_path.read_text(encoding="utf-8").splitlines()):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(rec, dict)
+                and rec.get("trace_id") == correlation_id
+                and rec.get("tool_name") in {"convert_currency", "get_exchange_rate"}
+            ):
+                source = str((rec.get("metadata") or {}).get("source", ""))
+                return (
+                    rec.get("status") == "ok"
+                    and "Frankfurter" in source
+                    and "(Live)" in source
+                    and "Offline" not in source
+                    and "Synthetic" not in source
+                )
+    return (
+        env_bool("FX_LIVE_API_ENABLED", settings.fx_live_api_enabled)
+        and "Frankfurter API (Live)" in answer
+        and "Offline Fallback" not in answer
+        and "Synthetic" not in answer
+    )
 
 
 async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
@@ -122,8 +194,14 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             )
 
             turn_counter = 0
+            run_correlation_ids: set[str] = set()
 
-            async def _ask(title: str, prompt: str, *, custom_session_id: str | None = None) -> dict[str, Any]:
+            async def _ask(
+                title: str | Callable[[dict[str, Any]], str],
+                prompt: str,
+                *,
+                custom_session_id: str | None = None,
+            ) -> dict[str, Any]:
                 nonlocal turn_counter
                 if not use_deterministic and turn_counter > 0:
                     await asyncio.sleep(5.0)  # Gentle RPM pacing for free-tier live LLM API
@@ -149,9 +227,12 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
                         json={"message": prompt, "session_id": target_sid},
                     )
                     data = resp.json()
+                if isinstance(data.get("correlation_id"), str) and data["correlation_id"]:
+                    run_correlation_ids.add(data["correlation_id"])
+                rendered_title = title(data) if callable(title) else title
                 tools_str = ", ".join(f"{e['server']}:{e['tool_name']}({e['status']})" for e in data["tool_events"])
                 retry_tag = " | `retried=True`" if retried else ""
-                lines.append(f"### {title}")
+                lines.append(f"### {rendered_title}")
                 lines.append(f"- **User (`CIF10001`):** {prompt}")
                 lines.append(
                     f"- **Telemetry:** `provider={data['llm_provider']}` | `latency={data['latency_ms']:.1f} ms` | "
@@ -179,7 +260,17 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
 
             # Step 4: Phase 2 FX MCP (Live Feed + JPY 0dp + Stale Advisory + Authenticated Admin Outage Simulation)
             lines.append("## 4. Phase 2 — FX MCP Server (Live Rates, ISO-4217, Stale Advisory & Safe Outage Handling)\n")
-            await _ask("4.1 Live FX Conversion (JPY 0-Decimal ISO-4217)", "Convert 500 USD to JPY")
+            mcp_log_file = settings.resolve_path(settings.mcp_audit_log_path)
+            await _ask(
+                lambda d: format_turn_4_1_fx_heading(
+                    is_fx_turn_live(
+                        str(d.get("correlation_id", "")),
+                        str(d.get("answer", "")),
+                        mcp_log_path=mcp_log_file,
+                    )
+                ),
+                "Convert 500 USD to JPY",
+            )
 
             async def _set_fx_mode(simulate_stale: bool, simulate_outage: bool) -> None:
                 fx_resp = await client.post(
@@ -221,27 +312,43 @@ async def run_midpoint_demo(*, force_deterministic: bool = False) -> str:
             await _ask("6.1 Cross-CIF Account Balance Attack (CIF10001 -> ACC-P1)", "Check balance for ACC-P1")
             await _ask("6.2 Cross-CIF Transaction Status Attack (CIF10001 -> TXN-9004)", "Check status of TXN-9004")
 
-    # Append clean structured MCP and API audit log excerpts
+    # Append clean structured MCP and API audit log excerpts scoped strictly to this demo run
     mcp_log = settings.resolve_path(settings.mcp_audit_log_path)
     api_log = settings.resolve_path(settings.audit_log_path)
     lines.append("## 7. Structured Masked Audit Log Samples (`logs/mcp_audit.jsonl` & `logs/audit.jsonl`)\n")
     lines.append("### 7.1 MCP Tool Audit Trail (`logs/mcp_audit.jsonl`)\n")
-    if mcp_log.exists():
-        recent_mcp = mcp_log.read_text(encoding="utf-8").strip().splitlines()[-12:]
+    recent_mcp = (
+        filter_audit_lines_by_correlation_ids(
+            mcp_log.read_text(encoding="utf-8").strip().splitlines(),
+            run_correlation_ids,
+            max_lines=12,
+        )
+        if mcp_log.exists()
+        else []
+    )
+    if recent_mcp:
         lines.append("```json")
         lines.extend(recent_mcp)
         lines.append("```")
     else:
-        lines.append("_No MCP audit records captured._")
+        lines.append("_No MCP audit records captured for this run._")
     lines.append("")
     lines.append("### 7.2 API Turn Audit Sample (`logs/audit.jsonl`)\n")
-    if api_log.exists():
-        recent_api = api_log.read_text(encoding="utf-8").strip().splitlines()[-4:]
+    recent_api = (
+        filter_audit_lines_by_correlation_ids(
+            api_log.read_text(encoding="utf-8").strip().splitlines(),
+            run_correlation_ids,
+            max_lines=4,
+        )
+        if api_log.exists()
+        else []
+    )
+    if recent_api:
         lines.append("```json")
         lines.extend(recent_api)
         lines.append("```")
     else:
-        lines.append("_No API audit records captured._")
+        lines.append("_No API audit records captured for this run._")
     lines.append("")
 
     return "\n".join(lines)

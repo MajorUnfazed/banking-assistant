@@ -168,7 +168,7 @@ _CLAIM_AMOUNT_RE = re.compile(
 )
 _CLAIM_PERCENT_RE = re.compile(r"(?<![\w.])(-)?(\d+(?:\.\d+)?)%")
 _UNSUPPORTED_ABSOLUTE_RE = re.compile(
-    r"(?i)\b(?:unlimited\s+free|always\s+free|completely\s+free|guaranteed\s+approval|no\s+limits?\s+at\s+all)\b"
+    r"(?i)\b(?:unlimited\s+free|always\s+free|always\s+waived|completely\s+free|guaranteed\s+approval|no\s+limits?\s+at\s+all)\b"
 )
 _CLAIM_TIME_RE = re.compile(r"(?<![:\d])\b(0?[1-9]|1[0-2]):([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
 _DURATION_CLAIM_RE = re.compile(
@@ -1126,14 +1126,22 @@ def _detect_polarity_contradictions(scoped_pairs: list[tuple[str, list[str]]]) -
     return False
 
 
+def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]) -> bool:
+    """Detect exaggerated universal/waiver phrases not backed verbatim by each sentence's scoped evidence."""
+    for sent_prose, ev_texts in scoped_pairs:
+        if not sent_prose.strip():
+            continue
+        evidence_norm = re.sub(r"\s+", " ", "\n".join(ev_texts).lower())
+        for match in _UNSUPPORTED_ABSOLUTE_RE.finditer(sent_prose):
+            phrase = re.sub(r"\s+", " ", match.group(0).strip().lower())
+            if phrase not in evidence_norm:
+                return True
+    return False
+
+
 def _has_ungrounded_absolute_claim(answer_text: str, evidence_texts: list[str]) -> bool:
     """Detect exaggerated universal/waiver phrases not backed verbatim by retrieved evidence."""
-    evidence_norm = re.sub(r"\s+", " ", "\n".join(evidence_texts).lower())
-    for match in _UNSUPPORTED_ABSOLUTE_RE.finditer(answer_text):
-        phrase = re.sub(r"\s+", " ", match.group(0).strip().lower())
-        if phrase not in evidence_norm:
-            return True
-    return False
+    return _detect_ungrounded_absolute_claims([(answer_text, evidence_texts)])
 
 
 def verify_citations(
@@ -1359,7 +1367,7 @@ def verify_citations(
     )
 
     # Per-sentence cited-section binding: a sentence citing [DOC | Section] cannot cite numbers only present in another chunk
-    scoped_polarity_pairs: list[tuple[str, list[str]]] = []
+    scoped_sentence_pairs: list[tuple[str, list[str]]] = []
     for sent in _split_answer_sentences_for_grounding(cleaned_text):
         sent_prose = _strip_citation_brackets(sent)
         if retrieved_citations:
@@ -1400,21 +1408,21 @@ def verify_citations(
                     require_evidence=True,
                 )
                 unverified_set.update(scoped_unverified)
-                scoped_polarity_pairs.append((sent_prose, scoped_evidence))
+                scoped_sentence_pairs.append((sent_prose, scoped_evidence))
             else:
-                scoped_polarity_pairs.append((sent_prose, evidence_texts))
+                scoped_sentence_pairs.append((sent_prose, evidence_texts))
         else:
-            scoped_polarity_pairs.append((sent_prose, evidence_texts))
+            scoped_sentence_pairs.append((sent_prose, evidence_texts))
 
     unverified_claims = sorted(unverified_set)
     if unverified_claims:
         flags.append("UNVERIFIED_NUMERIC_CLAIM")
 
-    has_ungrounded_abs = _has_ungrounded_absolute_claim(cleaned_text, evidence_texts)
+    has_ungrounded_abs = _detect_ungrounded_absolute_claims(scoped_sentence_pairs)
     if has_ungrounded_abs:
         flags.append("UNGROUNDED_ABSOLUTE_CLAIM")
 
-    has_polarity_contradiction = _detect_polarity_contradictions(scoped_polarity_pairs)
+    has_polarity_contradiction = _detect_polarity_contradictions(scoped_sentence_pairs)
     if has_polarity_contradiction:
         flags.append("POLARITY_CONTRADICTION")
 

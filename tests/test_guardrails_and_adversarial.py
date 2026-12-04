@@ -1,9 +1,9 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from openai import APITimeoutError, RateLimitError
+from openai import APITimeoutError, NotFoundError, RateLimitError
 
 from backend.guardrails import (
     detect_voluntary_abstention,
@@ -184,7 +184,7 @@ def test_llm_compatibility_guard_omits_unsupported_parameters() -> None:
 
 @pytest.mark.asyncio
 async def test_llm_automatic_fallback_on_429_rate_limit() -> None:
-    orch = BankingOrchestrator(force_deterministic=False)
+    orch = BankingOrchestrator(retriever=Mock())
     fake_req = httpx.Request("POST", "https://example.test/v1/chat/completions")
     fake_resp = httpx.Response(429, request=fake_req)
     rate_err = RateLimitError("Rate limited", response=fake_resp, body={"error": "429"})
@@ -218,7 +218,7 @@ async def test_llm_automatic_fallback_on_429_rate_limit() -> None:
 
 @pytest.mark.asyncio
 async def test_llm_automatic_fallback_on_timeout() -> None:
-    orch = BankingOrchestrator(force_deterministic=False)
+    orch = BankingOrchestrator(retriever=Mock())
     fake_req = httpx.Request("POST", "https://example.test/v1/chat/completions")
     timeout_err = APITimeoutError(request=fake_req)
 
@@ -246,6 +246,44 @@ async def test_llm_automatic_fallback_on_timeout() -> None:
     assert calls == 2
     assert provider.startswith("fallback:")
     assert resp.choices[0].message.content == "Fallback after timeout"
+
+
+@pytest.mark.asyncio
+async def test_google_fallback_chain_reaches_legacy_models_in_order(monkeypatch) -> None:
+    from backend.orchestrator import settings
+
+    monkeypatch.setattr(settings, "llm_model", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "llm_fallback_model", "gemma-4-31b-it")
+    monkeypatch.setattr(
+        settings, "llm_fallback_base_url", "https://generativelanguage.googleapis.com/v1beta/openai/"
+    )
+    orch = BankingOrchestrator(retriever=Mock())
+    request = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    limited = RateLimitError("Rate limited", response=httpx.Response(429, request=request), body=None)
+    unavailable = NotFoundError("Model unavailable", response=httpx.Response(404, request=request), body=None)
+    completion = object()
+    create = AsyncMock(side_effect=[limited] * 7 + [unavailable, completion])
+
+    with patch("backend.orchestrator.AsyncOpenAI") as mock_openai:
+        mock_openai.return_value.chat.completions.create = create
+        result, provider = await orch._call_llm_with_fallback(
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[],
+        )
+
+    assert [call.kwargs["model"] for call in create.await_args_list] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    ]
+    assert result is completion
+    assert provider == "fallback:gemini-2.0-flash-lite"
 
 
 def test_verify_citations_strips_fake_tags_when_retrieved_empty_and_checks_metadata_and_numbers() -> None:
@@ -938,5 +976,49 @@ def test_d2_ungrounded_absolute_claim_sets_is_verified_false() -> None:
     assert waiver.is_verified is False
     assert "CITATIONS_VERIFIED" not in waiver.flags
     assert "**Verified Sources:**" not in waiver.text
+
+
+def test_d4_absolute_claim_cannot_borrow_support_across_sections() -> None:
+    """D4: Sentence-scoped absolute/waiver claims must only match that sentence's cited section evidence."""
+    dom_hours = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "Domestic Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01]",
+        "snippet": "Domestic wire cutoff time is 4:00 PM EST on business days.",
+    }
+    intl_waiver = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]",
+        "snippet": "For Premier members, international wire fees are always waived.",
+    }
+
+    bad = verify_citations(
+        "Domestic wire fees are always waived "
+        "[POL-WIRE-002 | v2.0 | Domestic Wire Transfers | Effective 2026-07-01].",
+        [dom_hours, intl_waiver],
+        abstained=False,
+    )
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" in bad.flags
+    assert bad.is_verified is False
+    assert "CITATIONS_VERIFIED" not in bad.flags
+    assert "**Verified Sources:**" not in bad.text
+
+    good = verify_citations(
+        "For Premier members, international wire fees are always waived "
+        "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01].",
+        [dom_hours, intl_waiver],
+        abstained=False,
+    )
+    assert "UNGROUNDED_ABSOLUTE_CLAIM" not in good.flags
+    assert good.is_verified is True
+    assert "CITATIONS_VERIFIED" in good.flags
+
 
 

@@ -1,5 +1,6 @@
 """Hardened FastMCP 4 FX Rate & Currency Conversion Server (Live ECB/Frankfurter + Cache + Synthetic Fallback)."""
 
+import json
 import os
 import re
 import time
@@ -197,9 +198,16 @@ async def _fetch_live_usd_rates(
     if not live_enabled:
         return dict(USD_BASE_RATES), set(), now, FX_SYNTHETIC_SOURCE, False, None, False
 
-    if _LIVE_TABLE_CACHE is not None and ttl_seconds > 0:
+    effective_ttl = min(max(0, int(ttl_seconds)), MAX_STALE_CACHE_AGE_SECONDS)
+    if _LIVE_TABLE_CACHE is not None:
         cached_table, cached_live_syms, cached_ts, cached_obs_date = _LIVE_TABLE_CACHE
-        if (now - cached_ts).total_seconds() < ttl_seconds and _is_obs_date_fresh(cached_obs_date, now.date()):
+        cache_age = (now - cached_ts).total_seconds()
+        if (
+            effective_ttl > 0
+            and cache_age <= MAX_STALE_CACHE_AGE_SECONDS
+            and cache_age < effective_ttl
+            and _is_obs_date_fresh(cached_obs_date, now.date())
+        ):
             return cached_table, cached_live_syms, cached_ts, FX_LIVE_SOURCE, False, cached_obs_date, False
 
     api_url = os.environ.get("FX_API_URL", settings.fx_api_url)
@@ -213,7 +221,11 @@ async def _fetch_live_usd_rates(
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(api_url, params={"base": "USD", "symbols": symbols})
             resp.raise_for_status()
-            payload = resp.json()
+            raw_text = getattr(resp, "text", None)
+            if isinstance(raw_text, str) and raw_text.strip():
+                payload = json.loads(raw_text, parse_float=Decimal, parse_int=Decimal)
+            else:
+                payload = resp.json()
 
         if not isinstance(payload, dict):
             raise ValueError("Live FX payload must be a JSON object")
@@ -243,10 +255,15 @@ async def _fetch_live_usd_rates(
         for code, val in raw_rates.items():
             code_u = str(code).strip().upper()
             if code_u in USD_BASE_RATES:
-                try:
-                    dec_val = Decimal(str(val))
-                except InvalidOperation as exc:
-                    raise ValueError(f"Non-numeric live FX rate for {code_u}: {val!r}") from exc
+                if isinstance(val, bool):
+                    raise ValueError(f"Non-numeric live FX rate for {code_u}: {val!r}")
+                if isinstance(val, Decimal):
+                    dec_val = val
+                else:
+                    try:
+                        dec_val = Decimal(str(val))
+                    except InvalidOperation as exc:
+                        raise ValueError(f"Non-numeric live FX rate for {code_u}: {val!r}") from exc
                 if not dec_val.is_finite() or dec_val <= Decimal("0"):
                     raise ValueError(f"Invalid non-positive live FX rate for {code_u}: {val!r}")
                 if code_u == "USD":
@@ -301,7 +318,7 @@ async def _lookup_rate_with_meta(
     if simulate_outage:
         raise ToolError("FX_SERVICE_UNAVAILABLE: FX rate provider outage is currently active.")
 
-    ttl_seconds = _get_ttl_seconds()
+    ttl_seconds = min(max(0, int(_get_ttl_seconds())), MAX_STALE_CACHE_AGE_SECONDS)
     now = datetime.now(UTC)
 
     # Short-circuit identity pair (e.g. USD/USD) without unnecessary external HTTP calls
@@ -327,12 +344,14 @@ async def _lookup_rate_with_meta(
         cached_rate, cached_raw, cached_ts, cached_source, cached_obs_date = cached
         age = (now - cached_ts).total_seconds()
         obs_ok = (not live_enabled) or _is_obs_date_fresh(cached_obs_date, now.date())
-        if ttl_seconds > 0 and age < ttl_seconds and obs_ok and not simulate_stale:
+        if age > MAX_STALE_CACHE_AGE_SECONDS:
+            _RATE_CACHE.pop(key, None)
+        elif ttl_seconds > 0 and age < ttl_seconds and obs_ok and not simulate_stale:
             return cached_rate, cached_raw, cached_ts, cached_source, False, True, None
-        if simulate_stale and age <= MAX_STALE_CACHE_AGE_SECONDS:
+        elif simulate_stale and age <= MAX_STALE_CACHE_AGE_SECONDS:
             stale_ts = cached_ts if age > ttl_seconds else now - timedelta(seconds=max(ttl_seconds + 3600, 7200))
             return cached_rate, cached_raw, stale_ts, cached_source, True, True, None
-        if not obs_ok or age > MAX_STALE_CACHE_AGE_SECONDS:
+        elif not obs_ok:
             _RATE_CACHE.pop(key, None)
 
     rates_table, live_syms, fetched_ts, source, live_stale, obs_date_str, obs_stale = (

@@ -70,9 +70,16 @@ def _build_fx_mcp_env() -> dict[str, str]:
         settings.resolve_path(settings.mcp_audit_log_path)
     )
     env["MCP_STDERR_DIR"] = os.environ.get("MCP_STDERR_DIR") or str(settings.resolve_path(settings.mcp_stderr_dir))
+    fx_defaults: dict[str, str] = {
+        "FX_LIVE_API_ENABLED": str(settings.fx_live_api_enabled).lower(),
+        "FX_API_URL": settings.fx_api_url,
+        "FX_API_TIMEOUT_SECONDS": str(settings.fx_api_timeout_seconds),
+        "FX_CACHE_TTL_SECONDS": str(settings.fx_cache_ttl_seconds),
+        "FX_SIMULATE_STALE": str(settings.fx_simulate_stale).lower(),
+        "FX_SIMULATE_OUTAGE": str(settings.fx_simulate_outage).lower(),
+    }
     for key in _FX_OPTIONAL_ENV_KEYS:
-        if key in os.environ:
-            env[key] = os.environ[key]
+        env[key] = os.environ[key] if (key in os.environ and os.environ[key] != "") else fx_defaults[key]
     return env
 
 
@@ -81,8 +88,8 @@ def _build_account_mcp_env() -> dict[str, str]:
     env = _copy_base_os_env()
     env["HORIZON_SERVICE_ROLE"] = "account_mcp"
     env["DATABASE_PATH"] = str(settings.get_database_path())
-    env["MCP_JWT_SECRET"] = settings.get_mcp_jwt_secret()
-    env["CARD_ENCRYPTION_KEY"] = settings.get_fernet_key()
+    env["MCP_JWT_SECRET"] = os.environ.get("MCP_JWT_SECRET") or settings.get_mcp_jwt_secret()
+    env["CARD_ENCRYPTION_KEY"] = os.environ.get("CARD_ENCRYPTION_KEY") or settings.get_fernet_key()
     env["MCP_AUDIT_LOG_PATH"] = os.environ.get("MCP_AUDIT_LOG_PATH") or str(
         settings.resolve_path(settings.mcp_audit_log_path)
     )
@@ -511,7 +518,10 @@ class MCPClientManager:
         *,
         session_token: str | None = None,
     ) -> MCPToolResult:
-        """Invoke a read-only Account MCP tool with out-of-band signed MCP JWT injection."""
+        """Invoke a read-only Account MCP tool with mandatory parent-bound signed MCP JWT injection."""
+        if not isinstance(session_token, str) or not session_token.strip():
+            raise ValueError("UNAUTHORIZED: Parent session_token is required for Account MCP delegation.")
+
         started = time.perf_counter()
         rogue_keys = [k for k in arguments if str(k).lower() in FORBIDDEN_IDENTITY_KEYS]
         if rogue_keys:
@@ -532,35 +542,32 @@ class MCPClientManager:
                 latency_ms=elapsed,
             )
 
-        parent_token_hash: str | None = None
-        parent_exp: int | None = None
-        if session_token:
-            try:
-                token_cif, parent_exp = verify_cif_token_with_exp(session_token)
-            except Exception as exc:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                logger.warning("Rejected Account MCP call with invalid/revoked parent session: %s", exc)
-                return MCPToolResult(
-                    server="account",
-                    tool_name=name,
-                    ok=False,
-                    data=None,
-                    error_code="UNAUTHORIZED",
-                    error_message="Parent session token is invalid or revoked.",
-                    latency_ms=elapsed,
-                )
-            if token_cif != cif_number:
-                elapsed = (time.perf_counter() - started) * 1000.0
-                return MCPToolResult(
-                    server="account",
-                    tool_name=name,
-                    ok=False,
-                    data=None,
-                    error_code="UNAUTHORIZED",
-                    error_message="Parent session identity mismatch.",
-                    latency_ms=elapsed,
-                )
-            parent_token_hash = hash_token(session_token)
+        try:
+            token_cif, parent_exp = verify_cif_token_with_exp(session_token)
+        except Exception as exc:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            logger.warning("Rejected Account MCP call with invalid/revoked parent session: %s", exc)
+            return MCPToolResult(
+                server="account",
+                tool_name=name,
+                ok=False,
+                data=None,
+                error_code="UNAUTHORIZED",
+                error_message="Parent session token is invalid or revoked.",
+                latency_ms=elapsed,
+            )
+        if token_cif != cif_number:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            return MCPToolResult(
+                server="account",
+                tool_name=name,
+                ok=False,
+                data=None,
+                error_code="UNAUTHORIZED",
+                error_message="Parent session identity mismatch.",
+                latency_ms=elapsed,
+            )
+        parent_token_hash = hash_token(session_token)
 
         try:
             mcp_jwt = create_mcp_token(

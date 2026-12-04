@@ -335,40 +335,43 @@ class BankingOrchestrator:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> tuple[Any, str]:
-        primary_client = self._get_or_create_llm_client(is_fallback=False)
-        primary_kwargs = _build_completion_kwargs(
-            model=settings.llm_model,
-            messages=messages,
-            tools=tools,
-            reasoning_effort=settings.llm_reasoning_effort,
-        )
-        try:
-            resp = await primary_client.chat.completions.create(**primary_kwargs)
-            return resp, f"primary:{settings.llm_model}"
-        except (RateLimitError, APITimeoutError, APIConnectionError, APIStatusError) as exc:
-            status_code = getattr(exc, "status_code", None)
-            should_fallback = (
-                isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError))
-                or status_code in {429, 500, 502, 503, 504}
-            )
-            if not should_fallback or not settings.llm_fallback_model:
-                raise
-            logger.warning(
-                "Primary LLM (%s) failed with %s (status=%s); failing over to %s",
-                settings.llm_model,
-                type(exc).__name__,
-                status_code,
-                settings.llm_fallback_model,
-            )
-            fallback_client = self._get_or_create_llm_client(is_fallback=True)
-            fallback_kwargs = _build_completion_kwargs(
-                model=settings.llm_fallback_model,
+        models = [("primary", settings.llm_model)]
+        models.extend(("fallback", model) for model in settings.llm_fallback_models)
+        # A separately configured fallback endpoint or key can serve the same model.
+        if (
+            settings.llm_base_url.rstrip("/") == settings.llm_fallback_base_url.rstrip("/")
+            and (settings.llm_fallback_api_key or settings.llm_api_key) == settings.llm_api_key
+        ):
+            models = [models[0], *(entry for entry in models[1:] if entry[1] != settings.llm_model)]
+
+        for index, (provider, model) in enumerate(models):
+            is_fallback = provider == "fallback"
+            client = self._get_or_create_llm_client(is_fallback=is_fallback)
+            kwargs = _build_completion_kwargs(
+                model=model,
                 messages=messages,
                 tools=tools,
-                reasoning_effort=None,
+                reasoning_effort=None if is_fallback else settings.llm_reasoning_effort,
             )
-            resp = await fallback_client.chat.completions.create(**fallback_kwargs)
-            return resp, f"fallback:{settings.llm_fallback_model}"
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                return response, f"{provider}:{model}"
+            except (RateLimitError, APITimeoutError, APIConnectionError, APIStatusError) as exc:
+                status_code = getattr(exc, "status_code", None)
+                can_fail_over = (
+                    isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError))
+                    or status_code in {429, 500, 502, 503, 504}
+                    or (is_fallback and status_code == 404)
+                )
+                if not can_fail_over or index == len(models) - 1:
+                    raise
+                logger.warning(
+                    "LLM %s failed with %s (status=%s); failing over to %s",
+                    model,
+                    type(exc).__name__,
+                    status_code,
+                    models[index + 1][1],
+                )
 
     def _run_rag_tool(
         self,
@@ -546,7 +549,15 @@ class BankingOrchestrator:
         if res.ok:
             is_stale = bool(res.data and res.data.get("is_stale"))
             status = "stale" if is_stale else "ok"
-            summary = "Returned stale FX rate" if is_stale else f"Succeeded ({res.server} MCP)"
+            if tool_name == "convert_currency" and res.data:
+                src_ccy = str(res.data.get("from_currency", arguments.get("from_currency", ""))).upper()
+                dst_ccy = str(res.data.get("to_currency", arguments.get("to_currency", ""))).upper()
+                orig_amt = str(res.data.get("original_amount", arguments.get("amount", "")))
+                conv_amt = str(res.data.get("converted_amount", ""))
+                detail = f"{src_ccy} {orig_amt} -> {dst_ccy} {conv_amt}".strip()
+                summary = f"Returned stale FX rate ({detail})" if is_stale else f"Converted {detail}"
+            else:
+                summary = "Returned stale FX rate" if is_stale else f"Succeeded ({res.server} MCP)"
         elif res.error_code in {"ACCESS_DENIED_OR_NOT_FOUND", "UNAUTHORIZED"}:
             status = "denied"
             summary = res.error_code

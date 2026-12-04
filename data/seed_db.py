@@ -18,6 +18,7 @@ SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 
+DROP TABLE IF EXISTS revocation_meta;
 DROP TABLE IF EXISTS revoked_tokens;
 DROP TABLE IF EXISTS chat_messages;
 DROP TABLE IF EXISTS transactions;
@@ -94,6 +95,13 @@ CREATE TABLE revoked_tokens (
     expires_at TEXT NOT NULL,
     revoked_at TEXT NOT NULL
 );
+
+CREATE TABLE revocation_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
+
+INSERT INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', '0');
 
 CREATE INDEX idx_accounts_cif ON accounts(cif_number);
 CREATE INDEX idx_cards_cif ON cards(cif_number);

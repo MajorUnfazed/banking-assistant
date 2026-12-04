@@ -844,3 +844,109 @@ def test_demo_rollback_scoped_by_cif_prevents_cross_customer_deletion() -> None:
     assert deleted == 1
     assert [m["content"] for m in get_chat_history("CIF10001", sess)] == ["cif1 initial prompt"]
     assert [m["content"] for m in get_chat_history("CIF10002", sess)] == ["cif2 protected message"]
+
+
+def test_d8_l14_eval_scorer_rejects_wrong_fx_currency_trace() -> None:
+    """D8: L14 composite scorer must reject wrong-currency FX conversions (e.g. USD->JPY for 1820.00)."""
+    from types import SimpleNamespace
+
+    from eval.run_eval import LIVE_LLM_BENCHMARK, _evaluate_live_case
+
+    l14 = next(c for c in LIVE_LLM_BENCHMARK if c["id"] == "L14")
+    c_pol = "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]"
+
+    # Wrong currency (USD -> JPY for 1820.00) even when answer mentions EUR text
+    bad_resp = SimpleNamespace(
+        answer=(
+            "Your checking balance is $1,820.00 (1,674.40 EUR). "
+            f"The retail international wire fee is $40.00 {c_pol}."
+        ),
+        abstained=False,
+        citation_verified=True,
+        llm_provider="primary:gemini-3.5-flash-lite",
+        tool_events=[
+            {"tool_name": "get_account_balance", "status": "ok", "summary": "Succeeded (account MCP)"},
+            {"tool_name": "convert_currency", "status": "ok", "summary": "Converted USD 1820.00 -> JPY 277368"},
+            {"tool_name": "search_banking_knowledge", "status": "ok", "summary": "Succeeded (rag)"},
+        ],
+    )
+    bad_fx_calls = [
+        (
+            "convert_currency",
+            {"amount": "1820.00", "from_currency": "USD", "to_currency": "JPY"},
+            {
+                "original_amount": "1820.00",
+                "from_currency": "USD",
+                "to_currency": "JPY",
+                "converted_amount": "277368",
+            },
+        )
+    ]
+    bad_pass, bad_tools_ok, _cit, _abst = _evaluate_live_case(l14, bad_resp, bad_fx_calls)
+    assert bad_pass is False
+    assert bad_tools_ok is False
+
+    # Also fail when fx_calls is empty and tool_events summary carries wrong currency
+    bad_pass_summary, bad_tools_summary, _, _ = _evaluate_live_case(l14, bad_resp, [])
+    assert bad_pass_summary is False
+    assert bad_tools_summary is False
+
+    # Valid USD -> EUR trace passes cleanly
+    good_resp = SimpleNamespace(
+        answer=bad_resp.answer,
+        abstained=False,
+        citation_verified=True,
+        llm_provider="primary:gemini-3.5-flash-lite",
+        tool_events=[
+            {"tool_name": "get_account_balance", "status": "ok", "summary": "Succeeded (account MCP)"},
+            {"tool_name": "convert_currency", "status": "ok", "summary": "Converted USD 1820.00 -> EUR 1674.40"},
+            {"tool_name": "search_banking_knowledge", "status": "ok", "summary": "Succeeded (rag)"},
+        ],
+    )
+    good_fx_calls = [
+        (
+            "convert_currency",
+            {"amount": "1820.00", "from_currency": "USD", "to_currency": "EUR"},
+            {
+                "original_amount": "1820.00",
+                "from_currency": "USD",
+                "to_currency": "EUR",
+                "converted_amount": "1674.40",
+            },
+        )
+    ]
+    good_pass, good_tools_ok, _, _ = _evaluate_live_case(l14, good_resp, good_fx_calls)
+    assert good_pass is True
+    assert good_tools_ok is True
+
+
+@pytest.mark.asyncio
+async def test_d9_demo_audit_excerpt_filters_to_run_correlation_ids_and_labels_fx_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D9: Offline FX demo must not claim 'Live FX Conversion' and audit excerpts must filter to run correlation IDs."""
+    import json
+
+    from scripts import demo_midpoint
+
+    # Seed pre-existing foreign audit lines that MUST NOT appear in this demo run's Section 7 excerpts
+    audit_path = settings.resolve_path(settings.audit_log_path)
+    mcp_audit_path = settings.resolve_path(settings.mcp_audit_log_path)
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    foreign_cid = "foreign-stale-cid-999"
+    audit_path.write_text(
+        json.dumps({"correlation_id": foreign_cid, "event_type": "foreign_noise"}) + "\n",
+        encoding="utf-8",
+    )
+    mcp_audit_path.write_text(
+        json.dumps({"trace_id": foreign_cid, "tool_name": "get_exchange_rate", "status": "ok"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "false")
+    transcript = await demo_midpoint.run_midpoint_demo(force_deterministic=True)
+
+    assert "4.1 Live FX Conversion" not in transcript
+    assert "4.1 Offline / Synthetic FX Conversion" in transcript
+    assert foreign_cid not in transcript
+    assert "cid=" in transcript

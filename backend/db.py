@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -15,11 +16,14 @@ from shared.security import (
     decrypt_pii_field,
     dummy_password_verify,
     encrypt_pii_field,
+    get_logger,
     is_pii_encrypted,
     mask_account_number,
     mask_mobile,
     verify_password,
 )
+
+logger = get_logger("horizon.db")
 
 
 @contextmanager
@@ -312,6 +316,9 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
         if not tables:
             return counts
 
+        had_existing_customers = "customers" in tables
+        lost_revoked_table = had_existing_customers and ("revoked_tokens" not in tables)
+
         conn.execute("BEGIN")
         try:
             conn.execute(
@@ -324,6 +331,29 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revocation_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL
+                )
+                """
+            )
+            floor_ts: int | None = None
+            if lost_revoked_table:
+                logger.critical(
+                    "Revocation table was missing on an existing database; "
+                    "advancing min_valid_iat to invalidate all pre-recovery tokens."
+                )
+                floor_ts = int(time.time()) + 1
+                conn.execute(
+                    "INSERT OR REPLACE INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', ?)",
+                    (str(floor_ts),),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO revocation_meta (meta_key, meta_value) VALUES ('min_valid_iat', '0')"
+                )
 
             if "customers" in tables:
                 cust_cols = {
@@ -367,6 +397,10 @@ def ensure_db_schema_migrated(db_path: Path | None = None) -> dict[str, int]:
                 counts["chat_messages"] = _migrate_plain_columns(conn, "chat_messages", "id", ("content", "metadata_json"))
 
             conn.commit()
+            if floor_ts is not None:
+                remaining = floor_ts - time.time() + 0.02
+                if remaining > 0:
+                    time.sleep(remaining)
             if any(counts.values()):
                 conn.execute("VACUUM")
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

@@ -503,3 +503,82 @@ async def test_d7_rejects_corrupted_usd_base_rate_compact_date_and_tomorrow_date
             assert ("USD", "EUR") not in fx_server._RATE_CACHE
             assert fx_server._LIVE_TABLE_CACHE is None
 
+
+@pytest.mark.asyncio
+async def test_d5_raw_json_decimal_parsing_rejects_tiny_usd_drift_and_preserves_eur_rounding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D5: Raw JSON must be parsed with Decimal so tiny float drift cannot slip past validation."""
+    from datetime import UTC, datetime
+
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "0")
+    today_iso = datetime.now(UTC).date().isoformat()
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    # 1.0000000000000001 parses to float 1.0 under resp.json(), hiding corrupted USD base
+    bad_raw = f'{{"base":"USD","date":"{today_iso}","rates":{{"USD":1.0000000000000001,"EUR":0.92}}}}'
+    bad_resp = MagicMock()
+    bad_resp.raise_for_status = MagicMock()
+    bad_resp.text = bad_raw
+    bad_resp.json.return_value = json.loads(bad_raw)
+    mock_client.get = AsyncMock(return_value=bad_resp)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _rate, _raw, _ts, src, is_stale, _hit, _warn = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert src == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+        assert is_stale is True
+
+    # 0.92499999999999999 parses to float 0.925 (rounds to 0.93) instead of exact Decimal (rounds to 0.92)
+    fx_server.clear_fx_cache()
+    good_raw = f'{{"base":"USD","date":"{today_iso}","rates":{{"USD":1,"EUR":0.92499999999999999}}}}'
+    good_resp = MagicMock()
+    good_resp.raise_for_status = MagicMock()
+    good_resp.text = good_raw
+    good_resp.json.return_value = json.loads(good_raw)
+    mock_client.get = AsyncMock(return_value=good_resp)
+    convert_fn = getattr(fx_server.convert_currency, "fn", fx_server.convert_currency)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        conv_out = await convert_fn(MagicMock(), amount="1.00", from_currency="USD", to_currency="EUR")
+        assert conv_out.source == fx_server.FX_LIVE_SOURCE
+        assert conv_out.converted_amount == "0.92"
+
+
+@pytest.mark.asyncio
+async def test_d6_large_ttl_cannot_bypass_24h_cache_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D6: Cache entries older than 24h must never be served as fresh even if FX_CACHE_TTL_SECONDS > 86400."""
+    from datetime import UTC, datetime, timedelta
+
+    fx_server.clear_fx_cache()
+    monkeypatch.setenv("FX_LIVE_API_ENABLED", "true")
+    monkeypatch.setenv("FX_CACHE_TTL_SECONDS", "259200")
+    today_iso = datetime.now(UTC).date().isoformat()
+    aged_48h = datetime.now(UTC) - timedelta(hours=48)
+
+    mock_client = MagicMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client.get = AsyncMock(side_effect=RuntimeError("network down"))
+
+    # Case 1: 48h-aged _RATE_CACHE entry
+    fx_server._RATE_CACHE[("USD", "EUR")] = (Decimal("0.910000"), Decimal("0.91"), aged_48h, fx_server.FX_LIVE_SOURCE, today_iso)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _r1, _raw1, _ts1, src1, is_stale1, hit1, _w1 = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert src1 == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+        assert is_stale1 is True
+        assert hit1 is False
+
+    # Case 2: 48h-aged _LIVE_TABLE_CACHE entry
+    fx_server.clear_fx_cache()
+    fx_server._LIVE_TABLE_CACHE = (dict(fx_server.USD_BASE_RATES), {"USD", "EUR"}, aged_48h, today_iso)
+    with patch("mcp_servers.fx_server.httpx.AsyncClient", return_value=mock_client):
+        _r2, _raw2, _ts2, src2, is_stale2, hit2, _w2 = await fx_server._lookup_rate_with_meta("USD", "EUR")
+        assert src2 == fx_server.FX_OFFLINE_FALLBACK_SOURCE
+        assert is_stale2 is True
+        assert hit2 is False
+

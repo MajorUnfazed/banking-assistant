@@ -3,6 +3,8 @@
 gpt\ 6.2\ astra.md
 gpt-6-luna.md
 banking-assistant-phase1-2-evaluation.zip
+banking-assistant-phase1-2-evaluation*.zip
+cold-pytest-*/
 *.db
 *.db-wal
 *.db-shm

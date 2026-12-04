@@ -79,8 +79,9 @@ _IDENTIFIER_EXEMPT_KEYS = frozenset(
         "card_id",
     }
 )
-_SAFE_MONETARY_VALUE_RE = re.compile(r"^-?\d{1,12}(?:\.\d{1,6})?$")
+_SAFE_MONETARY_VALUE_RE = re.compile(r"^-?(?:\d{1,7}(?:\.\d{1,6})?|\d{1,12}\.\d{1,6})$")
 _SAFE_IDENTIFIER_VALUE_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_COMPACT_PHONE_RE = re.compile(r"(?<!\d)\+?\d{10,15}(?!\d)")
 _EXEMPT_FIELD_NAMES_ALT = "|".join(sorted(_MONETARY_EXEMPT_KEYS | _IDENTIFIER_EXEMPT_KEYS))
 _PROTECTED_JSON_ID_PATTERN = re.compile(
     rf'("({_EXEMPT_FIELD_NAMES_ALT})"\s*:\s*")([^"]+)(")',
@@ -109,6 +110,9 @@ def _is_safe_exempt_field_value(key: str, value: str) -> bool:
             or AADHAAR_PATTERN.search(val_s)
             or EMAIL_PATTERN.search(val_s)
             or IN_PAN_PATTERN.search(val_s)
+            or US_PHONE_PATTERN.search(val_s)
+            or CONTEXT_RAW_ACCT_PATTERN.search(val_s)
+            or _COMPACT_PHONE_RE.search(val_s)
         ):
             return False
         return True
@@ -488,7 +492,33 @@ def clear_revoked_tokens_cache() -> None:
         _revoked_tokens.clear()
 
 
-def _decode_session_jwt(token: str) -> tuple[str, int]:
+def _get_revocation_min_valid_iat(db_path: Path | None = None) -> int:
+    """Read minimum valid JWT `iat` watermark from `revocation_meta` (strict fail-closed)."""
+    target_db = _resolve_revocation_db(db_path)
+    if not target_db.exists():
+        get_logger("horizon.security").warning("Revocation DB missing during iat floor check (fail-closed): %s", target_db)
+        return sys.maxsize
+    try:
+        conn = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT meta_value FROM revocation_meta WHERE meta_key = 'min_valid_iat' LIMIT 1"
+            ).fetchone()
+            if row is None:
+                get_logger("horizon.security").warning("revocation_meta missing min_valid_iat (fail-closed)")
+                return sys.maxsize
+            return int(row[0])
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            get_logger("horizon.security").warning("revocation_meta read error (fail-closed): %s", exc)
+            return sys.maxsize
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        get_logger("horizon.security").warning("revocation_meta DB connection failed (fail-closed): %s", exc)
+        return sys.maxsize
+
+
+def _decode_session_jwt(token: str) -> tuple[str, int, int]:
     payload = jwt.decode(
         token,
         settings.jwt_secret,
@@ -500,19 +530,19 @@ def _decode_session_jwt(token: str) -> tuple[str, int]:
     cif_number = payload.get("sub")
     if not cif_number or not isinstance(cif_number, str):
         raise jwt.InvalidTokenError("Token missing CIF subject")
-    return cif_number, int(payload["exp"])
+    return cif_number, int(payload["exp"]), int(payload["iat"])
 
 
 def create_cif_token(cif_number: str, expires_minutes: int | None = None) -> str:
     """Mint a signed HS256 user session JWT bound to a verified CIF."""
     ttl = settings.jwt_expire_minutes if expires_minutes is None else expires_minutes
-    now = datetime.now(UTC)
+    now_ts = int(datetime.now(UTC).timestamp())
     payload = {
         "sub": cif_number,
         "typ": "session",
         "jti": uuid.uuid4().hex,
-        "iat": now,
-        "exp": now + timedelta(minutes=ttl),
+        "iat": now_ts,
+        "exp": now_ts + int(ttl * 60),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
@@ -521,7 +551,10 @@ def verify_cif_token_with_exp(token: str, db_path: Path | None = None) -> tuple[
     """Verify a user session JWT and return `(cif_number, exp_timestamp)`."""
     if not token or is_token_revoked(token, db_path=db_path):
         raise jwt.InvalidTokenError("Token is missing or revoked")
-    return _decode_session_jwt(token)
+    cif_number, exp_ts, iat_ts = _decode_session_jwt(token)
+    if iat_ts < _get_revocation_min_valid_iat(db_path=db_path):
+        raise jwt.InvalidTokenError("Token predates revocation store recovery floor.")
+    return cif_number, exp_ts
 
 
 def verify_cif_token(token: str, db_path: Path | None = None) -> str:
@@ -534,7 +567,10 @@ def verify_cif_token_for_logout(token: str, db_path: Path | None = None) -> tupl
     """Verify a session JWT for logout retries, rejecting only if already durably revoked in SQLite."""
     if not token or is_token_persisted_revoked(token, db_path=db_path):
         raise jwt.InvalidTokenError("Token is missing or already revoked")
-    return _decode_session_jwt(token)
+    cif_number, exp_ts, iat_ts = _decode_session_jwt(token)
+    if iat_ts < _get_revocation_min_valid_iat(db_path=db_path):
+        raise jwt.InvalidTokenError("Token predates revocation store recovery floor.")
+    return cif_number, exp_ts
 
 
 def create_mcp_token(
@@ -545,15 +581,18 @@ def create_mcp_token(
     parent_token_hash: str | None = None,
     parent_exp: int | float | None = None,
 ) -> str:
-    """Mint a short-lived, audience-scoped HS256 MCP access JWT using a dedicated signing key."""
+    """Mint a short-lived, parent-bound, audience-scoped HS256 MCP access JWT using a dedicated signing key."""
+    if not isinstance(parent_token_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", parent_token_hash.strip()):
+        raise ValueError("Account MCP tokens require a valid 64-char hex parent_token_hash.")
+    if isinstance(parent_exp, bool) or not isinstance(parent_exp, (int, float)):
+        raise ValueError("Account MCP tokens require a numeric parent_exp.")
+
     ttl = settings.mcp_jwt_expire_minutes if expires_minutes is None else expires_minutes
     now_ts = int(datetime.now(UTC).timestamp())
-    exp_ts = now_ts + int(ttl * 60)
-    if parent_exp is not None:
-        clamped_exp = min(exp_ts, int(parent_exp))
-        if clamped_exp <= now_ts:
-            raise jwt.ExpiredSignatureError("Parent session token has expired")
-        exp_ts = clamped_exp
+    parent_exp_ts = int(parent_exp)
+    if parent_exp_ts <= now_ts:
+        raise jwt.ExpiredSignatureError("Parent session token has expired")
+    exp_ts = min(now_ts + int(ttl * 60), parent_exp_ts)
     payload: dict[str, Any] = {
         "sub": cif_number,
         "aud": "account-mcp",
@@ -562,14 +601,13 @@ def create_mcp_token(
         "jti": uuid.uuid4().hex,
         "iat": now_ts,
         "exp": exp_ts,
+        "pth": parent_token_hash.strip().lower(),
     }
-    if parent_token_hash:
-        payload["pth"] = parent_token_hash
     return jwt.encode(payload, settings.get_mcp_jwt_secret(), algorithm="HS256")
 
 
 def verify_mcp_token(token: str, db_path: Path | None = None) -> tuple[str, str]:
-    """Verify an Account MCP access JWT including dedicated key, audience, required claims, and revocation."""
+    """Verify an Account MCP access JWT including dedicated key, audience, mandatory pth, and revocation."""
     if not token or is_token_revoked(token, db_path=db_path):
         raise jwt.InvalidTokenError("Missing or revoked MCP auth token")
     payload = jwt.decode(
@@ -585,9 +623,12 @@ def verify_mcp_token(token: str, db_path: Path | None = None) -> tuple[str, str]
     if payload.get("typ") != "mcp_access":
         raise jwt.InvalidTokenError("Invalid MCP token type")
     parent_hash = payload.get("pth")
-    if parent_hash is not None:
-        if not isinstance(parent_hash, str) or not parent_hash or is_token_hash_revoked(parent_hash, db_path=db_path):
-            raise jwt.InvalidTokenError("Parent session token has been revoked")
+    if not isinstance(parent_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", parent_hash):
+        raise jwt.InvalidTokenError("MCP token missing required parent session binding (pth).")
+    if is_token_hash_revoked(parent_hash, db_path=db_path):
+        raise jwt.InvalidTokenError("Parent session token has been revoked")
+    if int(payload.get("iat", 0)) < _get_revocation_min_valid_iat(db_path=db_path):
+        raise jwt.InvalidTokenError("MCP token predates revocation store recovery floor.")
     trace_id = str(payload.get("trace_id", "-"))
     return cif_number, trace_id
 

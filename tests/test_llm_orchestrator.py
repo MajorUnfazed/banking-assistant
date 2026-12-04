@@ -10,6 +10,7 @@ import pytest
 from backend.mcp_client import MCPClientManager
 from backend.orchestrator import BankingOrchestrator
 from rag.retriever import BankingRAGRetriever
+from shared.security import create_cif_token
 
 
 def _make_tool_call(
@@ -98,6 +99,7 @@ async def test_llm_loop_multistep_account_to_fx_and_rag_chaining_with_thought_si
                 user_message="Convert my checking balance to EUR and tell me international wire fees",
                 history=[],
                 correlation_id="corr-llm-chain-1",
+                session_token=create_cif_token("CIF10001"),
             )
 
         assert res.abstained is False
@@ -270,6 +272,7 @@ async def test_llm_loop_recovers_from_malformed_json_unknown_tool_and_rogue_cif_
                 user_message="Test tool error handling",
                 history=[],
                 correlation_id="corr-llm-errs",
+                session_token=create_cif_token("CIF10001"),
             )
 
         tool_msgs = {m["tool_call_id"]: m["content"] for m in captured_msgs[1] if m["role"] == "tool"}
@@ -448,6 +451,7 @@ async def test_llm_loop_max_steps_synthesized_preserves_accumulated_tool_work() 
                 user_message="Check my savings balance",
                 history=[],
                 correlation_id="corr-llm-maxsteps",
+                session_token=create_cif_token("CIF10001"),
             )
 
         assert "MAX_STEPS_SYNTHESIZED" in res.guardrail_flags
@@ -647,6 +651,7 @@ async def test_llm_loop_mcp_validation_error_on_limit_prompt_not_clobbered_by_fo
                 user_message="Show my recent transactions with limit 100",
                 history=[],
                 correlation_id="corr-llm-mcp-err-noclbr",
+                session_token=create_cif_token("CIF10001"),
             )
 
         assert "RAG_VERIFICATION_FORCED" not in res.guardrail_flags
@@ -756,6 +761,7 @@ async def test_round6_post_rag_grounded_revision_and_partial_composite_and_worke
                 user_message="Check my ACC-A1 balance and convert it to EUR",
                 history=[],
                 correlation_id="corr-r6-partial",
+                session_token=create_cif_token("CIF10001"),
             )
         assert part_res.abstained is False
         assert part_res.citation_verified is True
@@ -993,6 +999,7 @@ async def test_fallback_does_not_convert_wrong_account_type() -> None:
             user_message="Convert my checking account balance to EUR",
             history=[],
             correlation_id="corr-r8-acct-type",
+            session_token=create_cif_token("CIF10004"),
         )
         called = [ev["tool_name"] for ev in res.tool_events]
         assert "get_account_balance" in called
@@ -1102,6 +1109,7 @@ async def test_unverified_draft_fails_closed_after_failed_revision_or_exception(
                 user_message="Check ACC-A2 balance and wire fee?",
                 history=[],
                 correlation_id="corr-r9-r01-comp",
+                session_token=create_cif_token("CIF10001"),
             )
         assert res_c.citation_verified is False
         assert "FAIL_CLOSED_UNVERIFIED_OUTPUT" in res_c.guardrail_flags

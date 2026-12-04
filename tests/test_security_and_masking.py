@@ -43,6 +43,7 @@ from shared.security import (
     mask_sensitive_text,
     revoke_token,
     verify_cif_token,
+    verify_cif_token_with_exp,
     verify_mcp_token,
     verify_password,
 )
@@ -97,8 +98,8 @@ def test_mask_sensitive_text_masks_pii_without_corrupting_ids_or_fx_amounts() ->
     assert "ABCDE1234F" not in masked
     assert "[REDACTED_PAN]" in masked
 
-    # Regression: hex/numeric trace IDs and 10+ digit FX outputs must NEVER be corrupted!
-    json_line = '{"correlation_id": "123456789012", "session_id": "sess-998877665575", "converted_amount": "1524000000"}'
+    # Regression: hex/prefixed trace IDs and decimal 10+ digit / currency-suffixed FX outputs must NEVER be corrupted!
+    json_line = '{"correlation_id": "1234567890abcdef", "session_id": "sess-998877665575", "converted_amount": "1524000000.00"}'
     assert mask_sensitive_text(json_line) == json_line
     fx_text = "Converted 10000000.00 USD = 1524000000 JPY (or 1524000000.00 JPY)"
     assert mask_sensitive_text(fx_text) == fx_text
@@ -195,16 +196,31 @@ def test_session_jwt_verification_expiry_tampering_missing_exp_and_persisted_rev
 
 def test_mcp_jwt_split_secret_audience_expiry_and_tampering() -> None:
     assert settings.get_mcp_jwt_secret() != settings.jwt_secret
-    token = create_mcp_token("CIF10002", trace_id="trace-abc", expires_minutes=2)
+    session_jwt = create_cif_token("CIF10002")
+    _, parent_exp = verify_cif_token_with_exp(session_jwt)
+    parent_hash = hash_token(session_jwt)
+
+    token = create_mcp_token(
+        "CIF10002",
+        trace_id="trace-abc",
+        expires_minutes=2,
+        parent_token_hash=parent_hash,
+        parent_exp=parent_exp,
+    )
     cif, trace_id = verify_mcp_token(token)
     assert cif == "CIF10002"
     assert trace_id == "trace-abc"
 
-    session_jwt = create_cif_token("CIF10002")
     with pytest.raises(jwt.InvalidTokenError):
         verify_mcp_token(session_jwt)
 
-    expired_mcp = create_mcp_token("CIF10002", trace_id="trace-exp", expires_minutes=-1)
+    expired_mcp = create_mcp_token(
+        "CIF10002",
+        trace_id="trace-exp",
+        expires_minutes=-1,
+        parent_token_hash=parent_hash,
+        parent_exp=parent_exp,
+    )
     with pytest.raises(jwt.ExpiredSignatureError):
         verify_mcp_token(expired_mcp)
 
@@ -670,4 +686,128 @@ def test_d4_protected_json_keys_do_not_exempt_pii_values(tmp_path: Path) -> None
     assert "ACCT-****-8842" in raw_audit
     assert '"balance": "1820.00"' in raw_audit
     assert '"trace_id": "trace-safe-01"' in raw_audit
+
+
+@pytest.mark.asyncio
+async def test_d1_account_mcp_token_requires_parent_session_binding() -> None:
+    """D1: Account MCP JWTs and call_account_tool() must strictly require parent-session binding."""
+    import time
+
+    from backend.mcp_client import MCPClientManager
+
+    # 1. create_mcp_token rejects missing/empty/malformed parent_token_hash or missing parent_exp
+    with pytest.raises(ValueError):
+        create_mcp_token("CIF10001", trace_id="d1-no-parent")
+    with pytest.raises(ValueError):
+        create_mcp_token("CIF10001", trace_id="d1-short-hash", parent_token_hash="abc", parent_exp=int(time.time()) + 60)
+
+    # 2. verify_mcp_token rejects a validly signed MCP JWT crafted without `pth`
+    now_ts = int(time.time())
+    unbound_jwt = jwt.encode(
+        {
+            "sub": "CIF10001",
+            "aud": "account-mcp",
+            "typ": "mcp_access",
+            "trace_id": "d1-unbound",
+            "jti": "jti-d1-unbound",
+            "iat": now_ts,
+            "exp": now_ts + 120,
+        },
+        settings.get_mcp_jwt_secret(),
+        algorithm="HS256",
+    )
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_mcp_token(unbound_jwt)
+
+    # 3. call_account_tool raises ValueError(UNAUTHORIZED...) when session_token is None or empty
+    mgr = MCPClientManager()
+    await mgr.start()
+    try:
+        with pytest.raises(ValueError, match="UNAUTHORIZED"):
+            await mgr.call_account_tool("get_account_balance", {}, "CIF10001", "d1-none")
+        with pytest.raises(ValueError, match="UNAUTHORIZED"):
+            await mgr.call_account_tool("get_account_balance", {}, "CIF10001", "d1-empty", session_token="   ")
+    finally:
+        await mgr.close()
+
+
+def test_d2_lost_revoked_tokens_table_recovery_invalidates_pre_loss_tokens(tmp_path: Path) -> None:
+    """D2: Recreating a missing revoked_tokens table on an existing DB advances min_valid_iat."""
+    from data.seed_db import seed
+
+    db_file = tmp_path / "r11_d2_recovery.db"
+    seed(db_path=db_file)
+
+    pre_loss_tok = create_cif_token("CIF10001")
+    revoke_token(pre_loss_tok, db_path=db_file)
+    clear_revoked_tokens_cache()
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_cif_token(pre_loss_tok, db_path=db_file)
+
+    # Simulate loss of revoked_tokens table on existing DB while preserving customers
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("DROP TABLE revoked_tokens")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Recovery migration must recreate revoked_tokens + advance min_valid_iat
+    ensure_db_schema_migrated(db_file)
+    clear_revoked_tokens_cache()
+
+    conn_check = sqlite3.connect(db_file)
+    try:
+        row = conn_check.execute(
+            "SELECT meta_value FROM revocation_meta WHERE meta_key = 'min_valid_iat'"
+        ).fetchone()
+        assert row is not None and int(row[0]) > 0
+    finally:
+        conn_check.close()
+
+    # Pre-loss token remains rejected even though revoked_tokens was recreated empty!
+    with pytest.raises(jwt.InvalidTokenError):
+        verify_cif_token(pre_loss_tok, db_path=db_file)
+
+    # Fresh post-recovery session token succeeds cleanly
+    post_recovery_tok = create_cif_token("CIF10001")
+    assert verify_cif_token(post_recovery_tok, db_path=db_file) == "CIF10001"
+
+
+def test_d3_protected_json_fields_mask_compact_phone_numbers(tmp_path: Path) -> None:
+    """D3: Compact 10-digit phone numbers under protected JSON/audit keys must be masked."""
+    poisoned = '{"amount":"9845011223","session_id":"9845011223","trace_id":"555-234-5678"}'
+    masked = mask_sensitive_text(poisoned)
+    assert "9845011223" not in masked
+    assert "555-234-5678" not in masked
+    assert "******1223" in masked
+    assert "******5678" in masked
+
+    safe = '{"amount":"5420.75","balance":"-480.00","rate":"0.920000","fee":"15240","session_id":"sess-abc-123"}'
+    assert mask_sensitive_text(safe) == safe
+
+    audit_file = tmp_path / "d3_phone_audit.jsonl"
+    log_audit_event(
+        correlation_id="corr-d3-phone",
+        cif_number="CIF10001",
+        event_type="d3_probe",
+        tools_called=[],
+        latency_ms=1.0,
+        guardrail_flags=[],
+        payload={
+            "amount": "9845011223",
+            "session_id": "9845011223",
+            "trace_id": "+91-9845011223",
+            "balance": "5420.75",
+            "account_id": "ACC-A1",
+        },
+        audit_path=audit_file,
+    )
+    raw_audit = audit_file.read_text(encoding="utf-8")
+    assert "9845011223" not in raw_audit
+    assert "******1223" in raw_audit
+    assert '"balance": "5420.75"' in raw_audit
+    assert '"account_id": "ACC-A1"' in raw_audit
+
+
 

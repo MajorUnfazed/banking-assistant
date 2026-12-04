@@ -313,7 +313,7 @@ def _register_health_and_admin_routes(app: FastAPI) -> None:
             fx_simulate_stale=stale,
             fx_simulate_outage=outage,
             llm_model=settings.llm_model,
-            llm_fallback_model=settings.llm_fallback_model,
+            llm_fallback_model=next(iter(settings.llm_fallback_models), ""),
             llm_configured=_has_real_llm_key(),
         )
 

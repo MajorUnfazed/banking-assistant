@@ -1,7 +1,7 @@
 # Architecture, Technical Design & Contracts — Phases 1 & 2
 
 **Project:** Horizon Sandbox Bank — Intelligent Conversational Banking Assistant  
-**Updated:** 2026-12-04 (Synchronized with Round 10 final polish `D1`–`D7` implementation)
+**Updated:** 2026-12-04 (Synchronized with Round 11 final polish `D1`–`D9` implementation)
 
 ---
 
@@ -10,11 +10,11 @@
 ```
 shared/                         # Low-level core (no imports from backend/rag/mcp_servers)
 ├── config.py                   # Validated pydantic-settings (RAG_REFERENCE_DATE="today" default; pinned "2026-12-02" in sandbox eval/tests), role-scoped secrets (HORIZON_SERVICE_ROLE / HORIZON_SETTINGS_NO_ENV_FILE)
-├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + parent-hash MCP delegation, logout retry check, value-validated JSON/audit key exemptions (_is_safe_exempt_field_value), dot/Amex/context PII masking, CIF audit pseudonymization
+├── security.py                 # Lazy Fernet (PAN + enc:v1: columns + HMAC email blind index), 600k PBKDF2, HS256 JWT + revocation_meta min_valid_iat recovery floor + mandatory pth & clamped parent_exp MCP delegation, logout retry check, tightened compact-phone & decimal JSON/audit masking (_is_safe_exempt_field_value), dot/Amex/context PII masking, CIF audit pseudonymization
 └── fx_state.py                 # PID+UUID atomic runtime FX stale/outage override store
 
 data/                           # Synthetic SQLite ledger & multi-format public policy corpus
-├── seed_db.py                  # 6 encrypted CIFs (email_hash blind index), 8 encrypted accounts (incl. FROZEN), 8 encrypted cards, 36 txns, revoked_tokens, WAL
+├── seed_db.py                  # 6 encrypted CIFs (email_hash blind index), 8 encrypted accounts (incl. FROZEN), 8 encrypted cards, 36 txns, revoked_tokens, revocation_meta (min_valid_iat), WAL
 ├── generate_sample_pdf.py      # Generates 7 multi-page banking PDF brochures with clean xref offsets (.gitattributes binary)
 └── corpus/                     # 27 files: 18 .md, 1 .html (with <table>), 1 .txt, 7 .pdf (71 token-bounded chunks)
 
@@ -26,23 +26,23 @@ rag/                            # Phase 1 — Hybrid Neural-Reranked Temporal RA
 └── retriever.py                # Chroma HNSW collection.query() + BM25 + RRF + CrossEncoder reranker, strong_ce_rescue, check_query_grounding(), & amends_topics metadata roll-forward
 
 mcp_servers/                    # Phase 2 — Isolated FastMCP 4 JSON-RPC stdio Servers
-├── fx_server.py                # Live ECB/Frankfurter API (strict base=USD, USD==1 rates check, strict YYYY-MM-DD non-future UTC date <=5d, FX_LIVE_STALE_OBSERVATION_SOURCE, 24h max warm stale cache) + PEGGED_CURRENCIES={"AED"} attribution, pre-rounding Decimal ISO-4217, 3 tools
-└── account_server.py           # DB-exists pre-check + strict ?mode=ro SQLite, split-key + parent-session-revoked (pth) MCP JWT verify, decrypts all financial/PII columns, Python literal merchant_query filter, 4 read-only tools
+├── fx_server.py                # Live ECB/Frankfurter API parsed via raw-JSON Decimal (strict base=USD, Decimal("1") check, strict YYYY-MM-DD non-future UTC date <=5d, FX_LIVE_STALE_OBSERVATION_SOURCE, unconditional 24h ceiling above TTL & stale cache) + PEGGED_CURRENCIES={"AED"} attribution, pre-rounding Decimal ISO-4217, 3 tools
+└── account_server.py           # DB-exists pre-check + strict ?mode=ro SQLite, split-key + mandatory pth/min_valid_iat MCP JWT & parent revocation verify, decrypts all financial/PII columns, Python literal merchant_query filter, 4 read-only tools
 
 backend/                        # FastAPI Boundary & Agent Orchestration
 ├── main.py                     # Modular route groups, lifespan ensure_db_schema_migrated(), retry-resilient 503 logout revocation, pseudonymized audit logs, synchronized canonical account (10/60s) + per-IP (25/60s) rate limits w/ Retry-After
-├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading across all fallbacks, pre-rewrite check_query_grounding() OOC guard, final-step revision + cit_check.is_verified fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate (incl. _run_deterministic RAG)
+├── orchestrator.py             # Dynamic tool-server routing, parent session_token threading across all fallbacks, pre-rewrite check_query_grounding() OOC guard, final-step revision + cit_check.is_verified fail-closed FAIL_CLOSED_UNVERIFIED_OUTPUT gate (incl. _run_deterministic RAG), detailed FX conversion ToolExecutionEvent summary
 ├── deterministic_fallback.py   # Modular real-tool composite multi-tool fallback engine (strict requested_type account matching, companion RAG, sanitized errors)
-├── mcp_client.py               # Least-privilege per-server allowlisted subprocess env (_build_fx_mcp_env / _build_account_mcp_env), parent-bound MCP JWT minting, _PersistentServerWorker
-├── guardrails.py               # Input screening, strip_model_thoughts(), deterministic 3-layer verify_citations() (authenticity + shorthand section isolation, Decimal/signed/multi-tier/cited-section numeric grounding, POLARITY_CONTRADICTION & UNGROUNDED_ABSOLUTE_CLAIM via .is_verified — non-NLI)
-├── db.py                       # SQLite queries, transactional ensure_db_schema_migrated() + logical VACUUM/WAL compaction, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
+├── mcp_client.py               # Least-privilege per-server allowlisted subprocess env propagating resolved .env settings (_build_fx_mcp_env / _build_account_mcp_env), mandatory session_token & parent-bound MCP JWT minting, _PersistentServerWorker
+├── guardrails.py               # Input screening, strip_model_thoughts(), deterministic 3-layer verify_citations() (authenticity + shorthand section isolation, Decimal/signed/multi-tier/cited-section numeric grounding, sentence-scoped section-bound POLARITY_CONTRADICTION & UNGROUNDED_ABSOLUTE_CLAIM via .is_verified — non-NLI)
+├── db.py                       # SQLite queries, transactional ensure_db_schema_migrated() w/ revoked_tokens loss recovery min_valid_iat advancement + logical VACUUM/WAL compaction, full enc:v1: encryption/decryption (incl. balances, limits, txns, metadata_json), CIF-scoped demo rollback helpers
 ├── schemas.py                  # Pydantic v2 REST request/response contracts
 └── audit.py                    # Pseudonymized & masked JSONL API audit logger (logs/audit.jsonl)
 
 eval/ & scripts/                # Evaluation & Standalone Midpoint Demonstration
 ├── eval/rag_eval_dataset.json  # 65 labeled queries (policy, accounts, loans, cards, colloquial, temporal, comparison, OOC)
-├── eval/run_eval.py            # Clean-clone auto-seed/ingest, Recall@5/Hit@1/MRR/NDCG@5/Precision@k, 10/10 PII recall + 15-case Stratified Live-LLM Benchmark (tool status & ordered L14 check)
-└── scripts/demo_midpoint.py    # Backend-only CLI walkthrough verifying /api/auth/me + 16 live turns, saving docs/midpoint_demo_transcript.md
+├── eval/run_eval.py            # Clean-clone auto-seed/ingest, Recall@5/Hit@1/MRR/NDCG@5/Precision@k, 10/10 PII recall + 15-case Stratified Live-LLM Benchmark (ordered tool checks + strict L14 USD->EUR 1820.00 trace validation)
+└── scripts/demo_midpoint.py    # Backend-only CLI walkthrough verifying /api/auth/me + 16 live turns, honest Turn 4.1 FX provenance label & correlation-ID-filtered audit excerpts, saving docs/midpoint_demo_transcript.md
 ```
 
 ---
@@ -134,6 +134,11 @@ CREATE TABLE revoked_tokens (
     expires_at TEXT NOT NULL,
     revoked_at TEXT NOT NULL
 );
+
+CREATE TABLE revocation_meta (
+    meta_key TEXT PRIMARY KEY,              -- e.g., 'min_valid_iat' recovery floor
+    meta_value TEXT NOT NULL
+);
 ```
 
 ---
@@ -150,13 +155,13 @@ sequenceDiagram
     participant DB as SQLite Ledger
 
     User->>API: POST /api/chat ("Check balance for ACC-P1") + Bearer Session JWT
-    API->>API: verify_cif_token() [require exp/iat/sub/jti, typ=="session", SQLite revocation]
+    API->>API: verify_cif_token() [require exp/iat/sub/jti, typ=="session", iat >= min_valid_iat, SQLite revocation]
     API->>Orch: handle_turn(cif_number="CIF10001", history=latest 12 msgs)
     Orch->>LLM: Tool schemas (NO cif_number/customer_id parameter)
     LLM-->>Orch: call get_account_balance(account_id="ACC-P1")
-    Orch->>Orch: Reject forbidden identity args; mint 2m split-key MCP JWT (aud="account-mcp", sub="CIF10001")
+    Orch->>Orch: Reject forbidden identity args; mint 2m split-key MCP JWT (aud="account-mcp", sub="CIF10001", mandatory pth & exp <= parent_exp)
     Orch->>MCP: call_tool("get_account_balance", {"account_id":"ACC-P1"}, meta={"auth_token": mcp_jwt})
-    MCP->>MCP: verify_mcp_token() [split secret, aud, typ, exp, SQLite revocation] -> verified_cif="CIF10001"
+    MCP->>MCP: verify_mcp_token() [split secret, aud, typ, exp, iat >= min_valid_iat, mandatory pth & SQLite revocation] -> verified_cif="CIF10001"
     MCP->>DB: SELECT ... FROM accounts WHERE cif_number='CIF10001' AND account_id='ACC-P1'
     DB-->>MCP: 0 rows (ACC-P1 belongs to CIF10002)
     MCP-->>Orch: ToolError("ACCESS_DENIED_OR_NOT_FOUND") + logs/mcp_audit.jsonl

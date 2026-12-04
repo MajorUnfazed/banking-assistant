@@ -12,6 +12,18 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+_GOOGLE_LLM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+_DEFAULT_FALLBACK_MODEL = "gemma-4-31b-it"
+_GOOGLE_FALLBACK_MODELS = (
+    "gemini-3.1-flash-lite",
+    _DEFAULT_FALLBACK_MODEL,
+    "gemma-4-26b-a4b-it",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+)
 
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "replace-with",
@@ -64,15 +76,15 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = Field(default=60, ge=1, le=1440)
     mcp_jwt_expire_minutes: int = Field(default=2, ge=1, le=15)
 
-    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    llm_base_url: str = _GOOGLE_LLM_BASE_URL
     llm_api_key: str = ""
     llm_model: str = "gemini-3.5-flash-lite"
     llm_reasoning_effort: str | None = "medium"
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
 
-    llm_fallback_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    llm_fallback_base_url: str = _GOOGLE_LLM_BASE_URL
     llm_fallback_api_key: str = ""
-    llm_fallback_model: str = "gemma-4-31b-it"
+    llm_fallback_model: str = _DEFAULT_FALLBACK_MODEL
 
     fx_live_api_enabled: bool = True
     fx_api_url: str = "https://api.frankfurter.dev/v1/latest"
@@ -90,6 +102,18 @@ class Settings(BaseSettings):
 
     pii_policy: Literal["warn", "redact", "block"] = "redact"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @property
+    def llm_fallback_models(self) -> tuple[str, ...]:
+        """Resolve the Google chain while honoring explicit legacy overrides."""
+        if not self.llm_fallback_model:
+            return ()
+        if (
+            self.llm_fallback_model != _DEFAULT_FALLBACK_MODEL
+            or self.llm_fallback_base_url.rstrip("/") != _GOOGLE_LLM_BASE_URL.rstrip("/")
+        ):
+            return (self.llm_fallback_model,)
+        return _GOOGLE_FALLBACK_MODELS
 
     @field_validator("jwt_secret")
     @classmethod
