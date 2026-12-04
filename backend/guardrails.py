@@ -1174,8 +1174,65 @@ _WAIVER_SUBJECT_STOPWORDS: frozenset[str] = (
             "less", "more", "minimum", "maximum", "at", "least", "thereafter",
             "preceding", "dollar", "dollars", "usd", "eur", "gbp", "inr", "jpy",
             "aed", "cad", "aud", "chf", "sgd", "limit", "limits", "it", "they",
-            "them", "item", "items",
+            "them", "item", "items", "banking", "policy", "policies", "program",
+            "programs", "schedule", "schedules", "benefit", "benefits", "perk",
+            "perks", "feature", "features", "option", "options", "rule", "rules",
+            "term", "terms", "condition", "conditions", "cost", "costs",
+            "pricing", "note",
         }
+    )
+)
+
+_FEE_SUBTYPE_STEMS: frozenset[str] = frozenset(
+    _simple_polarity_stem(w)
+    for w in (
+        "amendment",
+        "annual",
+        "bounce",
+        "bounced",
+        "cancel",
+        "cancellation",
+        "closing",
+        "conversion",
+        "courier",
+        "delivery",
+        "documentation",
+        "dormancy",
+        "early",
+        "estatement",
+        "excess",
+        "expedited",
+        "foreign",
+        "handling",
+        "inactivity",
+        "initiate",
+        "initiation",
+        "inquiry",
+        "investigate",
+        "investigation",
+        "issuance",
+        "issue",
+        "late",
+        "maintenance",
+        "monthly",
+        "nsf",
+        "originate",
+        "origination",
+        "overdraft",
+        "paper",
+        "payoff",
+        "prepayment",
+        "processing",
+        "recall",
+        "replace",
+        "replacement",
+        "return",
+        "returned",
+        "setup",
+        "stop",
+        "trace",
+        "withdraw",
+        "withdrawal",
     )
 )
 
@@ -1184,6 +1241,7 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
     """Detect exaggerated universal/waiver claims or scope/tier/direction/subject mismatches against evidence."""
     clause_split_re = re.compile(r"\s*(?:;|\b(?:while|whereas|but|however)\b)\s*", re.IGNORECASE)
     header_line_re = re.compile(rf"^.+?\([A-Z]+-[A-Z0-9-]+\s+v{CANONICAL_DOC_VERSION_PATTERN}\)\s+—\s+.+:\s*$")
+    row_label_re = re.compile(r"^(?:[-*]\s*)?([A-Za-z][^:]{1,100}?):\s+(.+)$")
 
     def _extract_dir_words(text: str) -> set[str]:
         return set(_TIER_WORD_RE.findall(text.lower())) & _WAIVER_TX_TYPE_WORDS
@@ -1223,7 +1281,18 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
                     pending_heading_dirs = _extract_dir_words(line_s)
                     continue
 
-                semi_parts = [p.strip() for p in re.split(r";\s*", line_s) if p.strip()]
+                row_label_subj: set[str] = set()
+                row_label_dirs: set[str] = set()
+                row_body = line_s
+                row_label_m = row_label_re.match(line_s)
+                if row_label_m:
+                    label_part = row_label_m.group(1)
+                    if not re.search(r"[.!?]", label_part) and len(label_part.split()) <= 12:
+                        row_label_subj = _extract_waiver_subject_stems(label_part)
+                        row_label_dirs = _extract_dir_words(label_part)
+                        row_body = row_label_m.group(2)
+
+                semi_parts = [p.strip() for p in re.split(r";\s*", row_body) if p.strip()]
                 prefix_subj: set[str] = set()
                 prefix_dirs: set[str] = set()
                 for semi_part in semi_parts:
@@ -1234,9 +1303,14 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
                         if not ev_low or _WAIVER_CLAUSE_NEGATION_RE.search(ev_low):
                             continue
                         c_tiers = _extract_tier_keywords(ev_clause)
-                        c_dirs = _extract_dir_words(ev_clause) or set(prefix_dirs)
-                        c_univ = bool(_UNIVERSAL_SCOPE_RE.search(ev_clause))
-                        c_subj = _extract_waiver_subject_stems(ev_clause) | prefix_subj
+                        local_subj = _extract_waiver_subject_stems(ev_clause)
+                        local_dirs = _extract_dir_words(ev_clause)
+                        if local_subj or local_dirs:
+                            c_subj = local_subj | row_label_subj
+                            c_dirs = local_dirs | row_label_dirs
+                        else:
+                            c_subj = set(prefix_subj) | row_label_subj
+                            c_dirs = set(prefix_dirs) | row_label_dirs
                         if not c_subj and not c_dirs:
                             if pending_heading_subj or pending_heading_dirs:
                                 c_subj = set(pending_heading_subj)
@@ -1244,13 +1318,36 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
                             else:
                                 c_subj = set(hdr_subj)
                                 c_dirs = set(hdr_dirs)
+                        c_univ = bool(_UNIVERSAL_SCOPE_RE.search(ev_clause))
                         out.append((ev_low, c_tiers, c_dirs, c_univ, c_subj))
                     prefix_subj |= part_subj
                     prefix_dirs |= part_dirs
         return out
 
+    def _is_verbatim_ev_header(sent: str, ev_list: list[str]) -> bool:
+        norm_sent = re.sub(r"\s+", " ", re.sub(r"[*_`#]+", "", sent)).strip().rstrip(":").lower()
+        if not norm_sent or _UNSUPPORTED_ABSOLUTE_RE.search(norm_sent):
+            return False
+        for raw_ev in ev_list:
+            if not raw_ev or raw_ev.lstrip().startswith(("{", "[")):
+                continue
+            first_line = raw_ev.splitlines()[0].strip()
+            if not header_line_re.match(first_line):
+                continue
+            stripped_hdr = re.sub(
+                rf"\s*\([A-Z]+-[A-Z0-9-]+\s+v{CANONICAL_DOC_VERSION_PATTERN}\)",
+                "",
+                first_line,
+            )
+            norm_hdr = re.sub(r"\s+", " ", stripped_hdr).strip().rstrip(":").lower()
+            if norm_sent == norm_hdr:
+                return True
+        return False
+
     for sent_prose, ev_texts in scoped_pairs:
         if not sent_prose.strip():
+            continue
+        if _is_verbatim_ev_header(sent_prose, ev_texts):
             continue
         parsed_ev_clauses = _parse_ev_clauses(ev_texts)
 
@@ -1260,20 +1357,39 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
             if not any(phrase in ev_low for ev_low, _, _, _, _ in parsed_ev_clauses):
                 return True
 
-        # 2. Affirmative waiver requirement + tier / scope / direction / fee-or-service subject binding
+        # 2. Affirmative waiver requirement + tier / scope / direction / fee-subtype binding
         waiver_ev_clauses = [
             (ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj)
             for ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj in parsed_ev_clauses
             if _WAIVER_EVIDENCE_RE.search(ev_low)
         ]
+        ans_row_subj: set[str] = set()
+        ans_row_dirs: set[str] = set()
+        ans_body = sent_prose.strip()
+        ans_row_m = row_label_re.match(ans_body)
+        if ans_row_m:
+            ans_label = ans_row_m.group(1)
+            if not re.search(r"[.!?]", ans_label) and len(ans_label.split()) <= 12:
+                ans_row_subj = _extract_waiver_subject_stems(ans_label)
+                ans_row_dirs = _extract_dir_words(ans_label)
+                ans_body = ans_row_m.group(2)
+
         sent_core = _extract_waiver_subject_stems(sent_prose)
         sent_dirs = _extract_dir_words(sent_prose)
+        ans_prefix_subj: set[str] = set()
+        ans_prefix_dirs: set[str] = set()
 
-        for ans_clause in clause_split_re.split(sent_prose):
+        for ans_clause in clause_split_re.split(ans_body):
             ans_c = ans_clause.strip()
+            clause_subj = _extract_waiver_subject_stems(ans_c)
+            clause_dirs = _extract_dir_words(ans_c)
             if not ans_c or _WAIVER_CLAUSE_NEGATION_RE.search(ans_c):
+                ans_prefix_subj |= clause_subj
+                ans_prefix_dirs |= clause_dirs
                 continue
             if not (_UNSUPPORTED_ABSOLUTE_RE.search(ans_c) or _WAIVER_SCOPE_CLAIM_RE.search(ans_c)):
+                ans_prefix_subj |= clause_subj
+                ans_prefix_dirs |= clause_dirs
                 continue
 
             if not waiver_ev_clauses:
@@ -1281,9 +1397,17 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
 
             ans_univ = bool(_UNIVERSAL_SCOPE_RE.search(ans_c))
             ans_tiers = _extract_tier_keywords(ans_c)
-            ans_subj = _extract_waiver_subject_stems(ans_c)
-            ans_core = ans_subj or sent_core
-            ans_dirs = _extract_dir_words(ans_c) or (sent_dirs if not ans_subj else set())
+            if clause_subj:
+                ans_core = clause_subj | ans_row_subj
+                if re.match(r"^(?:automatically\s+|always\s+)?waived\b", ans_c, re.I) and ans_prefix_subj:
+                    ans_core |= ans_prefix_subj & (_FEE_SUBTYPE_STEMS | {"wire", "atm", "ach", "check", "card", "loan", "transfer"})
+            else:
+                ans_core = ans_row_subj or ans_prefix_subj or sent_core
+            ans_dirs = clause_dirs or ans_row_dirs or (
+                (ans_prefix_dirs or sent_dirs) if not clause_subj else set()
+            )
+            ans_prefix_subj |= clause_subj
+            ans_prefix_dirs |= clause_dirs
 
             compatible_found = False
             for _ev_low, ev_tiers, ev_dirs, ev_univ, ev_subj in waiver_ev_clauses:
@@ -1292,8 +1416,14 @@ def _detect_ungrounded_absolute_claims(scoped_pairs: list[tuple[str, list[str]]]
                         continue
                 if ev_dirs and ans_dirs and not ans_dirs.issubset(ev_dirs):
                     continue
+                effective_ans_core = set(ans_core)
+                if "transfer" in effective_ans_core and "wire" in effective_ans_core and "wire" in ev_subj:
+                    effective_ans_core.discard("transfer")
                 if ans_core:
-                    if not ev_subj or not (ans_core & ev_subj):
+                    if not ev_subj or not effective_ans_core.issubset(ev_subj):
+                        continue
+                    ev_subtypes = ev_subj & _FEE_SUBTYPE_STEMS
+                    if ev_subtypes and not (effective_ans_core & ev_subtypes):
                         continue
                 elif ev_subj:
                     continue

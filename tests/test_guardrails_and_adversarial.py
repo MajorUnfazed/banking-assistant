@@ -1131,4 +1131,76 @@ def test_d2_waiver_requires_affirmative_waiver_for_same_fee_or_service() -> None
     assert res_supported.is_verified is True
 
 
+def test_d2_waiver_requires_specific_fee_subtype_match() -> None:
+    """D2: Waiver claims must be supported for the specific fee subtype (e.g. initiation vs recall)."""
+    cit_str = "[POL-WIRE-002 | v2.0 | International Wire Transfers | Effective 2026-07-01]"
+    recall_waiver_ev = {
+        "document_id": "POL-WIRE-002",
+        "version": "2.0",
+        "effective_date": "2026-07-01",
+        "section": "International Wire Transfers",
+        "page": None,
+        "citation": cit_str,
+        "snippet": "For Premier members, international wire recall fees are always waived.",
+    }
+    generic_wire_waiver_ev = {
+        **recall_waiver_ev,
+        "snippet": "For Premier members, international wire fees are always waived.",
+    }
+    mixed_semi_ev = {
+        **recall_waiver_ev,
+        "snippet": (
+            "International wire initiation fees are $40.00; "
+            "for Premier members, international wire recall fees are always waived."
+        ),
+    }
+
+    # Negative cases: unsupported specific fee subtype or generalized drop of recall subtype
+    negative_pairs = [
+        (
+            f"For Premier members, international wire initiation fees are always waived {cit_str}.",
+            [recall_waiver_ev],
+        ),
+        (
+            f"For Premier members, international wire initiation fees are always waived {cit_str}.",
+            [generic_wire_waiver_ev],
+        ),
+        (
+            f"For Premier members, international wire recall fees are always waived {cit_str}.",
+            [generic_wire_waiver_ev],
+        ),
+        (
+            f"For Premier members, international wire fees are always waived {cit_str}.",
+            [recall_waiver_ev],
+        ),
+        (
+            f"For Premier members, international wire initiation fees are always waived {cit_str}.",
+            [mixed_semi_ev],
+        ),
+    ]
+    for claim_text, ev_list in negative_pairs:
+        for req_ev in (False, True):
+            res_bad = verify_citations(
+                claim_text,
+                ev_list,
+                abstained=False,
+                require_evidence=req_ev,
+            )
+            assert "UNGROUNDED_ABSOLUTE_CLAIM" in res_bad.flags, f"Expected flag for: {claim_text} | ev={ev_list[0]['snippet']}"
+            assert "CITATIONS_VERIFIED" not in res_bad.flags
+            assert res_bad.is_verified is False
+            assert "**Verified Sources:**" not in res_bad.text
+
+    # Positive case: supported Premier international wire recall waiver verifies cleanly
+    for req_ev in (False, True):
+        res_recall_ok = verify_citations(
+            f"For Premier members, international wire recall fees are always waived {cit_str}.",
+            [recall_waiver_ev],
+            abstained=False,
+            require_evidence=req_ev,
+        )
+        assert "UNGROUNDED_ABSOLUTE_CLAIM" not in res_recall_ok.flags
+        assert "CITATIONS_VERIFIED" in res_recall_ok.flags
+        assert res_recall_ok.is_verified is True
+        assert res_recall_ok.verified_doc_ids == ["POL-WIRE-002"]
 
